@@ -114,4 +114,6 @@ Validation runs help find rendering errors; they are not performance benchmarks.
 This is a development fork of [kokodio/metallum](https://github.com/kokodio/metallum).
 Upstream authorship and the MIT license are retained. Adapted work from other
 forks and its integration decisions are recorded in [THANKS.md](THANKS.md).
+Special thanks to Kokodio for creating the original Metallum and laying the
+groundwork this project builds on.
 See [LICENSE](LICENSE) for the license terms.
