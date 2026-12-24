@@ -1,6 +1,10 @@
 ## MacLuma 1.0.0 for Apple Silicon
 
-A campfire lights the birches on the shore. Across the lake, the last light of sunset fades from the water. MacLuma brings dynamic lighting, reflections, shadows and MetalFX scaling to Minecraft Java Edition through a native Metal renderer.
+**Native Metal rendering for Minecraft Java Edition on Apple Silicon.** Watch lanterns shimmer on ice, explore caves lit by glow berries, and pitch a tent by the lake at dusk. MacLuma adds dynamic lighting, reflections, shadows and MetalFX scaling.
+
+![Last light at camp](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-camp.png)
+
+[Last light at camp · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-camp.png)
 
 ### Choose one download
 
@@ -26,6 +30,52 @@ Use an **Apple Silicon Mac**, **macOS 14 or later** and **ARM64 Java 25**. Choos
 ### Known limits
 
 World-space reflections and indirect lighting are experimental. Reflections can lose detail near screen edges. Indirect light can take time to settle after teleporting or flying quickly. To disable it, turn off **Indirect Lighting** and restart. If moving entities leave trails, try **MetalFX Spatial**.
+
+### In game
+
+Captured in Minecraft Java 26.4 on an Apple M1 Pro at 2560 × 1440 with the Natural style. These are unedited in-game screenshots. We built several scenes for this gallery, including the camp, geode and shrine. The worlds are separate from the mod.
+
+![A geode beneath the glow berries](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-geode.png)
+
+[A geode beneath the glow berries · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-geode.png)
+
+![Lanterns on a frozen inlet](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-ice.png)
+
+[Lanterns on a frozen inlet · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-ice.png)
+
+![Sunset between two shores](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-birches.png)
+
+[Sunset between two shores · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-birches.png)
+
+![One gold ingot. Do you remember what happens next?](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-oracle.png)
+
+[One gold ingot. Do you remember what happens next? · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-oracle.png)
+
+![Candlelight in the enchantment hall](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-library.png)
+
+[Candlelight in the enchantment hall · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-library.png)
+
+![Floating candles under the cherry trees](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-cherry.png)
+
+[Floating candles under the cherry trees · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-cherry.png)
+
+![A sunken arcade on the coral reef](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-reef.png)
+
+[A sunken arcade on the coral reef · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-reef.png)
+
+![Beyond the wheat fields](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-harvest.png)
+
+[Beyond the wheat fields · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-harvest.png)
+
+![The blade beyond the lava](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-forge.png)
+
+[The blade beyond the lava · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-forge.png)
+
+![The first lights of winter](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-snow.png)
+
+[The first lights of winter · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-snow.png)
+
+The stone idol is our tribute to [The Temple of Notch by disco_](https://www.planetminecraft.com/project/the-shrine-of-notch/).
 
 [Report a problem](https://github.com/SergeyWithNormalName/metallum/issues) with your chip, macOS, game and mod versions, settings and a screenshot. Remove personal details from logs before sharing.
 
