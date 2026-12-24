@@ -1,6 +1,7 @@
 package com.metallum.mixin.render;
 
 import com.metallum.client.radiance.FaceAwareRadianceAppearance;
+import com.metallum.client.material.labpbr.ThinSssSpriteIndex;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.resources.model.ModelManager;
 import org.spongepowered.asm.mixin.Final;
@@ -21,5 +22,6 @@ abstract class ModelManagerFaceAppearanceMixin {
     private void metallum$rebuildWaterReflectionFaceAppearance(final CallbackInfo ci) {
         ModelManager manager = (ModelManager) (Object) this;
         FaceAwareRadianceAppearance.rebuild(manager.getBlockStateModelSet(), this.blockColors);
+        ThinSssSpriteIndex.modelsStaged(manager.getBlockStateModelSet());
     }
 }

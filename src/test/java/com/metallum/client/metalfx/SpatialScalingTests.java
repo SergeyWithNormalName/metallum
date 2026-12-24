@@ -16,6 +16,7 @@ public final class SpatialScalingTests {
         testPresetDimensions();
         testOddAndTinyDimensions();
         testDynamicSpatialNativeBypass();
+        testRendererGpuSampleAge();
     }
 
     private static void testModeParsing() {
@@ -268,10 +269,51 @@ public final class SpatialScalingTests {
         MetalFxSpatialScaling.clearBenchmarkOverride();
         require(MetalFxSpatialScaling.isDynamicNativeFallbackActive(), "fallback active after clear override at 1.00");
 
+        // Dynamic benchmark selection preserves the Native 100% bypass and
+        // scaled DRS behavior without changing the persisted selection.
+        MetalFxSpatialScaling.setBenchmarkOverride(SpatialScalingMode.SPATIAL);
+        require(MetalFxSpatialScaling.requestedMode() == SpatialScalingMode.SPATIAL,
+                "requested mode exposes dynamic benchmark selection");
+        require(MetalFxSpatialScaling.selectEffectiveMode(
+                        SpatialScalingMode.QUALITY, SpatialScalingMode.SPATIAL,
+                        HdrOutputMode.SDR, false, true, 1.00f
+                ) == SpatialScalingMode.OFF,
+                "dynamic benchmark selection bypasses scaler at Native 100%");
+        MetallumDrsController.setScaleDirectForTest(0.95f);
+        require(MetalFxSpatialScaling.selectEffectiveMode(
+                        SpatialScalingMode.QUALITY, SpatialScalingMode.SPATIAL,
+                        HdrOutputMode.SDR, false, true, 0.95f
+                ) == SpatialScalingMode.SPATIAL,
+                "dynamic benchmark selection is active at a scaled extent");
+        MetalFxSpatialScaling.setBenchmarkOverride(SpatialScalingMode.PERFORMANCE);
+        require(MetalFxSpatialScaling.requestedMode() == SpatialScalingMode.PERFORMANCE
+                        && MetalFxSpatialScaling.selectEffectiveMode(
+                        SpatialScalingMode.SPATIAL, SpatialScalingMode.PERFORMANCE,
+                        HdrOutputMode.SDR, false, true, 1.00f
+                ) == SpatialScalingMode.PERFORMANCE,
+                "fixed benchmark selection remains active at controller Native scale");
+        MetalFxSpatialScaling.clearBenchmarkOverride();
+
         // Clean up
         MetalFxSpatialScaling.setRequestedMode(SpatialScalingMode.OFF);
         MetallumDrsController.reset();
         MetallumDrsController.setEnabled(false);
+    }
+
+    private static void testRendererGpuSampleAge() {
+        int age = 0;
+        age = MetalFxUpscaling.advanceRendererGpuSampleAgeForFrame(age, 10L, 9L);
+        require(age == 1, "renderer GPU sample age advances on a new source frame");
+        age = MetalFxUpscaling.advanceRendererGpuSampleAgeForFrame(age, 10L, 10L);
+        require(age == 1, "duplicate telemetry refresh does not age the same source frame twice");
+        for (long frame = 11L; frame <= 69L; frame++) {
+            age = MetalFxUpscaling.advanceRendererGpuSampleAgeForFrame(age, frame, frame - 1L);
+        }
+        require(age == 60, "renderer GPU sample remains fresh through the 60-frame validity window");
+        age = MetalFxUpscaling.advanceRendererGpuSampleAgeForFrame(age, 70L, 69L);
+        require(age == 61, "renderer GPU sample becomes stale after the validity window");
+        require(MetalFxUpscaling.advanceRendererGpuSampleAgeForFrame(age, Long.MIN_VALUE, 70L) == age,
+                "missing frame token does not invent sample age");
     }
 
     private static void expectIllegalArgument(final Runnable action, final String message) {

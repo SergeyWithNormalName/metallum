@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "id": "metallum:twilight",
+  "name": "Pearl Mist",
+  "nameKey": "metallum.style.twilight",
+  "celestial": {
+    "normalSunColor": [1.0, 0.96, 0.91],
+    "horizonSunColor": [1.0, 0.82, 0.72],
+    "sunTransitionMinAltitude": 0.025,
+    "sunTransitionMaxAltitude": 0.46,
+    "sunIntensityScale": 0.78,
+    "moonColor": [0.82, 0.88, 0.96],
+    "moonIntensityScale": 0.09,
+    "moonPhaseFloor": 0.05,
+    "moonPhaseResponse": 0.95,
+    "daySkyTint": [1.16, 1.1, 1.0],
+    "sunsetSkyTint": [1.0, 0.88, 0.82],
+    "nightSkyTint": [0.78, 0.84, 0.93],
+    "skyIntensityScale": 1.31,
+    "dayAmbientTint": [1.04, 1.07, 1.11],
+    "nightAmbientTint": [0.8, 0.86, 0.94],
+    "ambientIntensityScale": 1.47
+  },
+  "atmosphere": {
+    "fogDistanceStartRatio": 0.25,
+    "sunsetAtmosphereWeight": 0.44,
+    "nightCoolWeight": 0.34,
+    "rainDistanceScale": 0.3,
+    "thunderDistanceScale": 0.26,
+    "weatherDarkeningScale": 0.12,
+    "dayAtmosphereWeight": 0.96,
+    "dayAtmosphereTint": [1.0, 0.996, 0.98],
+    "mistDensity": 0.86
+  },
+  "clouds": {
+    "thickness": 0.51,
+    "softness": 0.91,
+    "rim": 0.24
+  },
+  "water": {
+    "enhanced": true,
+    "preservesPreReflectionAppearance": false,
+    "waveStrength": 0.48,
+    "displacementStrength": 0.25,
+    "reflectionStrength": 1.0,
+    "skyReflectionStrength": 0.72,
+    "refractionStrength": 0.35,
+    "reflectionBodyStrength": 0.78,
+    "causticStrength": 0.24,
+    "roughness": 0.055,
+    "transmission": 0.35,
+    "opticalDepth": 0.85,
+    "absorption": [0.14, 0.075, 0.045]
+  },
+  "lighting": {
+    "giDiffuseStrength": 1.08,
+    "thinSssStrength": 1.05,
+    "localGodRayStrength": 1.05,
+    "plantSwayStrength": 0.55
+  },
+  "postProcess": {
+    "hdrStrength": 1.0,
+    "bloomStrength": 0.22,
+    "godRayIntensity": 0.3,
+    "sunsetWarmth": 1.0,
+    "thinSssUserStrength": 1.0,
+    "exposureEv": 0.54,
+    "contrast": 0.85,
+    "saturation": 0.74,
+    "vibrance": 0.03,
+    "whiteBalanceTemp": -0.04,
+    "vignetteStrength": 0.035
+  }
+}

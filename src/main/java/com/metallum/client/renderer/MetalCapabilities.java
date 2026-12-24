@@ -23,6 +23,12 @@ public final class MetalCapabilities {
         METALFX_SPATIAL,
         METALFX_TEMPORAL,
         METALFX_FRAME_INTERPOLATION,
+        METALFX_SPATIAL_FRAME_INTERPOLATION,
+        METALFX_TEMPORAL_PROFILE_ELIGIBLE,
+        METALFX_TEMPORAL_FORTY_PERCENT,
+        METALFX_FIXED_TEMPORAL_INTERPOLATION_ELIGIBLE,
+        METALFX_DYNAMIC_TEMPORAL_INTERPOLATION_ELIGIBLE,
+        METALFX_SPATIAL_INTERPOLATION_ELIGIBLE,
         METALFX_TEMPORAL_METAL4,
         METALFX_FRAME_INTERPOLATION_METAL4,
         REQUIRED_TEXTURE_FORMATS_USAGES,
@@ -128,6 +134,12 @@ public final class MetalCapabilities {
     static final long NATIVE_DISPLAY_HEADROOM = 1L << 15;
     static final long NATIVE_TEMPORAL_PROFILE = 1L << 16;
     static final long NATIVE_FRAME_INTERPOLATION_PROFILE = 1L << 17;
+    static final long NATIVE_SPATIAL_FRAME_INTERPOLATION_PROFILE = 1L << 18;
+    static final long NATIVE_TEMPORAL_PROFILE_ELIGIBLE = 1L << 19;
+    static final long NATIVE_FIXED_TEMPORAL_INTERPOLATION_ELIGIBLE = 1L << 20;
+    static final long NATIVE_SPATIAL_INTERPOLATION_ELIGIBLE = 1L << 21;
+    static final long NATIVE_DYNAMIC_TEMPORAL_INTERPOLATION_ELIGIBLE = 1L << 22;
+    static final long NATIVE_TEMPORAL_FORTY_PERCENT = 1L << 23;
     static final int NATIVE_REFRESH_SHIFT = 48;
     static final long NATIVE_REFRESH_MASK = 0xffffL << NATIVE_REFRESH_SHIFT;
 
@@ -227,6 +239,18 @@ public final class MetalCapabilities {
                 Feature.METALFX_TEMPORAL, Evidence.FRAMEWORK_DEVICE_QUERY);
         addNative(features, evidence, nativeSnapshot, NATIVE_METALFX_FRAME_INTERPOLATION,
                 Feature.METALFX_FRAME_INTERPOLATION, Evidence.FRAMEWORK_DEVICE_QUERY);
+        addNative(features, evidence, nativeSnapshot, NATIVE_SPATIAL_FRAME_INTERPOLATION_PROFILE,
+                Feature.METALFX_SPATIAL_FRAME_INTERPOLATION, Evidence.RUNTIME_PROBE);
+        addNative(features, evidence, nativeSnapshot, NATIVE_TEMPORAL_PROFILE_ELIGIBLE,
+                Feature.METALFX_TEMPORAL_PROFILE_ELIGIBLE, Evidence.COMBINED_VALIDATION);
+        addNative(features, evidence, nativeSnapshot, NATIVE_TEMPORAL_FORTY_PERCENT,
+                Feature.METALFX_TEMPORAL_FORTY_PERCENT, Evidence.COMBINED_VALIDATION);
+        addNative(features, evidence, nativeSnapshot, NATIVE_FIXED_TEMPORAL_INTERPOLATION_ELIGIBLE,
+                Feature.METALFX_FIXED_TEMPORAL_INTERPOLATION_ELIGIBLE, Evidence.COMBINED_VALIDATION);
+        addNative(features, evidence, nativeSnapshot, NATIVE_DYNAMIC_TEMPORAL_INTERPOLATION_ELIGIBLE,
+                Feature.METALFX_DYNAMIC_TEMPORAL_INTERPOLATION_ELIGIBLE, Evidence.COMBINED_VALIDATION);
+        addNative(features, evidence, nativeSnapshot, NATIVE_SPATIAL_INTERPOLATION_ELIGIBLE,
+                Feature.METALFX_SPATIAL_INTERPOLATION_ELIGIBLE, Evidence.COMBINED_VALIDATION);
         addNative(features, evidence, nativeSnapshot, NATIVE_METALFX_TEMPORAL_METAL4,
                 Feature.METALFX_TEMPORAL_METAL4, Evidence.FRAMEWORK_METAL4_QUERY);
         addNative(features, evidence, nativeSnapshot, NATIVE_METALFX_FRAME_INTERPOLATION_METAL4,
@@ -305,6 +329,34 @@ public final class MetalCapabilities {
 
     public FrameInterpolationProfile frameInterpolationProfile() {
         return this.frameInterpolationProfile;
+    }
+
+    /** Eligibility allows runtime workspace creation but carries no factory evidence. */
+    public boolean canAttemptTemporalWorkspace() {
+        return supports(Feature.METALFX_TEMPORAL)
+                && (this.temporalProfile.diagnosticsSupported()
+                    || (supports(Feature.REQUIRED_TEXTURE_FORMATS_USAGES)
+                        && supports(Feature.METALFX_TEMPORAL_PROFILE_ELIGIBLE)));
+    }
+
+    public boolean canAttemptFixedTemporalFrameInterpolation() {
+        return supports(Feature.METALFX_FRAME_INTERPOLATION)
+                && canAttemptTemporalWorkspace()
+                && (this.frameInterpolationProfile.nativeProfileValidated()
+                    || supports(Feature.METALFX_FIXED_TEMPORAL_INTERPOLATION_ELIGIBLE));
+    }
+
+    public boolean canAttemptDynamicTemporalFrameInterpolation() {
+        return canAttemptFixedTemporalFrameInterpolation()
+                && supports(Feature.METALFX_DYNAMIC_TEMPORAL_INTERPOLATION_ELIGIBLE);
+    }
+
+    public boolean canAttemptSpatialFrameInterpolation() {
+        return supports(Feature.METALFX_FRAME_INTERPOLATION)
+                && supports(Feature.METALFX_SPATIAL)
+                && supports(Feature.REQUIRED_TEXTURE_FORMATS_USAGES)
+                && (supports(Feature.METALFX_SPATIAL_FRAME_INTERPOLATION)
+                    || supports(Feature.METALFX_SPATIAL_INTERPOLATION_ELIGIBLE));
     }
 
     public DisplayCapabilities displayCapabilities() {

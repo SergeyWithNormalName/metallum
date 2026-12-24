@@ -18,8 +18,23 @@ public record AdvancedLight(
         int priority,
         boolean denseCellEligible,
         ShadowEmitterFootprint shadowEmitterFootprint,
-        LocalShadowSourceClass shadowSourceClass
+        LocalShadowSourceClass shadowSourceClass,
+        LightTemplate.EmitterShape emitterShape
 ) {
+    public boolean fullCubeEmitter() {
+        return emitterShape == LightTemplate.EmitterShape.CUBE;
+    }
+
+    public AdvancedLight(long stableId, long generation, LightSourceKind kind,
+            double x, double y, double z, float radius, float red, float green, float blue,
+            float intensity, int priority, boolean denseCellEligible,
+            ShadowEmitterFootprint shadowEmitterFootprint, LocalShadowSourceClass shadowSourceClass,
+            boolean fullCubeEmitter) {
+        this(stableId, generation, kind, x, y, z, radius, red, green, blue, intensity, priority,
+                denseCellEligible, shadowEmitterFootprint, shadowSourceClass,
+                fullCubeEmitter ? LightTemplate.EmitterShape.CUBE : LightTemplate.EmitterShape.NONE);
+    }
+
     public AdvancedLight(
             final long stableId,
             final long generation,
@@ -35,7 +50,7 @@ public record AdvancedLight(
             final int priority
     ) {
         this(stableId, generation, kind, x, y, z, radius, red, green, blue,
-                intensity, priority, false, ShadowEmitterFootprint.empty(), defaultShadowSourceClass(kind));
+                intensity, priority, false, ShadowEmitterFootprint.empty(), defaultShadowSourceClass(kind), false);
     }
 
     public AdvancedLight(
@@ -55,7 +70,29 @@ public record AdvancedLight(
     ) {
         this(stableId, generation, kind, x, y, z, radius, red, green, blue,
                 intensity, priority, denseCellEligible, ShadowEmitterFootprint.empty(),
-                defaultShadowSourceClass(kind));
+                defaultShadowSourceClass(kind), false);
+    }
+
+    public AdvancedLight(
+            final long stableId, final long generation, final LightSourceKind kind,
+            final double x, final double y, final double z, final float radius,
+            final float red, final float green, final float blue, final float intensity,
+            final int priority, final boolean denseCellEligible, final boolean fullCubeEmitter
+    ) {
+        this(stableId, generation, kind, x, y, z, radius, red, green, blue, intensity,
+                priority, denseCellEligible, ShadowEmitterFootprint.empty(),
+                defaultShadowSourceClass(kind), fullCubeEmitter);
+    }
+
+    public AdvancedLight(
+            final long stableId, final long generation, final LightSourceKind kind,
+            final double x, final double y, final double z, final float radius,
+            final float red, final float green, final float blue, final float intensity,
+            final int priority, final boolean denseCellEligible, final LightTemplate.EmitterShape emitterShape
+    ) {
+        this(stableId, generation, kind, x, y, z, radius, red, green, blue, intensity,
+                priority, denseCellEligible, ShadowEmitterFootprint.empty(),
+                defaultShadowSourceClass(kind), emitterShape);
     }
 
     public AdvancedLight(
@@ -76,7 +113,19 @@ public record AdvancedLight(
     ) {
         this(stableId, generation, kind, x, y, z, radius, red, green, blue,
                 intensity, priority, denseCellEligible, shadowEmitterFootprint,
-                defaultShadowSourceClass(kind));
+                defaultShadowSourceClass(kind), false);
+    }
+
+    public AdvancedLight(
+            final long stableId, final long generation, final LightSourceKind kind,
+            final double x, final double y, final double z, final float radius,
+            final float red, final float green, final float blue, final float intensity,
+            final int priority, final boolean denseCellEligible,
+            final ShadowEmitterFootprint shadowEmitterFootprint,
+            final LocalShadowSourceClass shadowSourceClass
+    ) {
+        this(stableId, generation, kind, x, y, z, radius, red, green, blue, intensity,
+                priority, denseCellEligible, shadowEmitterFootprint, shadowSourceClass, false);
     }
 
     /** Camera-independent section order and final stable-id tie-break. */
@@ -120,7 +169,7 @@ public record AdvancedLight(
         }
         // Reuse the exact parameter validation used before materialization.
         new LightTemplate(kind, x, y, z, radius, red, green, blue, intensity, priority,
-                denseCellEligible);
+                denseCellEligible, emitterShape);
     }
 
     /** Compacted emitters use their exact member cells; ordinary lights use their source cell. */
@@ -149,7 +198,8 @@ public record AdvancedLight(
                 this.priority,
                 this.denseCellEligible,
                 this.shadowEmitterFootprint,
-                this.shadowSourceClass
+                this.shadowSourceClass,
+                this.emitterShape
         );
     }
 

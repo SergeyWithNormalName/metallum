@@ -6,8 +6,9 @@ import com.metallum.client.hdr.SceneLinearClearColor;
 import com.metallum.client.lighting.reflection.VertexReflectionExperiment;
 import com.metallum.client.metal.render.bridge.MetalNativeBridge;
 import com.metallum.client.metal.render.mtl.*;
-import com.metallum.client.sodium.SodiumLightSidecar;
-import com.metallum.client.sodium.SodiumLightSidecarPacking;
+import com.metallum.client.compat.sodium.SodiumLightSidecar;
+import com.metallum.client.compat.sodium.SodiumLightSidecarPacking;
+import com.metallum.client.renderer.terrain.TerrainIndirectDrawAccess;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.IndexType;
 import com.mojang.blaze3d.buffers.GpuBuffer;
@@ -38,7 +39,7 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 @Environment(EnvType.CLIENT)
-final class MetalRenderPass implements RenderPassBackend {
+final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAccess {
     static final boolean VALIDATION = SharedConstants.IS_RUNNING_IN_IDE;
     static final int MAX_VERTEX_BUFFERS = RenderPass.MAX_VERTEX_BUFFERS;
     private final MetalDevice device;
@@ -59,6 +60,7 @@ final class MetalRenderPass implements RenderPassBackend {
     private long dirtyDescriptorMask;
     @Nullable
     private MetalCompiledRenderPipeline compiledPipeline;
+    @Nullable private RenderPipeline signedMetalLabObservedPipeline;
     @Nullable
     private GpuBuffer indexBuffer;
     private MTLIndexType indexType = MTLIndexType.UInt16;
@@ -66,6 +68,11 @@ final class MetalRenderPass implements RenderPassBackend {
     private boolean scissorDirty = true;
     private boolean vertexBuffersDirty = true;
     private boolean pipelineDirty = true;
+    private boolean zeroSkyDrawRequested;
+    private boolean waterOnlyDrawRequested;
+    // Adjacent regions can share the water pipeline. A mixed or ordinary draw
+    // must switch back even when the logical RenderPipeline did not change.
+    private boolean boundWaterOnlyRequest;
     private boolean lastSidecarRuntimeActive;
     private int boundSidecarControlSlot = -1;
     private boolean boundSidecarControlEnabled;
@@ -75,9 +82,15 @@ final class MetalRenderPass implements RenderPassBackend {
     private MTLRenderCommandEncoder boundAdvancedRenderEncoder;
     @Nullable
     private MTLRenderCommandEncoder boundG5TerrainRenderEncoder;
+    @Nullable
+    private MTLRenderCommandEncoder boundTerrainWorldLightsRenderEncoder;
     private boolean advancedLightingPipeline;
+    private boolean labPbrTerrainPipeline;
+    private boolean thinShadowAtlas;
     private boolean g5TerrainPipeline;
+    private boolean terrainLightingPipeline;
     private boolean compactPositionCarrierPipeline;
+    private SignedMetalLabWriterKind signedMetalLabWriterKind = SignedMetalLabWriterKind.NONE;
     private boolean compactPositionDrawGateHeld;
     private boolean compactPositionDrawPrepared;
     private long boundCompactPositionRevision = Long.MIN_VALUE;
@@ -121,9 +134,34 @@ final class MetalRenderPass implements RenderPassBackend {
         }
     }
 
+    private boolean waterHiZReceiverPass;
+
     @Override
     public void setPipeline(final @NonNull RenderPipeline pipeline) {
-        MetalCompiledRenderPipeline compiled = device.getOrCompilePipeline(pipeline);
+        RenderPipeline selectedPipeline = HalfDiffuseRenderer.pipeline(WaterReducedReflectionRenderer.pipeline(pipeline));
+        MetalCompiledRenderPipeline compiled = device.getOrCompilePipeline(selectedPipeline);
+        this.waterHiZReceiverPass = WaterReducedReflectionRenderer.isHiZReceiverPipeline(selectedPipeline);
+        if (this.waterHiZReceiverPass) {
+            var target = WaterReducedReflectionRenderer.activeTarget();
+            if (!compiled.isValid() || target == null || target.getColorTexture() != this.colorTexture.texture()) {
+                throw new IllegalStateException("Water Hi-Z receiver pass must use its own normal/depth target");
+            }
+        }
+        if (HalfDiffuseRenderer.isCapture(selectedPipeline)) {
+            var capture = HalfDiffuseRenderer.activeTarget();
+            if (!compiled.isValid() || capture == null || capture.getColorTexture() != this.colorTexture.texture()) {
+                throw new IllegalStateException("Half diffuse must use a valid capture pipeline and target");
+            }
+            HalfDiffuseRenderer.captureBound(selectedPipeline);
+        }
+        WaterReducedReflectionRenderer.capturePipelineBound(selectedPipeline);
+        this.labPbrTerrainPipeline = NativeTerrainRaster.isNativeTerrainPipeline(selectedPipeline);
+        if (MetalGpuTiming.isEnabled()) {
+            commandEncoder.selectOpaqueTerrainTiming(labPbrTerrainPipeline
+                    && "pipeline/cutout_terrain".equals(selectedPipeline.getLocation().getPath()));
+        }
+        this.signedMetalLabObservedPipeline = selectedPipeline;
+        this.device.observeSignedMetalLabPipeline(selectedPipeline, (MetalGpuTexture)this.colorTexture.texture(), false);
         if (compiled.sceneColorRole() && !SunShadowRenderer.isRendering()) {
             ((MetalGpuTexture) this.colorTexture.texture()).markSceneColorClearRole();
         }
@@ -318,10 +356,13 @@ final class MetalRenderPass implements RenderPassBackend {
         drawIndexedIndirectOwned(indirectBuffer, indirectBufferOffset, drawCount, 0L);
     }
 
-    void drawIndexedIndirectOwned(
+    @Override
+    public void drawIndexedIndirectOwned(
             final @NonNull GpuBufferSlice commands,
             final int drawCount,
-            final long drawnG5CarrierSlices
+            final long drawnG5CarrierSlices,
+            final boolean zeroSky,
+            final boolean waterOnly
     ) {
         if (suppressUnsupportedMaterialDraw()) {
             return;
@@ -334,12 +375,16 @@ final class MetalRenderPass implements RenderPassBackend {
         if (commandBuffer.hasCpuVisibleStorage()) {
             throw new IllegalArgumentException("Prepared Sodium indirect commands must use private GPU storage");
         }
-        drawIndexedIndirectOwned(
-                commandBuffer,
-                commands.offset(),
-                drawCount,
-                drawnG5CarrierSlices
-        );
+        this.zeroSkyDrawRequested = zeroSky;
+        this.waterOnlyDrawRequested = waterOnly && !zeroSky;
+        if (zeroSky) this.pipelineDirty = true;
+        try {
+            drawIndexedIndirectOwned(commandBuffer, commands.offset(), drawCount, drawnG5CarrierSlices);
+        } finally {
+            if (zeroSky) this.pipelineDirty = true;
+            this.zeroSkyDrawRequested = false;
+            this.waterOnlyDrawRequested = false;
+        }
     }
 
     private void drawIndexedIndirectOwned(
@@ -440,7 +485,7 @@ final class MetalRenderPass implements RenderPassBackend {
             if (scissorDirty
                     || vertexBuffersDirty
                     || dirtyDescriptorMask != 0L
-                    || pipelineDirty
+                    || pipelineDirty || boundWaterOnlyRequest
                     || (compiledPipeline != null
                     && compiledPipeline.usesSodiumLightSidecar()
                     && this.boundRenderEncoder != enc)) {
@@ -449,6 +494,7 @@ final class MetalRenderPass implements RenderPassBackend {
             rejectAlternateCompactPositionCarrierDraw("drawMultipleIndexed");
             MetalGpuBuffer nativeIndexBuffer = (MetalGpuBuffer) indexBuffer;
             drawIndexedNative(enc, nativeIndexBuffer, draw.firstIndex(), draw.indexCount(), draw.baseVertex(), 1, drawIndexType, 0);
+            if (this.g5TerrainPipeline) this.device.reportVanillaGiTerrainDraw(enc);
         }
     }
 
@@ -540,7 +586,7 @@ final class MetalRenderPass implements RenderPassBackend {
 
     private boolean suppressUnsupportedMaterialDraw() {
         MetalCompiledRenderPipeline pipeline = this.compiledPipeline;
-        if (pipeline == null) {
+        if (pipeline == null || this.waterHiZReceiverPass || HalfDiffuseRenderer.isCapture(this.signedMetalLabObservedPipeline)) {
             return false;
         }
         MetalGpuTexture colorAttachment = (MetalGpuTexture) this.colorTexture.texture();
@@ -572,6 +618,19 @@ final class MetalRenderPass implements RenderPassBackend {
             return MTLPixelFormat.Invalid;
         }
         return ((MetalGpuTexture) depthTexture.texture()).mtlStencilPixelFormat();
+    }
+
+    SparseSolidMissCapture sparseMissAttachments() {
+        return SparseSolidMissCapture.attachments(this.signedMetalLabObservedPipeline,
+                (MetalGpuTexture) this.colorTexture.texture());
+    }
+
+    boolean sparseMissErase() {
+        return SparseSolidMissCapture.erase(this.signedMetalLabObservedPipeline);
+    }
+
+    RenderPass.RenderArea renderArea() {
+        return renderArea;
     }
 
     void materializePendingClear() {
@@ -607,6 +666,9 @@ final class MetalRenderPass implements RenderPassBackend {
         SceneLinearClearColor.Rgb linearClear = decodeClearColor
                 ? SceneLinearClearColor.extendedSrgbToLinear(clearColor.x(), clearColor.y(), clearColor.z())
                 : null;
+        this.device.beforeSignedMetalLabPrimaryPass(colorAttachment,
+                depthTextureView == null ? null : (MetalGpuTexture) depthTexture.texture(),
+                signedMetalLabCoveringKind(materialSceneAttachment, clearColorNow || clearDepthNow));
         MTLRenderCommandEncoder encoder = commandEncoder.renderCommandEncoder(
                 colorTextureView,
                 depthTextureView,
@@ -626,6 +688,30 @@ final class MetalRenderPass implements RenderPassBackend {
         clearColor = null;
         clearDepthEnabled = false;
         return encoder;
+    }
+
+    /** Failure-only context: no draw, encoder, PSO compilation or resource allocation. */
+    String signedMetalLabPrimaryPassContext() {
+        MetalGpuTexture color = (MetalGpuTexture) this.colorTexture.texture();
+        boolean materialScene = color.hasSceneColorClearRole() && !color.hasDisplaySdrColorRole();
+        boolean preflighted = this.compiledPipeline != null
+                && !MetalNativeBridge.isNullHandle(this.compiledPipeline.getPreflightedSignedMetalLabPipeline(
+                        colorAttachmentFormat(), depthAttachmentFormat(), stencilAttachmentFormat(), materialScene));
+        return "pipeline=" + (this.signedMetalLabObservedPipeline == null ? "NONE"
+                : this.signedMetalLabObservedPipeline.getLocation())
+                + " compiled_pipeline=" + (this.compiledPipeline != null) + " preflighted=" + preflighted
+                + " color_format=" + colorAttachmentFormat().value + " depth_format=" + depthAttachmentFormat().value
+                + " stencil_format=" + stencilAttachmentFormat().value + " clear_color=" + (this.clearColor != null)
+                + " clear_depth=" + this.clearDepthEnabled;
+    }
+
+    private SignedMetalLabWriterKind signedMetalLabCoveringKind(boolean materialScene, boolean pendingClear) {
+        if (!this.device.hasSignedMetalLabGeneration()) return SignedMetalLabWriterKind.NONE;
+        if (compiledPipeline == null) return pendingClear ? SignedMetalLabWriterKind.ZERO_ONLY : SignedMetalLabWriterKind.NONE;
+        if (MetalNativeBridge.isNullHandle(compiledPipeline.getPreflightedSignedMetalLabPipeline(
+                colorAttachmentFormat(), depthAttachmentFormat(), stencilAttachmentFormat(), materialScene)))
+            return SignedMetalLabWriterKind.NONE;
+        return compiledPipeline.signedMetalLabWriterKind(colorAttachmentFormat(), materialScene);
     }
 
     GpuBufferSlice.MappedView allocateTransient(final long size, final long alignment, @GpuBuffer.Usage final int usage) {
@@ -773,6 +859,12 @@ final class MetalRenderPass implements RenderPassBackend {
 
         long indexOffsetBytes = (long) firstIndex * indexType.bytes;
         if (primitiveType == MTLPrimitiveType.TriangleFan) {
+            if (firstIndex < 0 || indexOffsetBytes + (long) indexCount * indexType.bytes > nativeIndexBuffer.size()) {
+                throw new IllegalArgumentException("Indexed triangle fan exceeds the source buffer");
+            }
+            if (!nativeIndexBuffer.hasCpuVisibleStorage()) {
+                throw new UnsupportedOperationException("Indexed triangle fans require CPU-visible indices");
+            }
             long fanSize = Math.multiplyExact(Math.multiplyExact((long) indexCount - 2L, 3L), Integer.BYTES);
             try (GpuBufferSlice.MappedView mapped = commandEncoder.transientMemory().allocateGpuMapped(fanSize, Integer.BYTES, GpuBuffer.USAGE_INDEX)) {
                 GpuBufferSlice slice = mapped.slice();
@@ -794,9 +886,13 @@ final class MetalRenderPass implements RenderPassBackend {
     }
 
     private void bindDrawState(final MTLRenderCommandEncoder enc) {
+        this.commandEncoder.noteSignedMetalLabSceneDraw((MetalGpuTexture) this.colorTexture.texture());
         if (compiledPipeline == null) {
             throw new IllegalStateException("Pipeline is missing");
         }
+
+        this.device.observeSignedMetalLabPipeline(this.signedMetalLabObservedPipeline,
+                (MetalGpuTexture)this.colorTexture.texture(), true);
 
         boolean sidecarPipeline = compiledPipeline.usesSodiumLightSidecar();
         if (sidecarPipeline && this.boundRenderEncoder != enc) {
@@ -809,7 +905,7 @@ final class MetalRenderPass implements RenderPassBackend {
             this.vertexBuffersDirty = true;
         }
 
-        if (pipelineDirty) {
+        if (pipelineDirty || waterOnlyDrawRequested != boundWaterOnlyRequest) {
             MTLPixelFormat colorFormat = colorAttachmentFormat();
             MTLPixelFormat depthFormat = depthAttachmentFormat();
             MTLPixelFormat stencilFormat = stencilAttachmentFormat();
@@ -817,16 +913,46 @@ final class MetalRenderPass implements RenderPassBackend {
             MetalGpuTexture colorAttachment = (MetalGpuTexture) this.colorTexture.texture();
             boolean materialSceneAttachment = colorAttachment.hasSceneColorClearRole()
                     && !colorAttachment.hasDisplaySdrColorRole();
-            MemorySegment pipelineHandle = compiledPipeline.getNativePipeline(
-                    colorFormat,
-                    depthFormat,
-                    stencilFormat,
-                    materialSceneAttachment
-            );
+            boolean signedMetalLab = enc.hasSignedMetalLabAttachments();
+            this.signedMetalLabWriterKind = signedMetalLab
+                    ? compiledPipeline.signedMetalLabWriterKind(colorFormat,materialSceneAttachment)
+                    : SignedMetalLabWriterKind.NONE;
+            if (signedMetalLab) {
+                this.commandEncoder.bindSignedMetalLabWriter(
+                        compiledPipeline.hasSignedMetalLabWriter(colorFormat,materialSceneAttachment));
+            }
+            MemorySegment pipelineHandle = MemorySegment.NULL;
+            if (signedMetalLab) {
+                pipelineHandle = compiledPipeline.getPreflightedSignedMetalLabPipeline(
+                        colorFormat, depthFormat, stencilFormat, materialSceneAttachment);
+            } else {
+                if (zeroSkyDrawRequested) {
+                    pipelineHandle = compiledPipeline.getPrewarmedZeroSkyPipeline(
+                            colorFormat, depthFormat, stencilFormat, materialSceneAttachment);
+                } else if (waterOnlyDrawRequested) {
+                    pipelineHandle = compiledPipeline.getPrewarmedWaterPipeline(
+                            colorFormat, depthFormat, stencilFormat, materialSceneAttachment);
+                }
+                if (MetalNativeBridge.isNullHandle(pipelineHandle)) {
+                    pipelineHandle = compiledPipeline.getNativePipeline(
+                            colorFormat, depthFormat, stencilFormat, materialSceneAttachment);
+                }
+            }
             if (MetalNativeBridge.isNullHandle(pipelineHandle)) {
                 throw new IllegalStateException("Native pipeline is unavailable");
             }
             enc.setRenderPipelineState(pipelineHandle);
+            HalfDiffuseRenderer.bind(enc, this.signedMetalLabObservedPipeline);
+            if (this.labPbrTerrainPipeline && this.signedMetalLabObservedPipeline != null
+                    && NativeTerrainRaster.pass(this.signedMetalLabObservedPipeline) == 1) {
+                this.device.bindPlantWind(enc);
+            }
+            if (compiledPipeline.selectsStyledClouds(colorFormat, materialSceneAttachment)) {
+                boolean fallback = compiledPipeline.lodCloudDepth && (this.depthTexture == null
+                        || PlanarReflectionRenderer.isRendering()
+                        || !this.commandEncoder.bindCloudLod(enc, this.depthTexture.texture()));
+                this.device.bindCloudAppearance(enc, colorAttachment, compiledPipeline.steppedCloudMesh(), fallback);
+            }
             this.advancedLightingPipeline = compiledPipeline.selectsAdvancedLighting(
                     colorFormat,
                     materialSceneAttachment
@@ -835,12 +961,16 @@ final class MetalRenderPass implements RenderPassBackend {
                     colorFormat,
                     materialSceneAttachment
             );
+            this.terrainLightingPipeline = compiledPipeline.selectsTerrainLightingPipeline();
+            this.thinShadowAtlas = compiledPipeline.usesThinShadowAtlas();
             this.compactPositionCarrierPipeline =
                     compiledPipeline.selectsCompactPositionCarrierConsumer(
                             colorFormat,
                             materialSceneAttachment
                     );
             this.compactPositionDrawPrepared = false;
+            this.boundTerrainWorldLightsRenderEncoder = null;
+            boundWaterOnlyRequest = waterOnlyDrawRequested;
             pipelineDirty = false;
 
             if (useDepth) {
@@ -863,8 +993,24 @@ final class MetalRenderPass implements RenderPassBackend {
                 }
             }
 
-            enc.setFrontFacingWinding(MTLWinding.Clockwise);
-            enc.setCullMode(compiledPipeline.cullMode());
+            enc.setFrontFacingWinding(PlanarReflectionRenderer.isRenderingGeometryBase()
+                    ? MTLWinding.CounterClockwise : MTLWinding.Clockwise);
+            // Terrain cascades also need the exit faces of solids that cross the
+            // light near plane. Sodium's shadow batch includes those faces.
+            enc.setCullMode(SunShadowRenderer.activeCascadeToken() != 0L
+                    ? MTLCullMode.None : compiledPipeline.cullMode());
+            if (compiledPipeline.lodFogApply) {
+                var fog = this.samplers.get("uSourceColorTexture");
+                this.device.captureDistantFog(fog == null ? null : fog.textureView());
+            }
+            if (compiledPipeline.lodComposite && this.depthTexture != null) {
+                TextureViewAndSampler lod = this.samplers.get("uDhDepthTexture");
+                this.commandEncoder.captureLodDepth(this.depthTexture.texture(),
+                        lod == null ? null : lod.textureView(), this.uniforms.get("compositeFragUniformBlock"));
+            }
+            if (compiledPipeline.lodLightingSlot >= 0 || compiledPipeline.lodWater) {
+                this.device.bindLodLighting(enc, compiledPipeline.lodLightingSlot);
+            }
             enc.setTriangleFillMode(compiledPipeline.fillMode());
 
             // A pipeline switch can leave dirty bits from the previous numeric layout.
@@ -885,7 +1031,6 @@ final class MetalRenderPass implements RenderPassBackend {
                 this.boundG5TerrainRenderEncoder = enc;
             }
         }
-
         if (scissorDirty) {
             pushEffectiveScissor(enc);
             scissorDirty = false;
@@ -919,6 +1064,76 @@ final class MetalRenderPass implements RenderPassBackend {
         }
 
         dirtyDescriptorMask = 0L;
+        if (this.advancedLightingPipeline
+                && this.terrainLightingPipeline
+                && this.boundTerrainWorldLightsRenderEncoder != enc) {
+            this.device.bindTerrainWorldLights(enc);
+            this.boundTerrainWorldLightsRenderEncoder = enc;
+        }
+        // External slots can be overwritten by intervening entity/UI pipelines. Bind after
+        // named descriptors on every terrain draw, including clean and indirect draws.
+        if ((this.advancedLightingPipeline && this.labPbrTerrainPipeline) || this.thinShadowAtlas) {
+            bindLabPbrTextures(enc);
+        }
+        // Intentionally outside all dirty branches: clean-state and indirect producer draws must
+        // recheck their actual Globals/block bindings immediately before the native draw callbacks.
+        if (enc.hasSignedMetalLabAttachments())
+            this.commandEncoder.checkSignedMetalLabDrawInputs(this, this.signedMetalLabWriterKind);
+    }
+
+    private void bindLabPbrTextures(final MTLRenderCommandEncoder enc) {
+        MetalCompiledRenderPipeline.ResourceBinding block = currentBinding("u_BlockTex");
+        if (block == null) block = currentBinding("Sampler0");
+        GpuTextureView base = block != null
+                && this.resourcesByBindingIndex[block.bindingIndex()] instanceof TextureViewAndSampler actual
+                ? actual.textureView() : null;
+        var atlases = com.metallum.client.material.labpbr.LabPbrAtlasRegistry.bindingsFor(base);
+        var specular = atlases.specular();
+        if (this.thinShadowAtlas) {
+            // The cutout caster reads only raw blue. Keep the solid caster texture-free.
+            enc.setTexture(((MetalGpuTextureView) specular.getTextureView()).nativeHandle(),
+                    com.metallum.client.material.labpbr.LabPbrBindingAbi.SPECULAR_SLOT,
+                    MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+            return;
+        }
+        var normal = atlases.normal();
+        enc.setTextureAndSampler(((MetalGpuTextureView) normal.getTextureView()).nativeHandle(),
+                ((MetalGpuSampler) normal.getSampler()).unbiasedNativeHandle(),
+                com.metallum.client.material.labpbr.LabPbrBindingAbi.NORMAL_SLOT,
+                MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+        enc.setTextureAndSampler(((MetalGpuTextureView) specular.getTextureView()).nativeHandle(),
+                ((MetalGpuSampler) specular.getSampler()).unbiasedNativeHandle(),
+                com.metallum.client.material.labpbr.LabPbrBindingAbi.SPECULAR_SLOT,
+                MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+    }
+
+    /** Reads the ACTUAL remapped descriptors that bindDrawState pushes, including its clean-state
+     * path. The lab frame invokes this only for the compile-module-associated Geometry producer;
+     * zero-only covering variants have no u_Globals requirement. The installed generation owner
+     * captures these descriptors on the first Geometry draw, after any sky/clear prefix.
+     */
+    boolean isSignedMetalLabGeometryProducer() {
+        if (this.compiledPipeline == null) return false;
+        var color = (MetalGpuTexture) this.colorTexture.texture();
+        return this.compiledPipeline.signedMetalLabWriterKind(colorAttachmentFormat(),
+                color.hasSceneColorClearRole() && !color.hasDisplaySdrColorRole())
+                == SignedMetalLabWriterKind.GEOMETRY_NEUTRAL_METAL;
+    }
+
+    boolean checkSignedMetalBoundInputs(SignedMetalLabBoundInputs inputs, boolean capture) {
+        if (this.compiledPipeline == null) return false;
+        var globals = this.compiledPipeline.resource("u_Globals");
+        var block = this.compiledPipeline.resource("u_BlockTex");
+        if (globals == null || block == null
+                || globals.kind() != MetalCompiledRenderPipeline.ResourceKind.UNIFORM_BUFFER
+                || (globals.stageMask() & MetalCompiledRenderPipeline.STAGE_VERTEX) == 0
+                || block.kind() != MetalCompiledRenderPipeline.ResourceKind.SAMPLED_IMAGE
+                || (block.stageMask() & MetalCompiledRenderPipeline.STAGE_FRAGMENT) == 0
+                || !(this.resourcesByBindingIndex[globals.bindingIndex()] instanceof GpuBufferSlice actualGlobals)
+                || !(this.resourcesByBindingIndex[block.bindingIndex()] instanceof TextureViewAndSampler actualBlock)
+                || !(actualBlock.textureView() instanceof MetalGpuTextureView actualView)
+                || !(actualBlock.sampler() instanceof MetalGpuSampler actualSampler)) return false;
+        return inputs.accept(actualGlobals, actualView, actualSampler, capture);
     }
 
     private MTLPrimitiveType primitiveTopology() {
@@ -976,6 +1191,7 @@ final class MetalRenderPass implements RenderPassBackend {
         this.boundSidecarControlSlot = -1;
         this.boundAdvancedRenderEncoder = null;
         this.boundG5TerrainRenderEncoder = null;
+        this.boundTerrainWorldLightsRenderEncoder = null;
         this.compactPositionDrawPrepared = false;
         this.boundCompactPositionRevision = Long.MIN_VALUE;
         if (this.compiledPipeline != null) {

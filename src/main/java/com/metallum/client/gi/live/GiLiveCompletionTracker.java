@@ -2,7 +2,7 @@ package com.metallum.client.gi.live;
 
 import org.jspecify.annotations.Nullable;
 
-/** Fixed-storage proof and failure budget for one native-accepted asynchronous G6 batch. */
+/** Fixed-storage completion proof and consecutive native failure count for one G6 batch. */
 final class GiLiveCompletionTracker {
     static final int MAX_ASYNC_COMPLETION_FAILURES = 3;
 
@@ -92,6 +92,10 @@ final class GiLiveCompletionTracker {
     }
 
     void beginEpoch() {
+        this.consecutiveFailures = 0;
+    }
+
+    void resetFailureStreak() {
         this.consecutiveFailures = 0;
     }
 

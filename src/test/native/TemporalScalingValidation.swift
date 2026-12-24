@@ -146,12 +146,12 @@ private enum TemporalScalingValidation {
             throw ValidationError.failed("No Metal device")
         }
         try require(MTLFXTemporalScalerDescriptor.supportsDevice(device), "MetalFX Temporal unsupported")
-        // 288x180 lets every exposed scale resolve exactly: 3/4, 1/2 and 1/3.
-        try validatePreset(device: device, inputWidth: 216, inputHeight: 135,
-                           outputWidth: 288, outputHeight: 180, label: "Quality")
-        try validatePreset(device: device, inputWidth: 144, inputHeight: 90,
-                           outputWidth: 288, outputHeight: 180, label: "Performance")
-        try validatePreset(device: device, inputWidth: 96, inputHeight: 60,
-                           outputWidth: 288, outputHeight: 180, label: "Ultra Performance")
+        // 320x200 exactly represents the production 75%, 50% and 40% presets.
+        try validatePreset(device: device, inputWidth: 240, inputHeight: 150,
+                           outputWidth: 320, outputHeight: 200, label: "Quality")
+        try validatePreset(device: device, inputWidth: 160, inputHeight: 100,
+                           outputWidth: 320, outputHeight: 200, label: "Performance")
+        try validatePreset(device: device, inputWidth: 128, inputHeight: 80,
+                           outputWidth: 320, outputHeight: 200, label: "Ultra Performance")
     }
 }

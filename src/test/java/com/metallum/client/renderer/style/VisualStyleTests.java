@@ -7,6 +7,7 @@ import com.metallum.client.renderer.GlobalIlluminationMode;
 import com.metallum.client.renderer.temporal.FrameState;
 import com.metallum.client.renderer.temporal.TemporalResetEvents;
 
+import java.io.InputStream;
 import java.util.EnumSet;
 import java.util.Set;
 
@@ -20,8 +21,10 @@ public final class VisualStyleTests {
     }
 
     public static void main(final String[] args) {
+        WaterFogTransitionTests.main(args);
         testVisualStyleParsing();
         testProfileCoverage();
+        testEmergencyVanillaFallbackHasNoWaveDistortion();
         testConfiguredStyleProfiles();
         testProfileValidation();
         testRendererConfigDefaults();
@@ -44,6 +47,8 @@ public final class VisualStyleTests {
         require(VisualStyle.parse("vanilla") == VisualStyle.VANILLA, "parse vanilla mismatch");
         require(VisualStyle.parse("natural") == VisualStyle.NATURAL, "parse natural mismatch");
         require(VisualStyle.parse("realism") == VisualStyle.REALISM, "parse realism mismatch");
+        require(VisualStyle.parse("painterly") == VisualStyle.PAINTERLY, "parse painterly mismatch");
+        require(VisualStyle.parse("twilight") == VisualStyle.TWILIGHT, "parse twilight mismatch");
         require(VisualStyle.parse("VANILLA") == VisualStyle.VANILLA, "parse uppercase vanilla mismatch");
         require(VisualStyle.parse("  natural  ") == VisualStyle.NATURAL, "parse padded natural mismatch");
         require(VisualStyle.parse(null) == VisualStyle.VANILLA, "parse null did not return default");
@@ -55,14 +60,17 @@ public final class VisualStyleTests {
         require(VisualStyle.VANILLA.persistentName().equals("vanilla"), "persistentName vanilla mismatch");
         require(VisualStyle.NATURAL.persistentName().equals("natural"), "persistentName natural mismatch");
         require(VisualStyle.REALISM.persistentName().equals("realism"), "persistentName realism mismatch");
+        require(VisualStyle.PAINTERLY.persistentName().equals("painterly"), "persistentName painterly mismatch");
+        require(VisualStyle.TWILIGHT.persistentName().equals("twilight"), "persistentName twilight mismatch");
     }
 
     private static void testProfileCoverage() {
         VisualStyle[] values = VisualStyle.values();
-        require(values.length == 3, "Exactly three visual styles must exist");
+        require(values.length == 5, "Expected four styles and the legacy Natural parent");
         require(values[0] == VisualStyle.VANILLA
                 && values[1] == VisualStyle.NATURAL
-                && values[2] == VisualStyle.REALISM, "Unexpected visual style enum order or elements");
+                && values[2] == VisualStyle.REALISM
+                && values[3] == VisualStyle.PAINTERLY && values[4] == VisualStyle.TWILIGHT, "Unexpected visual style enum order or elements");
 
         for (VisualStyle style : values) {
             VisualStyleProfile profile = VisualStyleProfiles.profile(style);
@@ -71,13 +79,48 @@ public final class VisualStyleTests {
             require(profile.atmosphere() != null, "AtmosphereProfile for " + style + " must not be null");
             require(profile.water() != null, "WaterStyleProfile for " + style + " must not be null");
         }
-        require(VisualStyleProfiles.profile(null) != null, "Null style must resolve to safe fallback profile");
-        require(VisualStyleProfiles.profile(VisualStyle.VANILLA).water().shaderPolicyId() == 0,
-                "Vanilla water shader policy id changed");
-        require(VisualStyleProfiles.profile(VisualStyle.NATURAL).water().shaderPolicyId() == 1,
-                "Natural water shader policy id changed");
-        require(VisualStyleProfiles.profile(VisualStyle.REALISM).water().shaderPolicyId() == 2,
-                "Realism water shader policy id changed");
+        require(VisualStyleProfiles.profile((VisualStyle) null) != null
+                        && VisualStyleProfiles.profile((String) null) != null,
+                "Null style must resolve to safe fallback profile");
+        require(!VisualStyleProfiles.profile(VisualStyle.VANILLA).water().enhanced(),
+                "Vanilla water enhanced flag must be false");
+        require(VisualStyleProfiles.profile(VisualStyle.NATURAL).water().enhanced()
+                        && VisualStyleProfiles.profile(VisualStyle.NATURAL).water().preservesPreReflectionAppearance(),
+                "Natural water must enable optics while preserving pre-reflection look");
+        require(VisualStyleProfiles.profile(VisualStyle.REALISM).water().enhanced()
+                        && !VisualStyleProfiles.profile(VisualStyle.REALISM).water().preservesPreReflectionAppearance(),
+                "Realism water must enable full PBR optics");
+        require(close(VisualStyleProfiles.profile(VisualStyle.PAINTERLY).water().displacementStrength(), 0.45f)
+                        && close(VisualStyleProfiles.profile(VisualStyle.TWILIGHT).water().displacementStrength(), 0.25f),
+                "Built-in water displacementStrength values loaded cleanly from JSON");
+        require(close(VisualStyleProfiles.profile(VisualStyle.VANILLA).giDiffuseStrength(), 0.85f)
+                        && close(VisualStyleProfiles.profile(VisualStyle.NATURAL).giDiffuseStrength(), 0.90f)
+                        && close(VisualStyleProfiles.profile(VisualStyle.REALISM).giDiffuseStrength(), 1.00f)
+                        && close(VisualStyleProfiles.profile(VisualStyle.PAINTERLY).giDiffuseStrength(), 1.20f)
+                        && close(VisualStyleProfiles.profile(VisualStyle.TWILIGHT).giDiffuseStrength(), 1.08f),
+                "GI style overrides must load accurate strength multipliers");
+        require(close(VisualStyleProfiles.profile(VisualStyle.VANILLA).thinSssStrength(), 1.00f)
+                        && close(VisualStyleProfiles.profile(VisualStyle.NATURAL).thinSssStrength(), 0.95f)
+                        && close(VisualStyleProfiles.profile(VisualStyle.REALISM).thinSssStrength(), 1.05f)
+                        && close(VisualStyleProfiles.profile(VisualStyle.PAINTERLY).thinSssStrength(), 1.10f)
+                        && close(VisualStyleProfiles.profile(VisualStyle.TWILIGHT).thinSssStrength(), 1.05f),
+                "SSS style overrides must load bounded strength multipliers");
+    }
+
+    private static void testEmergencyVanillaFallbackHasNoWaveDistortion() {
+        ClassLoader missingVanillaResource = new ClassLoader(VisualStyleTests.class.getClassLoader()) {
+            @Override
+            public InputStream getResourceAsStream(final String name) {
+                if ("assets/metallum/styles/vanilla.json".equals(name)) {
+                    return null;
+                }
+                return super.getResourceAsStream(name);
+            }
+        };
+        VisualStyleProfile fallback = new VisualStyleRegistry(missingVanillaResource, null)
+                .resolveOrDefault(VisualStyle.VANILLA.styleId()).profile();
+        require(fallback.water().isVanillaIdentity() && fallback.water().waveStrength() == 0.0f,
+                "Emergency Vanilla fallback must not add water surface distortion");
     }
 
     private static void testConfiguredStyleProfiles() {
@@ -110,9 +153,10 @@ public final class VisualStyleTests {
         require(vanillaAtmo.rainDistanceScale() == 0.0f, "Vanilla rain distance scale must be 0");
         require(vanillaAtmo.thunderDistanceScale() == 0.0f, "Vanilla thunder distance scale must be 0");
         require(vanillaAtmo.weatherDarkeningScale() == 0.0f, "Vanilla weather darkening must be 0");
-        require(vanillaWater.isVanillaIdentity(), "Vanilla water must bypass all L8 water effects");
-        require(vanillaWater.waveStrength() == 0.0f
-                        && vanillaWater.reflectionStrength() == 0.0f
+        require(vanillaWater.isVanillaIdentity(), "Vanilla water profile must remain an exact identity");
+        require(!vanillaWater.enhanced() && vanillaWater.waveStrength() == 0.0f,
+                "Vanilla water must not add surface distortion");
+        require(vanillaWater.reflectionStrength() == 0.0f
                         && vanillaWater.refractionStrength() == 0.0f
                         && vanillaWater.reflectionBodyStrength() == 0.0f
                         && vanillaWater.causticStrength() == 0.0f
@@ -126,27 +170,31 @@ public final class VisualStyleTests {
         require(natural.horizonSunColor().equals(new LinearColor(1.00f, 0.50f, 0.18f)), "Natural horizon sun mismatch");
         require(Math.abs(natural.sunTransitionMinAltitude() - 0.035f) < EPSILON, "Natural sun min altitude mismatch");
         require(Math.abs(natural.sunTransitionMaxAltitude() - 0.42f) < EPSILON, "Natural sun max altitude mismatch");
-        require(Math.abs(natural.sunIntensityScale() - 1.65f) < EPSILON, "Natural sun intensity scale mismatch");
+        require(Math.abs(natural.sunIntensityScale() - 1.72f) < EPSILON, "Natural sun intensity scale mismatch");
         require(natural.moonColor().equals(new LinearColor(0.72f, 0.80f, 1.00f)), "Natural moon color mismatch");
-        require(Math.abs(natural.moonIntensityScale() - 0.10f) < EPSILON, "Natural moon intensity scale mismatch");
+        require(Math.abs(natural.moonIntensityScale() - 0.11f) < EPSILON, "Natural moon intensity scale mismatch");
         require(Math.abs(natural.moonPhaseFloor() - 0.06f) < EPSILON, "Natural moon phase floor mismatch");
         require(Math.abs(natural.moonPhaseResponse() - 0.94f) < EPSILON, "Natural moon phase response mismatch");
+        require(Math.abs(natural.skyIntensityScale() - 1.05f) < EPSILON, "Natural sky intensity scale mismatch");
+        require(Math.abs(natural.ambientIntensityScale() - 1.05f) < EPSILON, "Natural ambient intensity scale mismatch");
 
         require(!naturalAtmo.isVanillaIdentity(), "Natural atmosphere must not be vanilla identity");
-        require(Math.abs(naturalAtmo.fogDistanceStartRatio() - 0.75f) < EPSILON, "Natural start ratio mismatch");
-        require(Math.abs(naturalAtmo.sunsetAtmosphereWeight() - 0.28f) < EPSILON, "Natural sunset weight mismatch");
-        require(Math.abs(naturalAtmo.nightCoolWeight() - 0.12f) < EPSILON, "Natural night cool mismatch");
+        require(Math.abs(naturalAtmo.fogDistanceStartRatio() - 0.72f) < EPSILON, "Natural start ratio mismatch");
+        require(Math.abs(naturalAtmo.sunsetAtmosphereWeight() - 0.32f) < EPSILON, "Natural sunset weight mismatch");
+        require(Math.abs(naturalAtmo.nightCoolWeight() - 0.14f) < EPSILON, "Natural night cool mismatch");
+        require(Math.abs(naturalAtmo.dayAtmosphereWeight() - 0.06f) < EPSILON, "Natural day atmosphere weight mismatch");
         require(Math.abs(naturalAtmo.rainDistanceScale() - 0.15f) < EPSILON, "Natural rain distance scale mismatch");
         require(Math.abs(naturalAtmo.thunderDistanceScale() - 0.15f) < EPSILON, "Natural thunder distance scale mismatch");
         require(Math.abs(naturalAtmo.weatherDarkeningScale() - 0.10f) < EPSILON, "Natural weather darkening mismatch");
         require(!naturalWater.isVanillaIdentity(), "Natural water must retain light enhancements");
         require(naturalWater.preservesPreReflectionAppearance(),
                 "Natural water must preserve the pre-reflection appearance");
-        require(naturalWater.waveStrength() == 1.0f
+        require(naturalWater.waveStrength() == 0.78f
+                        && naturalWater.displacementStrength() == 0.14f
                         && naturalWater.reflectionStrength() == 1.0f
                         && naturalWater.refractionStrength() == 0.28f
                         && naturalWater.reflectionBodyStrength() == 0.0f
-                        && naturalWater.causticStrength() == 1.0f
+                        && naturalWater.causticStrength() == 0.50f
                         && naturalWater.roughness() == 0.055f
                         && naturalWater.transmission() == 0.30f
                         && naturalWater.opticalDepth() == 0.85f
@@ -158,22 +206,30 @@ public final class VisualStyleTests {
         require(realism.horizonSunColor().equals(new LinearColor(1.00f, 0.32f, 0.07f)), "Realism horizon sun mismatch");
         require(Math.abs(realism.sunTransitionMinAltitude() - 0.020f) < EPSILON, "Realism sun min altitude mismatch");
         require(Math.abs(realism.sunTransitionMaxAltitude() - 0.55f) < EPSILON, "Realism sun max altitude mismatch");
-        require(Math.abs(realism.sunIntensityScale() - 1.65f) < EPSILON, "Realism sun intensity scale mismatch");
+        require(Math.abs(realism.sunIntensityScale() - 1.80f) < EPSILON, "Realism sun intensity scale mismatch");
         require(realism.moonColor().equals(new LinearColor(0.90f, 0.94f, 1.00f)), "Realism moon color mismatch");
         require(Math.abs(realism.moonIntensityScale() - 0.085f) < EPSILON, "Realism moon intensity scale mismatch");
         require(Math.abs(realism.moonPhaseFloor() - 0.00f) < EPSILON, "Realism moon phase floor mismatch");
         require(Math.abs(realism.moonPhaseResponse() - 1.00f) < EPSILON, "Realism moon phase response mismatch");
+        require(Math.abs(realism.skyIntensityScale() - 0.96f) < EPSILON, "Realism sky intensity scale mismatch");
+        require(Math.abs(realism.ambientIntensityScale() - 0.90f) < EPSILON, "Realism ambient intensity scale mismatch");
 
         require(!realismAtmo.isVanillaIdentity(), "Realism atmosphere must not be vanilla identity");
-        require(Math.abs(realismAtmo.fogDistanceStartRatio() - 0.55f) < EPSILON, "Realism start ratio mismatch");
-        require(Math.abs(realismAtmo.sunsetAtmosphereWeight() - 0.45f) < EPSILON, "Realism sunset weight mismatch");
-        require(Math.abs(realismAtmo.nightCoolWeight() - 0.22f) < EPSILON, "Realism night cool mismatch");
+        require(Math.abs(realismAtmo.fogDistanceStartRatio() - 0.52f) < EPSILON, "Realism start ratio mismatch");
+        require(Math.abs(realismAtmo.sunsetAtmosphereWeight() - 0.48f) < EPSILON, "Realism sunset weight mismatch");
+        require(Math.abs(realismAtmo.nightCoolWeight() - 0.24f) < EPSILON, "Realism night cool mismatch");
+        require(Math.abs(realismAtmo.dayAtmosphereWeight() - 0.06f) < EPSILON, "Realism day atmosphere weight mismatch");
         require(Math.abs(realismAtmo.rainDistanceScale() - 0.25f) < EPSILON, "Realism rain distance scale mismatch");
         require(Math.abs(realismAtmo.thunderDistanceScale() - 0.20f) < EPSILON, "Realism thunder distance scale mismatch");
         require(Math.abs(realismAtmo.weatherDarkeningScale() - 0.20f) < EPSILON, "Realism weather darkening mismatch");
-        require(realismWater.waveStrength() == naturalWater.waveStrength()
-                        && realismWater.reflectionStrength() == naturalWater.reflectionStrength(),
-                "Natural and Realism must retain the full historical L8 wave/reflection strength");
+        require(realismWater.reflectionStrength() == naturalWater.reflectionStrength()
+                        && realismWater.waveStrength() > naturalWater.waveStrength(),
+                "Realism must retain full optics and use stronger distortion than Natural");
+        require(realismWater.waveStrength() == 1.0f && realismWater.displacementStrength() == 0.55f
+                        && realismWater.refractionStrength() == 0.55f && realismWater.causticStrength() == 0.5f
+                        && realismWater.skyReflectionStrength() > 0.85f && realismWater.skyReflectionStrength() < 1.0f
+                        && realismWater.transmission() > 0.30f && realismWater.transmission() < 0.38f,
+                "Natural should retain underwater detail with a slightly stronger biome tint");
         require(!realismWater.preservesPreReflectionAppearance(),
                 "Realism must not opt into the pre-reflection baseline");
         require(realismWater.refractionStrength() > 0.0f
@@ -183,6 +239,52 @@ public final class VisualStyleTests {
                         && realismWater.opticalDepth() > 0.0f
                         && !realismWater.absorption().equals(LinearColor.BLACK),
                 "Realism water must enable the complete L8 optical model");
+
+        // 4. PAINTERLY target values
+        CelestialLightingProfile painterly = VisualStyleProfiles.profile(VisualStyle.PAINTERLY).celestialLighting();
+        AtmosphereProfile painterlyAtmo = VisualStyleProfiles.profile(VisualStyle.PAINTERLY).atmosphere();
+        WaterStyleProfile painterlyWater = VisualStyleProfiles.profile(VisualStyle.PAINTERLY).water();
+        require(painterly.normalSunColor().equals(new LinearColor(1.00f, 0.73f, 0.38f)), "Painterly sun mismatch");
+        require(painterly.horizonSunColor().equals(new LinearColor(1.00f, 0.38f, 0.42f)), "Painterly horizon sun mismatch");
+        require(Math.abs(painterly.sunTransitionMinAltitude() - 0.040f) < EPSILON, "Painterly sun min altitude mismatch");
+        require(Math.abs(painterly.sunTransitionMaxAltitude() - 0.65f) < EPSILON, "Painterly sun max altitude mismatch");
+        require(Math.abs(painterly.sunIntensityScale() - 2.20f) < EPSILON, "Painterly sun intensity scale mismatch");
+        require(painterly.moonColor().equals(new LinearColor(0.82f, 0.72f, 1.00f)), "Painterly moon color mismatch");
+        require(Math.abs(painterly.moonIntensityScale() - 0.15f) < EPSILON, "Painterly moon intensity scale mismatch");
+        require(Math.abs(painterly.skyIntensityScale() - 1.20f) < EPSILON, "Painterly sky intensity scale mismatch");
+        require(Math.abs(painterly.ambientIntensityScale() - 1.38f) < EPSILON, "Painterly ambient intensity scale mismatch");
+        require(!painterlyAtmo.isVanillaIdentity(), "Painterly atmosphere must not be vanilla identity");
+        require(Math.abs(painterlyAtmo.dayAtmosphereWeight() - 0.66f) < EPSILON, "Painterly day atmosphere weight mismatch");
+        require(close(painterlyWater.displacementStrength(), 0.45f)
+                        && painterlyWater.waveStrength() == 0.72f,
+                "Painterly water displacement and distortion mismatch");
+        require(!painterlyWater.isVanillaIdentity(), "Painterly water must not be vanilla identity");
+        require(painterlyWater.roughness() == 0.045f, "Painterly water roughness mismatch");
+
+        // 5. TWILIGHT target values
+        CelestialLightingProfile twilight = VisualStyleProfiles.profile(VisualStyle.TWILIGHT).celestialLighting();
+        AtmosphereProfile twilightAtmo = VisualStyleProfiles.profile(VisualStyle.TWILIGHT).atmosphere();
+        WaterStyleProfile twilightWater = VisualStyleProfiles.profile(VisualStyle.TWILIGHT).water();
+        require(twilight.normalSunColor().equals(new LinearColor(1.00f, 0.96f, 0.91f)), "Overcast sun mismatch");
+        require(twilight.horizonSunColor().equals(new LinearColor(1.00f, 0.82f, 0.72f)), "Overcast horizon sun mismatch");
+        require(Math.abs(twilight.sunTransitionMinAltitude() - 0.025f) < EPSILON, "Overcast sun min altitude mismatch");
+        require(Math.abs(twilight.sunTransitionMaxAltitude() - 0.46f) < EPSILON, "Overcast sun max altitude mismatch");
+        require(Math.abs(twilight.sunIntensityScale() - 0.78f) < EPSILON, "Overcast sun intensity scale mismatch");
+        require(twilight.moonColor().equals(new LinearColor(0.82f, 0.88f, 0.96f)), "Overcast moon color mismatch");
+        require(Math.abs(twilight.moonIntensityScale() - 0.09f) < EPSILON, "Overcast moon intensity scale mismatch");
+        require(Math.abs(twilight.skyIntensityScale() - 1.31f) < EPSILON, "Overcast sky intensity scale mismatch");
+        require(Math.abs(twilight.ambientIntensityScale() - 1.47f) < EPSILON, "Overcast ambient intensity scale mismatch");
+        require(!twilightAtmo.isVanillaIdentity(), "Twilight atmosphere must not be vanilla identity");
+        require(Math.abs(twilightAtmo.fogDistanceStartRatio() - 0.25f) < EPSILON, "Overcast fog distance start ratio mismatch");
+        require(Math.abs(twilightAtmo.dayAtmosphereWeight() - 0.96f) < EPSILON, "Overcast day atmosphere weight mismatch");
+        require(twilightAtmo.dayAtmosphereTint().equals(new LinearColor(1.00f, 0.996f, 0.98f)),
+                "Overcast atmosphere must use a pale neutral tint");
+        require(close(twilightWater.causticStrength(), 0.24f) && close(twilightWater.displacementStrength(), 0.25f),
+                "Twilight water caustics/displacement mismatch");
+        require(!twilightWater.isVanillaIdentity(), "Twilight water must not be vanilla identity");
+        require(twilightWater.roughness() == 0.055f, "Overcast water roughness mismatch");
+        require(twilightWater.waveStrength() == 0.48f,
+                "Overcast water distortion must remain subdued");
     }
 
     private static void testProfileValidation() {
@@ -223,8 +325,9 @@ public final class VisualStyleTests {
         expectIllegalArgument(() -> new AtmosphereProfile(0.75f, 0.28f, 0.12f, 1.1f, 0.15f, 0.10f));
         expectIllegalArgument(() -> new AtmosphereProfile(0.75f, 0.28f, 0.12f, 0.15f, -0.1f, 0.10f));
         expectIllegalArgument(() -> new AtmosphereProfile(0.75f, 0.28f, 0.12f, 0.15f, 1.1f, 0.10f));
-        expectIllegalArgument(() -> new AtmosphereProfile(0.75f, 0.28f, 0.12f, 0.15f, 0.15f, -0.1f));
-        expectIllegalArgument(() -> new AtmosphereProfile(0.75f, 0.28f, 0.12f, 0.15f, 0.15f, 1.1f));
+        expectIllegalArgument(() -> new AtmosphereProfile(0.75f, 0.28f, 0.12f, 0.15f, 0.15f, 0.10f, -0.1f, LinearColor.WHITE));
+        expectIllegalArgument(() -> new AtmosphereProfile(0.75f, 0.28f, 0.12f, 0.15f, 0.15f, 0.10f, 1.1f, LinearColor.WHITE));
+        expectNullPointer(() -> new AtmosphereProfile(0.75f, 0.28f, 0.12f, 0.15f, 0.15f, 0.10f, 0.2f, null));
 
         // CelestialLightingProfile validation
         expectNullPointer(() -> new CelestialLightingProfile(
@@ -235,6 +338,18 @@ public final class VisualStyleTests {
         ));
         expectNullPointer(() -> new CelestialLightingProfile(
                 sun, sun, 0.015f, 0.16f, 1.65f, null, 0.13f, 0.18f, 0.82f
+        ));
+        expectNullPointer(() -> new CelestialLightingProfile(
+                sun, sun, 0.015f, 0.16f, 1.65f, moon, 0.13f, 0.18f, 0.82f,
+                null, sun, sun, 1.0f, sun, sun, 1.0f
+        ));
+        expectIllegalArgument(() -> new CelestialLightingProfile(
+                sun, sun, 0.015f, 0.16f, 1.65f, moon, 0.13f, 0.18f, 0.82f,
+                sun, sun, sun, -0.1f, sun, sun, 1.0f
+        ));
+        expectIllegalArgument(() -> new CelestialLightingProfile(
+                sun, sun, 0.015f, 0.16f, 1.65f, moon, 0.13f, 0.18f, 0.82f,
+                sun, sun, sun, 1.0f, sun, sun, -0.1f
         ));
 
         // Altitude interval bounds and ordering
@@ -274,37 +389,73 @@ public final class VisualStyleTests {
         expectNullPointer(() -> new VisualStyleProfile(null, atmo, water));
         expectNullPointer(() -> new VisualStyleProfile(cel, null, water));
         expectNullPointer(() -> new VisualStyleProfile(cel, atmo, null));
+        require(new VisualStyleProfile(cel, atmo, water).giDiffuseStrength()
+                        == VisualStyleProfile.DEFAULT_EFFECT_STRENGTH
+                        && new VisualStyleProfile(cel, atmo, water).thinSssStrength()
+                        == VisualStyleProfile.DEFAULT_EFFECT_STRENGTH,
+                "legacy three-parameter profiles use neutral effect strength defaults");
+        VisualStyleProfile zeroEffects = new VisualStyleProfile(cel, atmo, water, 0.0f, 0.0f);
+        require(zeroEffects.giDiffuseStrength() == 0.0f && zeroEffects.thinSssStrength() == 0.0f,
+                "zero effect strengths are valid bounded artistic overrides");
+        expectIllegalArgument(() -> new VisualStyleProfile(cel, atmo, water, Float.NaN, 1.0f));
+        expectIllegalArgument(() -> new VisualStyleProfile(cel, atmo, water, 1.0f, Float.POSITIVE_INFINITY));
+        expectIllegalArgument(() -> new VisualStyleProfile(cel, atmo, water,
+                VisualStyleProfile.MAX_EFFECT_STRENGTH + 0.01f, 1.0f));
+        require(Math.abs(new VisualStyleProfile(cel, atmo, water).localGodRayStrength()
+                        - VisualStyleProfile.DEFAULT_LOCAL_GOD_RAY_STRENGTH) < 1.0e-6f,
+                "Legacy profiles must default localGodRayStrength to 1.0");
+        require(Math.abs(new VisualStyleProfile(cel, atmo, water).withLocalGodRayStrength(0.45f)
+                        .localGodRayStrength() - 0.45f) < 1.0e-6f,
+                "withLocalGodRayStrength must update local ray multiplier");
+        expectIllegalArgument(() -> new VisualStyleProfile(cel, atmo, water, 1.0f, 1.0f,
+                VisualStyleProfile.DEFAULT_BLOCKLIGHT_COLOR, 1.0f, 1.0f, 1.0f, 1.0f,
+                CloudStyleProfile.IDENTITY, -0.05f));
+        expectIllegalArgument(() -> new VisualStyleProfile(cel, atmo, water, 1.0f, 1.0f,
+                VisualStyleProfile.DEFAULT_BLOCKLIGHT_COLOR, 1.0f, 1.0f, 1.0f, 1.0f,
+                CloudStyleProfile.IDENTITY, VisualStyleProfile.MAX_LOCAL_GOD_RAY_STRENGTH + 0.05f));
 
         // WaterStyleProfile validation
         expectIllegalArgument(() -> new WaterStyleProfile(
-                -1, false, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
+                true, false, 0.0f, -0.01f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
                 0.0f, 0.0f, LinearColor.BLACK));
         expectIllegalArgument(() -> new WaterStyleProfile(
-                3, true, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
+                true, false, 0.0f, 1.01f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
+                0.0f, 0.0f, LinearColor.BLACK));
+        require(close(new WaterStyleProfile(
+                true, false, 0.25f, 0.42f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
+                0.0f, 0.0f, LinearColor.BLACK).displacementStrength(), 0.42f), "Displacement strength must be preserved");
+        WaterStyleProfile disabledSanitized = WaterStyleProfile.sanitized(
+                false, true, 0.20f, 0.50f, 0.80f, 0.40f, 0.30f, 0.60f, 0.055f,
+                0.35f, 1.0f, new LinearColor(0.2f, 0.1f, 0.05f), 1.0f, 1.0f, 0.8f);
+        require(!disabledSanitized.enhanced() && !disabledSanitized.preservesPreReflectionAppearance()
+                        && disabledSanitized.displacementStrength() == 0.0f
+                        && disabledSanitized.causticStrength() == 0.0f
+                        && disabledSanitized.skyReflectionStrength() == 0.0f
+                        && close(disabledSanitized.waveStrength(), 0.20f),
+                "Disabled WaterStyleProfile.sanitized must zero out optical fields while retaining waveStrength");
+        expectIllegalArgument(() -> new WaterStyleProfile(
+                true, false, Float.NaN, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
                 0.0f, 0.0f, LinearColor.BLACK));
         expectIllegalArgument(() -> new WaterStyleProfile(
-                1, true, false, Float.NaN, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
+                true, false, 0.0f, 0.0f, 1.1f, 0.0f, 0.0f, 0.0f, 0.075f,
                 0.0f, 0.0f, LinearColor.BLACK));
         expectIllegalArgument(() -> new WaterStyleProfile(
-                1, true, false, 0.0f, 1.1f, 0.0f, 0.0f, 0.0f, 0.075f,
-                0.0f, 0.0f, LinearColor.BLACK));
-        expectIllegalArgument(() -> new WaterStyleProfile(
-                1, true, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
+                true, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
                 0.0f, -0.1f, LinearColor.BLACK));
         expectNullPointer(() -> new WaterStyleProfile(
-                1, true, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
+                true, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
                 0.0f, 0.0f, null));
         expectIllegalArgument(() -> new WaterStyleProfile(
-                1, false, false, 0.1f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
+                false, false, 0.0f, 0.0f, 0.1f, 0.0f, 0.0f, 0.0f, 0.075f,
                 0.0f, 0.0f, LinearColor.BLACK));
         expectIllegalArgument(() -> new WaterStyleProfile(
-                0, false, true, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
+                false, true, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.075f,
                 0.0f, 0.0f, LinearColor.BLACK));
     }
 
     private static void testRendererConfigDefaults() {
         RendererConfig defaults = RendererConfig.defaults();
-        require(RendererConfig.SCHEMA_VERSION == 5, "SCHEMA_VERSION must be 5");
+        require(RendererConfig.SCHEMA_VERSION == 6, "SCHEMA_VERSION must be 6");
         require(!defaults.improvedLighting(), "improvedLighting default must be false");
         require(defaults.lightingPreset() == LightingPreset.BALANCED, "lightingPreset default must be BALANCED");
         require(!defaults.frameInterpolation(), "frameInterpolation default must be false");
@@ -312,15 +463,16 @@ public final class VisualStyleTests {
         require(defaults.visualStyle() == VisualStyle.VANILLA, "visualStyle default must be VANILLA");
         require(defaults.globalIllumination() == GlobalIlluminationMode.OFF,
                 "globalIllumination default must be OFF");
+        require(!defaults.celestialGodRays(), "celestialGodRays default must be false");
 
         expectNullPointer(() -> new RendererConfig(
-                false, null, false, false, VisualStyle.VANILLA, GlobalIlluminationMode.OFF
+                false, null, false, false, VisualStyle.VANILLA, GlobalIlluminationMode.OFF, false
         ));
         expectNullPointer(() -> new RendererConfig(
-                false, LightingPreset.BALANCED, false, false, null, GlobalIlluminationMode.OFF
+                false, LightingPreset.BALANCED, false, false, null, GlobalIlluminationMode.OFF, false
         ));
         expectNullPointer(() -> new RendererConfig(
-                false, LightingPreset.BALANCED, false, false, VisualStyle.VANILLA, null
+                false, LightingPreset.BALANCED, false, false, VisualStyle.VANILLA, null, false
         ));
 
         RendererConfig withStyle = defaults.withVisualStyle(VisualStyle.NATURAL);
@@ -360,7 +512,7 @@ public final class VisualStyleTests {
         require(VisualStyleRuntime.activeStyle() == VisualStyle.NATURAL, "Active style must be NATURAL");
         require(VisualStyleRuntime.activeProfile().equals(VisualStyleProfiles.profile(VisualStyle.NATURAL)),
                 "Active profile must be NATURAL profile");
-        require(VisualStyleRuntime.activeWater().shaderPolicyId() == 1,
+        require(VisualStyleRuntime.activeWater().equals(VisualStyleProfiles.profile(VisualStyle.NATURAL).water()),
                 "Live Natural water profile was not selected");
         Set<FrameState.HistoryResetReason> resets = TemporalResetEvents.consume();
         require(resets.equals(Set.of(FrameState.HistoryResetReason.VISUAL_STYLE_CHANGE)),
@@ -378,10 +530,34 @@ public final class VisualStyleTests {
         require(VisualStyleRuntime.activeStyle() == VisualStyle.REALISM, "Active style must be REALISM");
         require(VisualStyleRuntime.activeProfile().equals(VisualStyleProfiles.profile(VisualStyle.REALISM)),
                 "Active profile must be REALISM profile");
-        require(VisualStyleRuntime.activeWater().shaderPolicyId() == 2,
+        require(VisualStyleRuntime.activeWater().equals(VisualStyleProfiles.profile(VisualStyle.REALISM).water()),
                 "Live Realism water profile was not selected");
         require(TemporalResetEvents.consume().equals(Set.of(FrameState.HistoryResetReason.VISUAL_STYLE_CHANGE)),
                 "Switch to REALISM must emit VISUAL_STYLE_CHANGE");
+        require(TemporalResetEvents.consume().isEmpty(), "Reset event must be consumed");
+
+        // Live switch: REALISM -> PAINTERLY
+        boolean changedPainterly = VisualStyleRuntime.setStyle(VisualStyle.PAINTERLY);
+        require(changedPainterly, "setStyle to PAINTERLY must return true");
+        require(VisualStyleRuntime.activeStyle() == VisualStyle.PAINTERLY, "Active style must be PAINTERLY");
+        require(VisualStyleRuntime.activeProfile().equals(VisualStyleProfiles.profile(VisualStyle.PAINTERLY)),
+                "Active profile must be PAINTERLY profile");
+        require(VisualStyleRuntime.activeWater().equals(VisualStyleProfiles.profile(VisualStyle.PAINTERLY).water()),
+                "Live Painterly water profile was not selected");
+        require(TemporalResetEvents.consume().equals(Set.of(FrameState.HistoryResetReason.VISUAL_STYLE_CHANGE)),
+                "Switch to PAINTERLY must emit VISUAL_STYLE_CHANGE");
+        require(TemporalResetEvents.consume().isEmpty(), "Reset event must be consumed");
+
+        // Live switch: PAINTERLY -> TWILIGHT
+        boolean changedTwilight = VisualStyleRuntime.setStyle(VisualStyle.TWILIGHT);
+        require(changedTwilight, "setStyle to TWILIGHT must return true");
+        require(VisualStyleRuntime.activeStyle() == VisualStyle.TWILIGHT, "Active style must be TWILIGHT");
+        require(VisualStyleRuntime.activeProfile().equals(VisualStyleProfiles.profile(VisualStyle.TWILIGHT)),
+                "Active profile must be TWILIGHT profile");
+        require(VisualStyleRuntime.activeWater().equals(VisualStyleProfiles.profile(VisualStyle.TWILIGHT).water()),
+                "Live Twilight water profile was not selected");
+        require(TemporalResetEvents.consume().equals(Set.of(FrameState.HistoryResetReason.VISUAL_STYLE_CHANGE)),
+                "Switch to TWILIGHT must emit VISUAL_STYLE_CHANGE");
         require(TemporalResetEvents.consume().isEmpty(), "Reset event must be consumed");
 
         // Reset to default for tests
@@ -761,6 +937,20 @@ public final class VisualStyleTests {
                 VisualStyleRuntime.activeProfile().celestialLighting()
         );
 
+        VisualStyleRuntime.setStyle(VisualStyle.PAINTERLY);
+        EnvironmentDescriptor painterlyDesc = EnvironmentDescriptor.celestial(
+                EnvironmentDescriptor.Medium.AIR, (float) (Math.PI * 0.45), 0.5f, 0.5f, 0.5f, 1.0f,
+                0.04f, 0.04f, 0.04f, 0.0f, 0.0f, 1.0f,
+                VisualStyleRuntime.activeProfile().celestialLighting()
+        );
+
+        VisualStyleRuntime.setStyle(VisualStyle.TWILIGHT);
+        EnvironmentDescriptor twilightDesc = EnvironmentDescriptor.celestial(
+                EnvironmentDescriptor.Medium.AIR, (float) (Math.PI * 0.45), 0.5f, 0.5f, 0.5f, 1.0f,
+                0.04f, 0.04f, 0.04f, 0.0f, 0.0f, 1.0f,
+                VisualStyleRuntime.activeProfile().celestialLighting()
+        );
+
         // Vanilla preserves legacy color at sunset (B/R == 0.78 / 1.00 = 0.78)
         require(Math.abs(vanillaDesc.directionalBlue() / vanillaDesc.directionalRed() - 0.78f) < EPSILON,
                 "Vanilla low sun did not preserve 0.78 blue ratio");
@@ -773,7 +963,27 @@ public final class VisualStyleTests {
         float realismBlueRatio = realismDesc.directionalBlue() / realismDesc.directionalRed();
         require(realismBlueRatio < naturalBlueRatio, "Realism low sun is not warmer than Natural");
 
-        // Restore default
+        // Painterly has luminous ambient illumination (> Vanilla)
+        require(painterlyDesc.ambientRed() > vanillaDesc.ambientRed(),
+                "Painterly ambient must be more luminous than Vanilla");
+
+        // Twilight has subdued direct lighting (< Vanilla) and diffuse skylight
+        float vanillaLum = 0.2126f * vanillaDesc.directionalRed() + 0.7152f * vanillaDesc.directionalGreen() + 0.0722f * vanillaDesc.directionalBlue();
+        float twilightLum = 0.2126f * twilightDesc.directionalRed() + 0.7152f * twilightDesc.directionalGreen() + 0.0722f * twilightDesc.directionalBlue();
+        require(twilightLum < vanillaLum,
+                "Twilight directional luminance must be lower than Vanilla");
+        require(twilightDesc.ambientRed() > vanillaDesc.ambientRed(),
+                "Pearl Mist ambient must lift shadows");
+
+        // Restore default and verify bit-exact restoration
+        VisualStyleRuntime.setStyle(VisualStyle.VANILLA);
+        EnvironmentDescriptor restoredVanillaDesc = EnvironmentDescriptor.celestial(
+                EnvironmentDescriptor.Medium.AIR, (float) (Math.PI * 0.45), 0.5f, 0.5f, 0.5f, 1.0f,
+                0.04f, 0.04f, 0.04f, 0.0f, 0.0f, 1.0f,
+                VisualStyleRuntime.activeProfile().celestialLighting()
+        );
+        requireDescriptorsEqual(vanillaDesc, restoredVanillaDesc, "Switching back to Vanilla did not restore exact descriptor");
+
         VisualStyleRuntime.resetForTests();
     }
 
@@ -785,6 +995,10 @@ public final class VisualStyleTests {
         if (!a.equals(b)) {
             throw new AssertionError(message + ": expected " + a + ", got " + b);
         }
+    }
+
+    private static boolean close(final float actual, final float expected) {
+        return Math.abs(actual - expected) < EPSILON;
     }
 
     private static void require(final boolean condition, final String message) {

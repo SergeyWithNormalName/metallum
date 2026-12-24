@@ -5,6 +5,7 @@
 build/
 out/
 classes/
+/HDRMetal.jar
 
 # eclipse
 
@@ -43,6 +44,25 @@ replay_*.log
 libs/
 
 # internal agent session data
-.agents/
+/.agent-scratch/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/metallum-benchmarking/
+/.agents/skills/metallum-benchmarking/*
+!/.agents/skills/metallum-benchmarking/SKILL.md
 .codex-worktrees/
 tools/metallum_gpu_capability_probe
+
+# Local reports and test distributions
+/outputs/
+# Accidental JAR extraction at the project root
+/net/minecraft/**/*.class
+!/.agents/skills/macluma-*/
+/.agents/skills/macluma-*/*
+!/.agents/skills/macluma-*/SKILL.md
+__pycache__/
+
+# Local runtime settings and research captures
+/docs/experiments/
+/benchmark/gi/evidence/gi-visible-bounce-v1/

@@ -50,7 +50,7 @@ public final class L6TemporalShaderPatcher {
 
         String softVisibility = extractFunction(source, SOFT_VISIBILITY_FUNCTION);
         String visibility = extractFunction(source, VISIBILITY_FUNCTION);
-        String direct = extractFunction(source, DIRECT_FUNCTION);
+        String direct = extractDirectImplementation(source);
         if (softVisibility == null || visibility == null || direct == null) {
             return Result.failure(source, "L6 temporal helper anchors changed");
         }
@@ -235,16 +235,16 @@ public final class L6TemporalShaderPatcher {
                 "vec3 metallumEvaluateClusteredDirectV1\\(",
                 "vec3 metallumEvaluateClusteredDirectTemporalV1("
         );
-        int albedoEnd = renamed.indexOf("vec3 albedo)");
-        if (albedoEnd < 0) {
+        int weightEnd = renamed.indexOf("float thinSssWeight)");
+        if (weightEnd < 0) {
             return null;
         }
-        int bodyStart = renamed.indexOf('{', albedoEnd + "vec3 albedo)".length());
+        int bodyStart = renamed.indexOf('{', weightEnd + "float thinSssWeight)".length());
         if (bodyStart < 0) {
             return null;
         }
-        renamed = renamed.substring(0, albedoEnd)
-                + "vec3 albedo,\n"
+        renamed = renamed.substring(0, weightEnd)
+                + "float thinSssWeight,\n"
                 + "                    out vec3 unshadowedDirect,\n"
                 + "                    out vec3 shadowedDirect,\n"
                 + "                    out bool temporalHistoryEligible) {\n"
@@ -287,13 +287,14 @@ public final class L6TemporalShaderPatcher {
                 + renamed.substring(returnIndex + "                return direct;".length());
     }
 
-    private static String temporalDirectCall() {
+    private static String temporalDirectCall(final String thinSssWeight) {
         return """
                     vec3 metallumL6TemporalUnshadowedDirect;
                     vec3 metallumL6TemporalShadowedDirect;
                     bool metallumL6TemporalHistoryEligible;
                     vec3 metallumL6TemporalExactDirect = metallumEvaluateClusteredDirectTemporalV1(
                             metallumLightingPosition, metallumDirectNormal, metallumPreparedAlbedo,
+                            METALLUM_TEMPORAL_SSS_WEIGHT,
                             metallumL6TemporalUnshadowedDirect, metallumL6TemporalShadowedDirect,
                             metallumL6TemporalHistoryEligible);
                     vec3 metallumL6TemporalCurrentRatio = clamp(
@@ -307,23 +308,42 @@ public final class L6TemporalShaderPatcher {
                     color.rgb += metallumL6TemporalExactDirect - metallumL6TemporalShadowedDirect
                             + metallumL6TemporalUnshadowedDirect * metallumL6TemporalReconstructedRatio;
                     metallumL6TemporalHistory = vec4(
-                            metallumL6TemporalReconstructedRatio, gl_FragCoord.z);""";
+                            metallumL6TemporalReconstructedRatio, gl_FragCoord.z);"""
+                .replace("METALLUM_TEMPORAL_SSS_WEIGHT", thinSssWeight);
     }
 
     private static String replaceDirectCall(final String source) {
         final String startMarker = "color.rgb += metallumEvaluateClusteredDirectV1(";
-        final String endMarker = "metallumPreparedAlbedo);";
+        final String albedoMarker = "metallumPreparedAlbedo";
         int start = source.indexOf(startMarker);
         if (start < 0 || source.indexOf(startMarker, start + startMarker.length()) >= 0) {
             return null;
         }
         int lineStart = source.lastIndexOf('\n', start) + 1;
-        int end = source.indexOf(endMarker, start);
+        int end = source.indexOf(albedoMarker, start);
         if (end < 0) {
             return null;
         }
-        end += endMarker.length();
-        return source.substring(0, lineStart) + temporalDirectCall()
+        end += albedoMarker.length();
+        String suffix = source.substring(end);
+        String weight;
+        if (suffix.startsWith(", metallumLabPbrSssWeightV1);")) {
+            weight = "metallumLabPbrSssWeightV1";
+            end += ", metallumLabPbrSssWeightV1);".length();
+        } else if (suffix.startsWith(");")) {
+            weight = "0.0";
+            end += ");".length();
+        } else {
+            return null;
+        }
+        String call = temporalDirectCall(weight);
+        if (source.contains(com.metallum.client.material.labpbr.LabPbrShaderPatcher.MARKER)) {
+            // BRDF shading uses the texture normal; history rejection retains the geometric
+            // normal so a normal-map detail is not treated as a geometric edge.
+            call = call.replace("metallumLightingPosition, metallumDirectNormal, metallumPreparedAlbedo,",
+                    "metallumLightingPosition, metallumLabPbrShadedNormal, metallumPreparedAlbedo,");
+        }
+        return source.substring(0, lineStart) + call
                 + source.substring(end);
     }
 
@@ -354,6 +374,24 @@ public final class L6TemporalShaderPatcher {
             } else if (character == '}' && --depth == 0) {
                 return source.substring(start, index + 1);
             }
+        }
+        return null;
+    }
+
+    private static String extractDirectImplementation(final String source) {
+        int start = source.indexOf(DIRECT_FUNCTION);
+        if (start < 0) {
+            return null;
+        }
+        int open = source.indexOf('{', start);
+        if (open < 0 || !source.substring(start, open).contains("float thinSssWeight")) {
+            return null;
+        }
+        int depth = 0;
+        for (int index = open; index < source.length(); index++) {
+            char character = source.charAt(index);
+            if (character == '{') depth++;
+            else if (character == '}' && --depth == 0) return source.substring(start, index + 1);
         }
         return null;
     }

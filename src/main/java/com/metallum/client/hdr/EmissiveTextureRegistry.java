@@ -1,6 +1,7 @@
 package com.metallum.client.hdr;
 
 import com.metallum.Metallum;
+import com.metallum.client.lighting.AdvancedLightingRuntime;
 import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.renderer.texture.SpriteContents;
 import net.minecraft.client.renderer.texture.SpriteLoader;
@@ -11,6 +12,8 @@ import net.minecraft.client.resources.metadata.animation.AnimationMetadataSectio
 import net.minecraft.client.resources.metadata.animation.FrameSize;
 import net.minecraft.client.resources.metadata.texture.TextureMetadataSection;
 import net.minecraft.data.AtlasIds;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.PackResources;
 import net.minecraft.server.packs.resources.Resource;
@@ -97,7 +100,7 @@ public final class EmissiveTextureRegistry {
             selected.put(baseId, new OverlayCandidate(
                     candidate.spriteId(),
                     candidate.sourceDescription(),
-                    requiresBlockEmissionForSidecar(baseId)
+                    requiresBlockEmissionForSidecar(baseId), false
             ));
         }
 
@@ -115,7 +118,7 @@ public final class EmissiveTextureRegistry {
             }
             Identifier spriteId = builtinSpriteId(baseId);
             output.add(spriteId, new BuiltinMaskLoader(spriteId, baseResource, mask));
-            selected.put(baseId, new OverlayCandidate(spriteId, "built-in " + baseId, true));
+            selected.put(baseId, new OverlayCandidate(spriteId, "built-in " + baseId, true, isBareVineSprite(baseId)));
         }
 
         PENDING_BLOCK_PLAN.set(new AtlasPlan(Map.copyOf(selected)));
@@ -148,10 +151,20 @@ public final class EmissiveTextureRegistry {
                 );
                 continue;
             }
-            resolved.put(entry.getKey(), new StitchedOverlay(overlay, entry.getValue().requiresBlockEmission()));
+            resolved.put(entry.getKey(), new StitchedOverlay(overlay, entry.getValue().requiresBlockEmission(),
+                    entry.getValue().bareVine() ? base : null));
         }
         stitchedOverlays = Map.copyOf(resolved);
         Metallum.LOGGER.info("Loaded {} partial emissive terrain texture overlays", stitchedOverlays.size());
+    }
+
+    private static final int[] PARTIAL_OVERLAY_EMISSION_CURVE = {
+            0, 1, 1, 1, 1, 1, 2, 2, 3, 4, 5, 7, 9, 10, 13, 15
+    };
+
+    /** Gamma 2.5 response for a partial-emission mask. */
+    public static int partialOverlayEmissionStrength(final int blockLightEmission) {
+        return PARTIAL_OVERLAY_EMISSION_CURVE[Math.clamp(blockLightEmission, 0, 15)];
     }
 
     @Nullable
@@ -164,6 +177,36 @@ public final class EmissiveTextureRegistry {
             return null;
         }
         return overlay.sprite();
+    }
+
+    /**
+     * A bare vine has no drawable overlay. Require its generated atlas entry as
+     * provenance only, without adding an emissive quad or a block light.
+     */
+    public static boolean isCaveVineSurface(@Nullable TextureAtlasSprite base, @Nullable TextureAtlasSprite overlay,
+                                            @Nullable BlockState state, boolean authored) {
+        if (authored || state == null || base == null) return false;
+        if (overlay != null) return isGlowBerryOverlay(overlay, state);
+        if ((!state.is(Blocks.CAVE_VINES) && !state.is(Blocks.CAVE_VINES_PLANT))
+                || state.getLightEmission() != 0 || !AdvancedLightingRuntime.isActive()
+                || !BLOCK_ATLAS_TEXTURE.equals(base.atlasLocation())) return false;
+        StitchedOverlay entry = stitchedOverlays.get(base.contents().name());
+        return entry != null && entry.bareVineBase() == base;
+    }
+
+    static boolean isBareVineSprite(Identifier id) {
+        return "minecraft".equals(id.getNamespace())
+                && ("block/cave_vines".equals(id.getPath()) || "block/cave_vines_plant".equals(id.getPath()));
+    }
+
+    /** Only our generated vanilla masks qualify. Authored sidecars and LabPBR keep their lighting. */
+    public static boolean isGlowBerryOverlay(@Nullable TextureAtlasSprite overlay, @Nullable BlockState state) {
+        if (overlay == null || state == null || state.getLightEmission() != 14
+                || !AdvancedLightingRuntime.isActive()) return false;
+        Identifier id = overlay.contents().name();
+        if (!Metallum.MOD_ID.equals(id.getNamespace())) return false;
+        return (state.is(Blocks.CAVE_VINES) && id.getPath().equals("emissive/minecraft/block/cave_vines_lit"))
+                || (state.is(Blocks.CAVE_VINES_PLANT) && id.getPath().equals("emissive/minecraft/block/cave_vines_plant_lit"));
     }
 
     /** Reprojects a point in the base sprite's atlas rectangle into the overlay rectangle. */
@@ -224,9 +267,56 @@ public final class EmissiveTextureRegistry {
     }
 
     static boolean usesGeneratedVanillaMask(final Identifier baseSpriteId, final String sourcePackId) {
-        return VANILLA_PACK_ID.equals(sourcePackId)
-                && "minecraft".equals(baseSpriteId.getNamespace())
-                && baseSpriteId.getPath().startsWith("block/");
+        if (!VANILLA_PACK_ID.equals(sourcePackId)
+                || !"minecraft".equals(baseSpriteId.getNamespace())
+                || !baseSpriteId.getPath().startsWith("block/")) return false;
+        // Whole-block fire is already an emissive surface. A generated second
+        // exact-emission quad bypasses its scoped brightness treatment. Explicit
+        // resource-pack sidecars are selected before this fallback policy.
+        return switch (baseSpriteId.getPath()) {
+            case "block/fire_0", "block/fire_1", "block/soul_fire_0", "block/soul_fire_1",
+                    "block/campfire_fire", "block/soul_campfire_fire", "block/campfire_log" -> false;
+            default -> true;
+        };
+    }
+
+    /**
+     * Sprites on campfire blocks whose wooden/ash base must stay visibly
+     * illuminated by the nearby fire (~47% for normal campfires, ~35% for
+     * soul campfires) without glowing like an HDR light source.
+     */
+    public static boolean isCampfireLogSprite(@Nullable final TextureAtlasSprite baseSprite) {
+        return baseSprite != null
+                && BLOCK_ATLAS_TEXTURE.equals(baseSprite.atlasLocation())
+                && isCampfireLogSprite(baseSprite.contents().name());
+    }
+
+    public static boolean isCampfireFlame(@Nullable TextureAtlasSprite sprite) {
+        if (sprite == null || !BLOCK_ATLAS_TEXTURE.equals(sprite.atlasLocation())) return false;
+        Identifier id = sprite.contents().name();
+        return "minecraft".equals(id.getNamespace())
+                && ("block/campfire_fire".equals(id.getPath()) || "block/soul_campfire_fire".equals(id.getPath()));
+    }
+
+    static boolean isCampfireLogSprite(final Identifier baseSpriteId) {
+        return switch (baseSpriteId.toString()) {
+            case "minecraft:block/campfire_log",
+                    "minecraft:block/campfire_log_lit",
+                    "minecraft:block/soul_campfire_log_lit" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Non-exact emission code for lit campfire log/ash base faces, keeping wood
+     * well below reference white (~47% at light 15, ~35% at light 10) while
+     * unlit campfires stay at 0.
+     */
+    public static int campfireLogBaseEmission(final int blockLightEmission) {
+        if (blockLightEmission <= 0) {
+            return 0;
+        }
+        return Math.clamp((blockLightEmission * 4 + 7) / 15, 1, 4);
     }
 
     static boolean autoMaskMatches(final int argb) {
@@ -236,6 +326,32 @@ public final class EmissiveTextureRegistry {
     static boolean builtinMaskMatches(final Identifier baseSpriteId, final int argb) {
         BuiltinMask mask = BuiltinMask.forBaseSprite(baseSpriteId);
         return mask != null && mask.matches(argb);
+    }
+
+    static int generatedBuiltinMaskPixel(final Identifier baseSpriteId, final int argb) {
+        BuiltinMask mask = BuiltinMask.forBaseSprite(baseSpriteId);
+        if (mask == null) {
+            mask = BuiltinMask.AUTO;
+        }
+        return generatedBuiltinMaskPixel(mask, argb);
+    }
+
+    private static int generatedBuiltinMaskPixel(final BuiltinMask mask, final int argb) {
+        boolean selected = mask.matches(argb);
+        if (mask == BuiltinMask.REDSTONE) {
+            if (!selected) {
+                return 0;
+            }
+            // Preserve partial coverage without embedding any vanilla texture pixels.
+            int alpha = ((argb >>> 24) * 141 + 127) / 255;
+            return alpha << 24 | (argb & 0x00ffffff);
+        }
+        if (mask == BuiltinMask.GLOW_BERRIES
+                || mask == BuiltinMask.CAMPFIRE_EMBER
+                || mask == BuiltinMask.SOUL_CAMPFIRE_EMBER) {
+            return selected ? argb : 0;
+        }
+        return generatedMaskPixel(argb, selected);
     }
 
     static boolean hasAtLeastBasePriority(
@@ -370,10 +486,12 @@ public final class EmissiveTextureRegistry {
     private record SidecarCandidate(Identifier spriteId, Resource resource, String sourceDescription) {
     }
 
-    private record OverlayCandidate(Identifier spriteId, String sourceDescription, boolean requiresBlockEmission) {
+    private record OverlayCandidate(Identifier spriteId, String sourceDescription, boolean requiresBlockEmission,
+                                    boolean bareVine) {
     }
 
-    private record StitchedOverlay(TextureAtlasSprite sprite, boolean requiresBlockEmission) {
+    private record StitchedOverlay(TextureAtlasSprite sprite, boolean requiresBlockEmission,
+                                   @Nullable TextureAtlasSprite bareVineBase) {
     }
 
     private record AtlasPlan(Map<Identifier, OverlayCandidate> overlays) {
@@ -385,11 +503,18 @@ public final class EmissiveTextureRegistry {
     /** Built-in vanilla masks are generated in memory only for an unmodified vanilla base sprite. */
     private enum BuiltinMask {
         REDSTONE((alpha, red, green, blue) -> alpha > 0 && red >= 96 && red > green * 1.12f && red > blue * 1.12f),
-        GLOW_BERRIES((alpha, red, green, blue) -> alpha > 0 && red >= 96 && red > green * 1.18f && green > blue * 1.15f),
+        GLOW_BERRIES((alpha, red, green, blue) -> alpha > 0 && red >= 144 && red > green && green > blue),
         AMETHYST((alpha, red, green, blue) -> alpha > 0 && red > green * 1.10f && blue > green * 1.10f),
         SCULK((alpha, red, green, blue) -> alpha > 0 && green >= 100 && blue >= 100 && green > red * 1.45f && blue > red * 1.45f),
         MAGMA((alpha, red, green, blue) -> alpha > 0 && red >= 140 && green >= 45 && blue <= 96 && red > green * 1.25f),
         CRYING_OBSIDIAN((alpha, red, green, blue) -> alpha > 0 && blue >= 105 && blue > red * 1.20f && blue > green * 1.25f),
+        CAMPFIRE_EMBER((alpha, red, green, blue) -> alpha > 0
+                && ((red >= 180 && red > blue * 1.30f)
+                        || (red >= 48 && red > green * 1.35f && green > blue * 1.35f))),
+        SOUL_CAMPFIRE_EMBER((alpha, red, green, blue) -> alpha > 0
+                && green >= 100 && blue >= 100
+                && ((green > red * 1.45f && blue > red * 1.45f)
+                        || (green >= 220 && blue >= 220))),
         AUTO((alpha, red, green, blue) -> {
             if (alpha == 0) {
                 return false;
@@ -416,6 +541,8 @@ public final class EmissiveTextureRegistry {
                         "minecraft:block/sculk_shrieker_can_summon_inner_top" -> SCULK;
                 case "minecraft:block/magma" -> MAGMA;
                 case "minecraft:block/crying_obsidian" -> CRYING_OBSIDIAN;
+                case "minecraft:block/campfire_log_lit" -> CAMPFIRE_EMBER;
+                case "minecraft:block/soul_campfire_log_lit" -> SOUL_CAMPFIRE_EMBER;
                 default -> null;
             };
         }
@@ -491,8 +618,7 @@ public final class EmissiveTextureRegistry {
                 for (int y = 0; y < base.getHeight(); y++) {
                     for (int x = 0; x < base.getWidth(); x++) {
                         int pixel = base.getPixel(x, y);
-                        boolean selected = this.mask.matches(pixel);
-                        overlay.setPixel(x, y, generatedMaskPixel(pixel, selected));
+                        overlay.setPixel(x, y, generatedBuiltinMaskPixel(this.mask, pixel));
                     }
                 }
                 ResourceMetadata metadata = this.baseResource.metadata();

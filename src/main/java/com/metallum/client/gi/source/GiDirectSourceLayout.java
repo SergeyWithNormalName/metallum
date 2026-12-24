@@ -12,6 +12,12 @@ public final class GiDirectSourceLayout {
     public static final int TOTAL_BRICKS = CASCADE_COUNT * BRICKS_PER_CASCADE;
     public static final int MAX_DRAIN_PER_FRAME = 16;
     public static final int MAX_STATIC_SOURCES_PER_BRICK = 16;
+    public static final int STATIC_QUERY_BATCH_BRICKS = BRICKS_PER_AXIS * BRICKS_PER_AXIS;
+    public static final int STATIC_QUERY_BATCH_SOURCE_COUNT =
+            STATIC_QUERY_BATCH_BRICKS * MAX_STATIC_SOURCES_PER_BRICK;
+    // Two flat arrays: <=32-byte headers, 8-byte references, four-byte counts, plus
+    // <=32 bytes of coordinator shallow growth. Reserve more than their 2208-byte sum.
+    public static final long STATIC_QUERY_BATCH_ACCOUNTED_BYTES = 2304L;
 
     private GiDirectSourceLayout() {
     }

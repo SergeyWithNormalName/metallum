@@ -11,4 +11,6 @@ public interface GiSemanticFieldIdentityView {
     long paletteGeneration();
     long contentGeneration();
     int originComponent(int index);
+    /** Semantic geometry mutation generation per cascade; scroll-only relocation does not advance it. */
+    long geometryMutationGeneration(int cascade);
 }

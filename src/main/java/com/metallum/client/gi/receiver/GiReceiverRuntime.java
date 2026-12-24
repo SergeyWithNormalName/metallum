@@ -261,9 +261,10 @@ public final class GiReceiverRuntime {
             return false;
         }
         if (!exactVersions) {
-            String reason = "G5 compact position carrier requires Minecraft 26.2, Sodium "
+            String reason = "G5 compact position carrier requires Minecraft "
+                    + GiReceiverCompatibility.MINECRAFT_VERSION + ", Sodium "
                     + GiReceiverCompatibility.SODIUM_VERSION
-                    + " and MixinExtras " + GiReceiverCompatibility.MIXIN_EXTRAS_VERSION;
+                    + " and MixinExtras " + GiReceiverCompatibility.expectedMixinExtras();
             CompactPositionCarrierSafety.reportConflict(reason);
             if (target != admission) {
                 target.reportCarrierConflict(reason);

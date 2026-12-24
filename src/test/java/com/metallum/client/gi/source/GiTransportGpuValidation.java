@@ -45,17 +45,16 @@ public final class GiTransportGpuValidation {
     private static final int RECEIVER_X = 4;
     private static final int RECEIVER_Y = 4;
     private static final int RECEIVER_Z = 4;
-    // A side cell touched only by the diagonal supercover. A center-line-only
-    // traversal from (4,4,4) to (8,8,8) would incorrectly skip it.
+    // Whole known/unknown plane between the two finite surface patches.
     private static final int BARRIER_X = 6;
     private static final int BARRIER_Y = 5;
     private static final int BARRIER_Z = 5;
     private static final float DIRECT_IRRADIANCE = 65_504.0F;
     private static final long G2_CONSERVATIVE_BYTES = 18_022_528L;
-    private static final long G3_NATIVE_ACCOUNTED_BYTES = 1_313_760L;
+    private static final long G3_NATIVE_ACCOUNTED_BYTES = 9_570_276L;
     private static final long G3_END_TO_END_BYTES = G3_NATIVE_ACCOUNTED_BYTES
             + GiDirectSourceGpuResources.JAVA_PERSISTENT_PACKET_BYTES;
-    private static final long GI_BUDGET_BYTES = 25_165_824L;
+    private static final long GI_BUDGET_BYTES = 48L * 1024L * 1024L;
     private static final String DIMENSION = "test:g4-gpu-validation";
 
     private GiTransportGpuValidation() {
@@ -408,6 +407,36 @@ public final class GiTransportGpuValidation {
                         scene + " path transferred energy");
             }
         }
+        for (Scene scene : Scene.values()) {
+            if (scene.receiverFace < 0) continue;
+            try (DirectField field = DirectField.create(device, queue, 420L + scene.ordinal(), scene)) {
+                TransportResult result = runTransport(
+                        device, queue, field, SurfaceRho.RED, expectedLibraryMode, false);
+                int receiver = rgbaIndex(RECEIVER_X, RECEIVER_Y, RECEIVER_Z);
+                short[] red = result.capture().shRedRgbaFloat16();
+                int axis = scene.receiverFace / 2;
+                float sign = (scene.receiverFace & 1) == 0 ? -1.0F : 1.0F;
+                float irradiance = Math.max(half(red[receiver])
+                        + sign * half(red[receiver + axis + 1]), 0.0F);
+                double[] oracle = integrateProxyFaces(scene);
+                for (int coefficient = 0; coefficient < 4; coefficient++) {
+                    double actual = half(red[receiver + coefficient]);
+                    double tolerance = Math.max(GiTransportLayout.FP16_ABSOLUTE_TOLERANCE,
+                            Math.abs(oracle[coefficient]) * 0.035
+                                    + Math.abs(oracle[0]) * GiTransportLayout.FP16_RELATIVE_TOLERANCE);
+                    require(Math.abs(actual - oracle[coefficient]) <= tolerance,
+                            scene + " GPU SH coefficient " + coefficient
+                                    + " differs from independent area integration: "
+                                    + actual + " vs " + oracle[coefficient]);
+                }
+                require(irradiance > 0.01F
+                                && allZero(result.capture().shGreenRgbaFloat16())
+                                && allZero(result.capture().shBlueRgbaFloat16()),
+                        scene + " rotated axis/corner patch did not illuminate its supported face");
+                System.out.println("G4_SURFACE_PATCH_ORACLE scene=" + scene
+                        + " irradiance=" + irradiance + " status=PASS");
+            }
+        }
         try (DirectField field = DirectField.create(device, queue, 410L, Scene.AIR_ENDPOINT)) {
             TransportResult result = runTransport(
                     device, queue, field, SurfaceRho.RED, expectedLibraryMode, false);
@@ -415,6 +444,45 @@ public final class GiTransportGpuValidation {
             require(allZero(result.capture().bounceRgbaFloat16()),
                     "AIR endpoint produced a source bounce");
         }
+    }
+
+    /** Independent dense surface integration: no lattice/form-weight or four-patch mirror. */
+    private static double[] integrateProxyFaces(final Scene scene) {
+        double[] result = new double[4];
+        int axis = scene.receiverFace / 2;
+        double sign = (scene.receiverFace & 1) == 0 ? -1.0 : 1.0;
+        double[] start = {RECEIVER_X + 0.5, RECEIVER_Y + 0.5, RECEIVER_Z + 0.5};
+        start[axis] += sign * (0.5 + GiTransportLayout.SURFACE_EPSILON);
+        double outgoing = half(Float.floatToFloat16(DIRECT_IRRADIANCE / (float) Math.PI));
+        int samples = 128;
+        for (int face = 0; face < 6; face++) {
+            int faceAxis = face / 2;
+            int a = (faceAxis + 1) % 3;
+            int b = (faceAxis + 2) % 3;
+            int faceSign = (face & 1) == 0 ? -1 : 1;
+            int[] neighbor = {scene.sourceX, scene.sourceY, scene.sourceZ};
+            neighbor[faceAxis] += faceSign;
+            if (scene.geometry(neighbor[0], neighbor[1], neighbor[2]) != AIR) continue;
+            double[] center = {scene.sourceX + 0.5, scene.sourceY + 0.5, scene.sourceZ + 0.5};
+            center[faceAxis] += 0.5 * faceSign;
+            if (faceSign * (start[faceAxis] - center[faceAxis]) <= 0.0) continue;
+            double height = Math.abs(center[faceAxis] - start[faceAxis]);
+            for (int u = 0; u < samples; u++) {
+                for (int v = 0; v < samples; v++) {
+                    double[] delta = {center[0] - start[0], center[1] - start[1], center[2] - start[2]};
+                    delta[a] += (u + 0.5) / samples - 0.5;
+                    delta[b] += (v + 0.5) / samples - 0.5;
+                    double length = Math.sqrt(delta[0] * delta[0] + delta[1] * delta[1]
+                            + delta[2] * delta[2]);
+                    double energy = outgoing * height / (length * length * length * samples * samples);
+                    result[0] += energy * 0.25;
+                    for (int component = 0; component < 3; component++) {
+                        result[component + 1] += energy * 0.5 * delta[component] / length;
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     private static void validateWrongThread(
@@ -603,7 +671,7 @@ public final class GiTransportGpuValidation {
                                 && stats.accountedBytes() == stats.persistentBytes()
                                 + stats.stagingBytes() + stats.readbackBytes()
                                 && GiDirectSourceGpuResources.JAVA_PERSISTENT_PACKET_BYTES
-                                == 140_104L
+                                == 684_872L
                                 && GiTransportLayout.JAVA_PERSISTENT_PACKET_BYTES == 524_608L
                                 && G2_CONSERVATIVE_BYTES + G3_END_TO_END_BYTES
                                 + stats.accountedBytes()
@@ -712,21 +780,25 @@ public final class GiTransportGpuValidation {
                             (byte) (geometry == UNKNOWN || geometry == FALLBACK ? 0 : 0xff));
                     if (geometry == UNKNOWN || geometry == FALLBACK) unavailable++;
                     boolean surface = geometry == CONTENT
-                            && ((x == SOURCE_X && y == SOURCE_Y && z == SOURCE_Z)
+                            && (direct.scene().isSource(x, y, z)
                             || (x == RECEIVER_X && y == RECEIVER_Y && z == RECEIVER_Z));
                     if (surface) {
-                        int red = x == SOURCE_X && y == SOURCE_Y && z == SOURCE_Z
+                        int red = direct.scene().isSource(x, y, z)
                                 ? rho.redUnorm16() : 0xffff;
-                        int green = x == SOURCE_X && y == SOURCE_Y && z == SOURCE_Z
+                        int green = direct.scene().isSource(x, y, z)
                                 ? rho.greenUnorm16() : 0xffff;
-                        int blue = x == SOURCE_X && y == SOURCE_Y && z == SOURCE_Z
+                        int blue = direct.scene().isSource(x, y, z)
                                 ? rho.blueUnorm16() : 0xffff;
                         cells.set(LE_SHORT, offset, (short) red);
                         cells.set(LE_SHORT, offset + 2L, (short) green);
                         cells.set(LE_SHORT, offset + 4L, (short) blue);
                         cells.set(LE_SHORT, offset + 6L, (short) 0xffff);
                         for (int face = 0; face < 6; face++) {
-                            cells.set(ValueLayout.JAVA_BYTE, offset + 8L + face, (byte) 0xff);
+                            boolean receiver = x == RECEIVER_X && y == RECEIVER_Y && z == RECEIVER_Z;
+                            boolean supported = !receiver || direct.scene().receiverFace < 0
+                                    || face == direct.scene().receiverFace;
+                            cells.set(ValueLayout.JAVA_BYTE, offset + 8L + face,
+                                    (byte) (supported ? 0xff : 0));
                         }
                         validSurfaces++;
                     } else if (geometry == CONTENT) {
@@ -760,11 +832,9 @@ public final class GiTransportGpuValidation {
         short[] shRed = result.capture().shRedRgbaFloat16();
         short[] shGreen = result.capture().shGreenRgbaFloat16();
         short[] shBlue = result.capture().shBlueRgbaFloat16();
-        int source = rgbaIndex(SOURCE_X, SOURCE_Y, SOURCE_Z);
         int receiver = rgbaIndex(RECEIVER_X, RECEIVER_Y, RECEIVER_Z);
-        require(half(bounce[source]) > 20_000.0F && bounce[source + 1] == 0
-                        && bounce[source + 2] == 0 && half(bounce[source + 3]) > 0.99F,
-                "red source did not create a channel-preserving rho/pi bounce");
+        require(allZero(bounce),
+                "reserved legacy bounce capture slot must remain zero for six-face transport");
         require(half(shRed[receiver]) > 0.001F
                         && half(shRed[receiver + 1]) > 0.001F
                         && half(shRed[receiver + 2]) > 0.001F
@@ -787,8 +857,8 @@ public final class GiTransportGpuValidation {
                     "G4 L1 SH contains a non-finite coefficient");
             double length = Math.sqrt((double) cx * cx + (double) cy * cy + (double) cz * cz);
             require(c0 >= -GiTransportLayout.FP16_ABSOLUTE_TOLERANCE
-                            && length <= c0 + GiTransportLayout.FP16_ABSOLUTE_TOLERANCE,
-                    "G4 L1 reconstruction can become negative beyond FP16 tolerance");
+                            && length <= 2.0 * c0 + GiTransportLayout.FP16_ABSOLUTE_TOLERANCE,
+                    "G4 cosine-convolved L1 moments exceed their physical 2*DC radius");
             dcRed += Math.max(0.0F, c0);
         }
         double tolerance = Math.max(
@@ -796,7 +866,7 @@ public final class GiTransportGpuValidation {
                 DIRECT_IRRADIANCE * GiTransportLayout.FP16_RELATIVE_TOLERANCE
         );
         require(dcRed <= DIRECT_IRRADIANCE + tolerance,
-                "G4 captured DC energy exceeds reflected direct input");
+                "isolated two-patch fixture creates unbounded angular energy");
     }
 
     private static void assertNoTransport(final TransportResult result, final String message) {
@@ -984,22 +1054,58 @@ public final class GiTransportGpuValidation {
         SEALED(true, CONTENT, CONTENT),
         UNKNOWN_BARRIER(true, CONTENT, UNKNOWN),
         FALLBACK_BARRIER(true, CONTENT, FALLBACK),
-        AIR_ENDPOINT(true, AIR, AIR);
+        AIR_ENDPOINT(true, AIR, AIR),
+        AXIS_NEG_X(-2, 0, 0, 0), AXIS_POS_X(2, 0, 0, 1),
+        AXIS_NEG_Y(0, -2, 0, 2), AXIS_POS_Y(0, 2, 0, 3),
+        AXIS_NEG_Z(0, 0, -2, 4), AXIS_POS_Z(0, 0, 2, 5),
+        CORNER_NEG_X(-1, 2, 0, 0), CORNER_POS_X(1, 2, 0, 1),
+        CORNER_NEG_Y(2, -1, 0, 2), CORNER_POS_Y(2, 1, 0, 3),
+        CORNER_NEG_Z(2, 0, -1, 4), CORNER_POS_Z(2, 0, 1, 5);
 
         private final boolean emits;
         private final int sourceState;
         private final int barrierState;
+        private final int sourceX;
+        private final int sourceY;
+        private final int sourceZ;
+        private final int receiverFace;
+
+        Scene(final int dx, final int dy, final int dz, final int face) {
+            this.emits = true;
+            this.sourceState = CONTENT;
+            this.barrierState = AIR;
+            this.sourceX = RECEIVER_X + dx;
+            this.sourceY = RECEIVER_Y + dy;
+            this.sourceZ = RECEIVER_Z + dz;
+            this.receiverFace = face;
+        }
 
         Scene(final boolean emits, final int sourceState, final int barrierState) {
             this.emits = emits;
             this.sourceState = sourceState;
             this.barrierState = barrierState;
+            this.sourceX = SOURCE_X;
+            this.sourceY = SOURCE_Y;
+            this.sourceZ = SOURCE_Z;
+            this.receiverFace = -1;
+        }
+
+        boolean isSource(final int x, final int y, final int z) {
+            return x == this.sourceX && y == this.sourceY && z == this.sourceZ;
         }
 
         int geometry(final int x, final int y, final int z) {
-            if (x == SOURCE_X && y == SOURCE_Y && z == SOURCE_Z) return this.sourceState;
+            if (isSource(x, y, z)) return this.sourceState;
             if (x == RECEIVER_X && y == RECEIVER_Y && z == RECEIVER_Z) return CONTENT;
-            if (x == BARRIER_X && y == BARRIER_Y && z == BARRIER_Z) return this.barrierState;
+            if (this.receiverFace >= 0) {
+                int coordinate = switch (this.receiverFace / 2) {
+                    case 0 -> x;
+                    case 1 -> y;
+                    default -> z;
+                };
+                if (coordinate == RECEIVER_X) return CONTENT;
+            }
+            if (x == BARRIER_X) return this.barrierState;
             return AIR;
         }
     }
@@ -1157,12 +1263,16 @@ public final class GiTransportGpuValidation {
                                 + (localZ * 8L + localY) * 8L + localX)
                                 * GiDirectSourceGpuResources.CELL_BYTES;
                         if (cascade == 0 && field.scene().emits
-                                && globalX == SOURCE_X && globalY == SOURCE_Y
-                                && globalZ == SOURCE_Z && geometry == CONTENT) {
+                                && field.scene().isSource(globalX, globalY, globalZ) && geometry == CONTENT) {
                             cells.set(LE_SHORT, cellOffset, Float.floatToFloat16(DIRECT_IRRADIANCE));
                             cells.set(LE_SHORT, cellOffset + 2L, Float.floatToFloat16(DIRECT_IRRADIANCE));
                             cells.set(LE_SHORT, cellOffset + 4L, Float.floatToFloat16(DIRECT_IRRADIANCE));
                             cells.set(LE_SHORT, cellOffset + 6L, Float.floatToFloat16(1.0F));
+                            // G3 now requires accepted face support before emitting into
+                            // its six-face irradiance atlas; this fixture is an exposed emitter.
+                            for (int face = 0; face < 6; face++) {
+                                cells.set(ValueLayout.JAVA_BYTE, cellOffset + 9L + face, (byte) 0xff);
+                            }
                         }
                         cells.set(ValueLayout.JAVA_BYTE, cellOffset + 8L, (byte) geometry);
                     }

@@ -214,18 +214,29 @@ struct MetallumGiDirectBrickV1 {
 struct MetallumGiDirectCellV1 {
     half4 emissionRgbIntensity;
     uchar geometryState;
-    uchar padding[7];
+    uchar faceWeights[6];
+    uchar emissionEscapeMask;
+    uint fineWords[16]; // accepted 4^3/8^3 occupancy; C0 does not consume it
 };
+
+static_assert(sizeof(MetallumGiDirectCellV1) == 80, "G3 fine-topology cell ABI");
 
 struct MetallumGiDirectSourceV1 {
     // Static BLOCK source only; xyz is relative to the descriptor cascade origin.
     float4 positionRadius;
     float4 rgbIntensity;
+    uint fineWords[16]; // exact source-cell snapshot, independent of G3 batch order
+    uint fineStatus;
+    uint reserved[3];
 };
+static_assert(sizeof(MetallumGiDirectSourceV1) == 112, "G3 fine source endpoint ABI");
 
 inline bool metallum_gi_direct_inside(int3 position) {
     return all(position >= int3(0)) && all(position < int3(32));
 }
+
+constant uint metallumGiDirectEdge = 32u;
+constant uint metallumGiDirectFaceCount = 6u;
 
 // UNKNOWN and FALLBACK are deliberately conservative occluders. Only a known
 // empty cell permits a direct source ray to pass.
@@ -284,16 +295,177 @@ inline bool metallum_gi_direct_visible_to_source(
     return metallum_gi_direct_inside(source);
 }
 
+inline int3 metallum_gi_direct_face_normal(uint face) {
+    switch (face) {
+    case 0u: return int3(-1, 0, 0);
+    case 1u: return int3( 1, 0, 0);
+    case 2u: return int3( 0,-1, 0);
+    case 3u: return int3( 0, 1, 0);
+    case 4u: return int3( 0, 0,-1);
+    default: return int3( 0, 0, 1);
+    }
+}
+
+// Conservative segment traversal in cascade-cell coordinates. The caller
+// supplies a point nudged outward from an accepted face and an emitter point.
+// All cells touched at an exact edge/corner are checked (supercover); only the
+// listed known-content source endpoint is exempt, as in the current G3 path.
+inline bool metallum_gi_direct_visible_from_face(
+    texture3d<uint, access::read> geometry,
+    float3 faceStart,
+    float3 sourcePoint,
+    int3 sourceCell
+) {
+    float3 direction = sourcePoint - faceStart;
+    float distanceSquared = dot(direction, direction);
+    if (!all(isfinite(faceStart)) || !all(isfinite(sourcePoint))
+            || !(distanceSquared > 1.0e-10f)) return false;
+    if (!metallum_gi_direct_inside(sourceCell)) return false;
+    uint sourceState = geometry.read(uint3(sourceCell)).r;
+    if (sourceState != metallumGiDirectEmpty && sourceState != metallumGiDirectContent) return false;
+    int3 cell = int3(floor(faceStart));
+    int3 step = int3(sign(direction));
+    if (!metallum_gi_direct_inside(cell)) return false;
+    if (!all(cell == sourceCell) && metallum_gi_direct_occludes(geometry, cell)) return false;
+
+    float3 tDelta = float3(INFINITY);
+    float3 tMax = float3(INFINITY);
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        if (step[axis] > 0) {
+            tDelta[axis] = 1.0f / abs(direction[axis]);
+            tMax[axis] = (float(cell[axis] + 1) - faceStart[axis]) / direction[axis];
+        } else if (step[axis] < 0) {
+            tDelta[axis] = 1.0f / abs(direction[axis]);
+            tMax[axis] = (float(cell[axis]) - faceStart[axis]) / direction[axis];
+        }
+    }
+
+    for (uint crossingIndex = 0u; crossingIndex < metallumGiDirectDdaSteps; ++crossingIndex) {
+        float crossing = min(tMax.x, min(tMax.y, tMax.z));
+        if (!isfinite(crossing)) return false;
+        if (crossing > 1.0f) return true;
+        bool3 tied = abs(tMax - float3(crossing)) <= 1.0e-6f;
+        if (!any(tied)) return false;
+
+        // Every nonempty subset of tied axes is a cell touched at this edge or
+        // corner. Reject out-of-field and every state other than known EMPTY.
+        for (uint subset = 1u; subset < 8u; ++subset) {
+            bool3 useAxis = bool3((subset & 1u) != 0u,
+                                  (subset & 2u) != 0u,
+                                  (subset & 4u) != 0u);
+            if (any(useAxis && !tied)) continue;
+            int3 candidate = cell + select(int3(0), step, useAxis);
+            if (!metallum_gi_direct_inside(candidate)) return false;
+            if (!all(candidate == sourceCell)
+                    && metallum_gi_direct_occludes(geometry, candidate)) return false;
+        }
+        // A terminal edge/corner still touches side cells: check them before success.
+        if (crossing >= 1.0f) return true;
+        cell += select(int3(0), step, tied);
+        tMax += select(float3(0.0f), tDelta, tied);
+    }
+    return false; // traversal bound exhausted: fail closed
+}
+
+
+// Return every supported incident face whose outward hemisphere contains the
+// point source and whose supercover ray is visible. G3 energy is cell irradiance
+// (not a face-area budget): preserve the legacy per-patch scale on each lit face.
+// G4 applies the outgoing hemisphere and exact patch solid angle independently.
+inline uint metallum_gi_direct_surface_visible_faces_to_source(
+    texture3d<uint, access::read> geometry,
+    MetallumGiDirectCellV1 cell,
+    int3 position,
+    float3 sourcePoint
+) {
+    int3 sourceCell = int3(floor(sourcePoint));
+    if (!metallum_gi_direct_inside(sourceCell)) return 0u;
+    // Preserve analytic self-source admission: support gating applies to external sources.
+    if (all(position == sourceCell)) return (1u << metallumGiDirectFaceCount) - 1u;
+    uint visibleFaces = 0u;
+    float3 center = float3(position) + 0.5f;
+    for (uint face = 0u; face < metallumGiDirectFaceCount; ++face) {
+        if (cell.faceWeights[face] == 0u) continue;
+        float3 normal = float3(metallum_gi_direct_face_normal(face));
+        float3 faceCenter = center + 0.5f * normal;
+        // The face normal points from the surface toward the incident source.
+        // Keep all positive-cosine lobes; choosing only the largest one can
+        // erase a valid outgoing direction on another illuminated face.
+        if (!(dot(normal, sourcePoint - faceCenter) > 0.0f)) continue;
+        float3 start = center + (0.5f + 1.0e-4f) * normal;
+        if (metallum_gi_direct_visible_from_face(geometry, start, sourcePoint, sourceCell)) {
+            visibleFaces |= 1u << face;
+        }
+    }
+    return visibleFaces;
+}
+
+// Prove the source's internal path with the exact G2 source-cell packet.
+// Other cells use the existing coarse known-AIR proof. Reading partially
+// populated receiver fine buffers here would make injection depend on batch
+// order and leave early bricks dark after a clipmap origin change.
+inline uint metallum_gi_direct_fine_state(texture3d<uint, access::read> geometry,
+    int cellSize, int3 finePosition, MetallumGiDirectSourceV1 source) {
+    if (any(finePosition < int3(0)) || any(finePosition >= int3(32 * cellSize))) return 0u;
+    int3 cell = finePosition / cellSize;
+    bool sourceEndpoint = all(cell == int3(floor(source.positionRadius.xyz / float(cellSize))));
+    if (!sourceEndpoint) return geometry.read(uint3(cell)).r == 1u ? 1u : 0u;
+    uint status = source.fineStatus;
+    if (status == 1u) return 1u;
+    if (status != 2u) return 0u;
+    int3 local = finePosition - cell * cellSize;
+    uint bit = uint((local.z * cellSize + local.y) * cellSize + local.x);
+    return (source.fineWords[bit / 32u] & (1u << (bit & 31u))) == 0u ? 1u : 2u;
+}
+
+inline bool metallum_gi_direct_fine_visible(texture3d<uint, access::read> geometry,
+    int cellSize, float3 start, float3 end, MetallumGiDirectSourceV1 source) {
+    int3 sourceCell = int3(floor(end));
+    if (metallum_gi_direct_fine_state(geometry, cellSize, sourceCell, source) == 0u) return false;
+    int3 cell = int3(floor(start));
+    float3 direction = end - start;
+    int3 step = int3(sign(direction));
+    float3 delta = float3(INFINITY);
+    float3 next = float3(INFINITY);
+    for (uint axis = 0u; axis < 3u; ++axis) if (step[axis] != 0) {
+        delta[axis] = abs(1.0f / direction[axis]);
+        float boundary = float(cell[axis] + (step[axis] > 0 ? 1 : 0));
+        next[axis] = (boundary - start[axis]) / direction[axis];
+    }
+    for (uint iteration = 0u; iteration < 128u; ++iteration) {
+        if (!all(cell == sourceCell)
+                && metallum_gi_direct_fine_state(geometry, cellSize, cell, source) != 1u) return false;
+        float crossing = min(next.x, min(next.y, next.z));
+        if (crossing > 1.0f) return true;
+        bool3 tied = abs(next - float3(crossing)) <= 1.0e-6f;
+        if (!any(tied)) return false;
+        for (uint subset = 1u; subset < 8u; ++subset) {
+            bool3 useAxis = bool3((subset & 1u) != 0u, (subset & 2u) != 0u, (subset & 4u) != 0u);
+            if (any(useAxis && !tied)) continue;
+            int3 candidate = cell + select(int3(0), step, useAxis);
+            if (!all(candidate == sourceCell)
+                    && metallum_gi_direct_fine_state(geometry, cellSize, candidate, source) != 1u) return false;
+        }
+        if (crossing >= 1.0f) return true;
+        cell += select(int3(0), step, tied);
+        next += select(float3(0.0f), delta, tied);
+    }
+    return false;
+}
+
 // Create-time only initialization.  This is intentionally not part of the
 // dirty path: steady state touches only the supplied 8^3 bricks.
 kernel void metallum_gi_direct_clear_v1(
     texture3d<uint, access::write> geometry [[texture(0)]],
-    texture3d<half, access::write> directIrradiance [[texture(1)]],
+    texture3d<half, access::write> directFaceIrradiance [[texture(1)]],
     uint3 position [[thread_position_in_grid]]
 ) {
-    if (!metallum_gi_direct_inside(int3(position))) return;
-    geometry.write(uint4(metallumGiDirectUnknown, 0u, 0u, 0u), position);
-    directIrradiance.write(half4(0.0h), position);
+    if (position.x >= metallumGiDirectEdge || position.y >= metallumGiDirectEdge
+            || position.z >= metallumGiDirectEdge * metallumGiDirectFaceCount) return;
+    if (position.z < metallumGiDirectEdge) {
+        geometry.write(uint4(metallumGiDirectUnknown, 0u, 0u, 0u), position);
+    }
+    directFaceIrradiance.write(half4(0.0h), position);
 }
 
 // Diagnostic-only compact R8 readback.  Texture-to-buffer blits require a
@@ -308,10 +480,40 @@ kernel void metallum_gi_direct_capture_geometry_slice_v1(
     outGeometry[position.y * 32u + position.x] = uchar(geometry.read(uint3(position, slice)).r);
 }
 
+inline uint metallum_gi_direct_topology_index(int3 absoluteCell) {
+    const uint3 cell = uint3(absoluteCell & 31);
+    return (cell.z * 32u + cell.y) * 32u + cell.x;
+}
+
+struct MetallumGiDirectTopologyResetV1 {
+    int4 originCellAndChildWords;
+    int4 deltaCellsAndPreserve;
+};
+static_assert(sizeof(MetallumGiDirectTopologyResetV1) == 32, "G3 topology reset ABI");
+
+kernel void metallum_gi_direct_topology_reset_v1(
+    device uint *topology [[buffer(0)]],
+    constant MetallumGiDirectTopologyResetV1 &params [[buffer(1)]],
+    uint cell [[thread_position_in_grid]]
+) {
+    const int childWords = params.originCellAndChildWords.w;
+    if (cell >= 32768u || (childWords != 2 && childWords != 16)) return;
+
+    const int3 localCell = int3(cell & 31u, (cell >> 5u) & 31u, cell >> 10u);
+    // An overlapping cell keeps the same toroidal address on both grids.
+    if (params.deltaCellsAndPreserve.w == 1
+            && metallum_gi_direct_inside(localCell + params.deltaCellsAndPreserve.xyz)) return;
+
+    const uint wordsPerCell = uint(childWords + 1);
+    const uint base = metallum_gi_direct_topology_index(params.originCellAndChildWords.xyz + localCell) * wordsPerCell;
+    for (uint word = 0u; word < wordsPerCell; ++word) topology[base + word] = 0u;
+}
+
 kernel void metallum_gi_direct_geometry_apply_v1(
     constant MetallumGiDirectHeaderV1 &header [[buffer(0)]],
     device const MetallumGiDirectBrickV1 *bricks [[buffer(1)]],
     device const MetallumGiDirectCellV1 *cells [[buffer(2)]],
+    device uint *topology [[buffer(3)]],
     texture3d<uint, access::write> geometry [[texture(0)]],
     uint3 threadPosition [[thread_position_in_grid]]
 ) {
@@ -328,6 +530,16 @@ kernel void metallum_gi_direct_geometry_apply_v1(
     if (!metallum_gi_direct_inside(destination)) return;
     uint cellIndex = brickIndex * metallumGiDirectCellsPerBrick
         + (localZ * metallumGiDirectBrickEdge + threadPosition.y) * metallumGiDirectBrickEdge + threadPosition.x;
+    if (brick.cascade != 0u) {
+        const uint words = brick.cascade == 1u ? 2u : 16u;
+        const int cellSize = brick.cascade == 1u ? 4 : 8;
+        const uint originIndex = brick.cascade * 3u;
+        const int3 originCell = int3(header.origins[originIndex], header.origins[originIndex + 1u],
+                                     header.origins[originIndex + 2u]) / cellSize;
+        const uint base = metallum_gi_direct_topology_index(originCell + destination) * (words + 1u);
+        for (uint word = 0u; word < words; ++word) topology[base + 1u + word] = cells[cellIndex].fineWords[word];
+        topology[base] = uint(cells[cellIndex].geometryState);
+    }
     geometry.write(uint4(uint(cells[cellIndex].geometryState), 0u, 0u, 0u), uint3(destination));
 }
 
@@ -337,7 +549,7 @@ kernel void metallum_gi_direct_inject_v1(
     device const MetallumGiDirectCellV1 *cells [[buffer(2)]],
     device const MetallumGiDirectSourceV1 *sources [[buffer(3)]],
     texture3d<uint, access::read> geometry [[texture(0)]],
-    texture3d<half, access::write> directIrradiance [[texture(1)]],
+    texture3d<half, access::write> directFaceIrradiance [[texture(1)]],
     uint3 threadPosition [[thread_position_in_grid]]
 ) {
     uint brickIndex = threadPosition.z / metallumGiDirectBrickEdge;
@@ -356,23 +568,47 @@ kernel void metallum_gi_direct_inject_v1(
     uint cellIndex = brickIndex * metallumGiDirectCellsPerBrick
         + (localZ * metallumGiDirectBrickEdge + threadPosition.y) * metallumGiDirectBrickEdge + threadPosition.x;
     MetallumGiDirectCellV1 cell = cells[cellIndex];
+    for (uint face = 0u; face < metallumGiDirectFaceCount; ++face) {
+        directFaceIrradiance.write(half4(0.0h), uint3(position.x, position.y,
+            position.z + face * metallumGiDirectEdge));
+    }
     if (cell.geometryState == metallumGiDirectUnknown || cell.geometryState == metallumGiDirectEmpty
             || cell.geometryState == metallumGiDirectFallback || cell.geometryState != metallumGiDirectContent) {
-        directIrradiance.write(half4(0.0h), uint3(position));
         return;
     }
 
-    float3 energy = max(float3(cell.emissionRgbIntensity.rgb), float3(0.0f))
+    float3 faceEnergy[6];
+    for (uint face = 0u; face < metallumGiDirectFaceCount; ++face) faceEnergy[face] = float3(0.0f);
+
+    float3 emission = max(float3(cell.emissionRgbIntensity.rgb), float3(0.0f))
         * max(float(cell.emissionRgbIntensity.a), 0.0f);
+    // A voxel emitter radiates through each accepted boundary face. Keeping those
+    // outgoing lobes separate preserves the legacy diffuse form-factor integration.
+    for (uint face = 0u; face < metallumGiDirectFaceCount; ++face) {
+        if (cell.faceWeights[face] > 0u && (brick.cascade == 0u
+                || (cell.emissionEscapeMask & (1u << face)) != 0u)) faceEnergy[face] += emission;
+    }
+
+    // Environment vectors point from the cell toward the source/boundary. Keep
+    // each supported face in the incident hemisphere; G4 filters by outgoing side.
+    float3 sunDirection = header.sunDirectionAndEnabled.xyz;
     if (header.sunDirectionAndEnabled.w > 0.0f
-            && metallum_gi_direct_visible_to_boundary(geometry, position, header.sunDirectionAndEnabled.xyz)) {
-        energy += max(header.sunRgbAndEnabled.rgb, float3(0.0f)) * header.sunRgbAndEnabled.w;
+            && dot(sunDirection, sunDirection) > 1.0e-8f
+            && metallum_gi_direct_visible_to_boundary(geometry, position, sunDirection)) {
+        float3 unitSun = normalize(sunDirection);
+        for (uint face = 0u; face < metallumGiDirectFaceCount; ++face) {
+            if (cell.faceWeights[face] == 0u) continue;
+            if (dot(float3(metallum_gi_direct_face_normal(face)), unitSun) > 0.0f) {
+                faceEnergy[face] += max(header.sunRgbAndEnabled.rgb, float3(0.0f))
+                    * header.sunRgbAndEnabled.w;
+            }
+        }
     }
     // Fixed +Y sky probe is deterministic and conservative; a later stage may add a
     // declared sky quadrature, but cannot turn an unknown geometry cell into sky.
-    if (header.skyRgbAndEnabled.w > 0.0f
+    if (header.skyRgbAndEnabled.w > 0.0f && cell.faceWeights[3] > 0u
             && metallum_gi_direct_visible_to_boundary(geometry, position, float3(0.0f, 1.0f, 0.0f))) {
-        energy += max(header.skyRgbAndEnabled.rgb, float3(0.0f)) * header.skyRgbAndEnabled.w;
+        faceEnergy[3] += max(header.skyRgbAndEnabled.rgb, float3(0.0f)) * header.skyRgbAndEnabled.w;
     }
 
     const int cellSize = brick.cascade == 0u ? 1 : (brick.cascade == 1u ? 4 : 8);
@@ -388,13 +624,28 @@ kernel void metallum_gi_direct_inject_v1(
         float attenuation = max(0.0f, 1.0f - distance / radius);
         attenuation *= attenuation;
         if (attenuation <= 0.0f) continue;
-        int3 sourceCell = int3(floor(source.positionRadius.xyz / float(cellSize)));
-        if (metallum_gi_direct_visible_to_source(geometry, position, sourceCell)) {
-            energy += max(source.rgbIntensity.rgb, float3(0.0f))
-                * max(source.rgbIntensity.w, 0.0f) * attenuation;
+        float3 sourcePoint = source.positionRadius.xyz / float(cellSize);
+        uint visibleFaces = metallum_gi_direct_surface_visible_faces_to_source(
+            geometry, cell, position, sourcePoint);
+        if (cellSize > 1) {
+            for (uint face = 0u; face < metallumGiDirectFaceCount; ++face) {
+                if ((visibleFaces & (1u << face)) == 0u) continue;
+                float3 normal = float3(metallum_gi_direct_face_normal(face));
+                float3 start = worldPosition + normal * (0.5f * float(cellSize) + 1.0e-4f);
+                if (!metallum_gi_direct_fine_visible(geometry, cellSize, start, source.positionRadius.xyz, source))
+                    visibleFaces &= ~(1u << face);
+            }
+        }
+        for (uint face = 0u; face < metallumGiDirectFaceCount; ++face) {
+            if (cell.faceWeights[face] > 0u && (visibleFaces & (1u << face)) != 0u) {
+                faceEnergy[face] += max(source.rgbIntensity.rgb, float3(0.0f))
+                    * max(source.rgbIntensity.w, 0.0f) * attenuation;
+            }
         }
     }
-    energy = max(energy, float3(0.0f));
-    float support = any(energy > float3(0.0f)) ? 1.0f : 0.0f;
-    directIrradiance.write(half4(half3(energy), half(support)), uint3(position));
+    for (uint face = 0u; face < metallumGiDirectFaceCount; ++face) {
+        float3 energy = max(faceEnergy[face], float3(0.0f));
+        directFaceIrradiance.write(half4(half3(energy), 0.0h), uint3(position.x, position.y,
+            position.z + face * metallumGiDirectEdge));
+    }
 }

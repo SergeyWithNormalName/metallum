@@ -15,10 +15,20 @@ public record VoxelUploadBatch(
         int scrollSlabs,
         int unloadClears,
         long coalescedDelta,
-        long rejectedDelta
+        long rejectedDelta,
+        long terrainRevision
 ) {
+    // Java-only provenance. Unversioned producers keep per-packet invalidation.
+    public VoxelUploadBatch(long batchId, VoxelWorldToken world, long clipmapGeneration,
+                            long frameId, List<VoxelBrickPatch> patches, int queueRemaining,
+                            long oldestAgeTicks, int scrollSlabs, int unloadClears,
+                            long coalescedDelta, long rejectedDelta) {
+        this(batchId, world, clipmapGeneration, frameId, patches, queueRemaining,
+                oldestAgeTicks, scrollSlabs, unloadClears, coalescedDelta, rejectedDelta, 0L);
+    }
+
     public VoxelUploadBatch {
-        if (batchId <= 0L || clipmapGeneration <= 0L || frameId < 0L
+        if (batchId <= 0L || clipmapGeneration <= 0L || frameId < 0L || terrainRevision < 0L
                 || queueRemaining < 0 || oldestAgeTicks < 0L || scrollSlabs < 0
                 || unloadClears < 0 || coalescedDelta < 0L || rejectedDelta < 0L) {
             throw new IllegalArgumentException("Voxel upload batch metadata is invalid");

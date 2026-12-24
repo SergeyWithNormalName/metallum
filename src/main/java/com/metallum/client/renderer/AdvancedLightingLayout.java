@@ -12,6 +12,7 @@ public final class AdvancedLightingLayout {
     public static final int CLUSTER_MEMBERSHIP_WORDS =
             MAX_GPU_CANDIDATE_LIGHTS / Integer.SIZE;
     public static final int GPU_LIGHT_STRIDE = 48;
+    public static final int GPU_LIGHT_WORLD_STRIDE = 16;
     public static final int CLUSTER_HEADER_STRIDE = 8;
     public static final int CLUSTER_SCRATCH_STRIDE =
             CLUSTER_MEMBERSHIP_WORDS * Integer.BYTES;
@@ -24,7 +25,7 @@ public final class AdvancedLightingLayout {
     public static final int L6_TEMPORAL_PARAMS_RING_BYTES =
             L6_TEMPORAL_PARAMS_BYTES * UPLOAD_RING_SLOTS;
     public static final int NATIVE_BUFFER_GUARD_BYTES = 64;
-    public static final int GUARDED_NATIVE_BUFFER_COUNT = 7;
+    public static final int GUARDED_NATIVE_BUFFER_COUNT = 8;
 
     public record Budget(
             int maxLights,
@@ -36,6 +37,7 @@ public final class AdvancedLightingLayout {
             int clusterCount,
             long uploadRingBytes,
             long gpuLightBytes,
+            long gpuLightWorldBytes,
             long clusterHeaderBytes,
             long clusterScratchBytes,
             long clusterIndexBytes,
@@ -48,8 +50,9 @@ public final class AdvancedLightingLayout {
                     || clustersZ <= 0 || clusterCount <= 0) {
                 throw new IllegalArgumentException("Advanced lighting capacities must be positive");
             }
-            if (uploadRingBytes <= 0L || gpuLightBytes <= 0L || clusterHeaderBytes <= 0L
-                    || clusterScratchBytes <= 0L || clusterIndexBytes <= 0L || totalBytes <= 0L) {
+            if (uploadRingBytes <= 0L || gpuLightBytes <= 0L || gpuLightWorldBytes <= 0L
+                    || clusterHeaderBytes <= 0L || clusterScratchBytes <= 0L
+                    || clusterIndexBytes <= 0L || totalBytes <= 0L) {
                 throw new IllegalArgumentException("Advanced lighting byte counts must be positive");
             }
         }
@@ -76,7 +79,7 @@ public final class AdvancedLightingLayout {
                 maxLightsPerCluster = MAX_LIGHTS_PER_CLUSTER;
                 hardIndexCapacity = 2_000_000;
             }
-            case BALANCED -> {
+            case BALANCED, HIGH -> {
                 maxLightsPerCluster = MAX_LIGHTS_PER_CLUSTER;
                 hardIndexCapacity = 4_000_000;
             }
@@ -99,6 +102,7 @@ public final class AdvancedLightingLayout {
         );
         long uploadRingBytes = Math.multiplyExact(uploadSlotBytes, UPLOAD_RING_SLOTS);
         long gpuLightBytes = Math.multiplyExact((long) maxLights, GPU_LIGHT_STRIDE);
+        long gpuLightWorldBytes = Math.multiplyExact((long) maxLights, GPU_LIGHT_WORLD_STRIDE);
         long clusterHeaderBytes = Math.multiplyExact((long) clusterCount, CLUSTER_HEADER_STRIDE);
         long clusterScratchBytes = Math.multiplyExact((long) clusterCount, CLUSTER_SCRATCH_STRIDE);
         long compactIndexBytes = Math.multiplyExact((long) indexCapacity, LIGHT_INDEX_STRIDE);
@@ -108,7 +112,7 @@ public final class AdvancedLightingLayout {
         );
         long clusterIndexBytes = Math.max(compactIndexBytes, prefixScratchBytes);
         long totalBytes = Math.addExact(
-                Math.addExact(uploadRingBytes, gpuLightBytes),
+                Math.addExact(uploadRingBytes, Math.addExact(gpuLightBytes, gpuLightWorldBytes)),
                 Math.addExact(
                         Math.addExact(clusterHeaderBytes, clusterScratchBytes),
                         Math.addExact(
@@ -135,6 +139,7 @@ public final class AdvancedLightingLayout {
                 clusterCount,
                 uploadRingBytes,
                 gpuLightBytes,
+                gpuLightWorldBytes,
                 clusterHeaderBytes,
                 clusterScratchBytes,
                 clusterIndexBytes,
@@ -143,17 +148,13 @@ public final class AdvancedLightingLayout {
     }
 
     /**
-     * Per-generation candidate budget. The native ABI remains capable of accepting the
-     * {@link #MAX_GPU_CANDIDATE_LIGHTS} Ultra maximum; lower presets deliberately allocate
-     * and admit a smaller working set.
+     * Every quality uses the same existing native candidate bound: selecting a lower
+     * representation quality must not remove sources from the admitted frame set.
+     * Per-cluster and compact-index capacities remain independently bounded.
      */
     public static int maxLightsForPreset(final LightingPreset preset) {
         Objects.requireNonNull(preset, "preset");
-        return switch (preset) {
-            case PERFORMANCE -> 1_024;
-            case BALANCED -> 2_048;
-            case ULTRA -> MAX_GPU_CANDIDATE_LIGHTS;
-        };
+        return MAX_GPU_CANDIDATE_LIGHTS;
     }
 
     private static int divideRoundUp(final int value, final int divisor) {

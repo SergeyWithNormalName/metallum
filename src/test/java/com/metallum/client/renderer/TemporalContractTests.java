@@ -14,6 +14,7 @@ import org.joml.Matrix4f;
 import org.joml.Vector4f;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Set;
@@ -26,12 +27,14 @@ public final class TemporalContractTests {
     public static void main(final String[] args) {
         testOneShotResetsAndPreviousPublication();
         testContinuousProjectionRetainsHistory();
+        testDynamicTemporalScaleTransitions();
         testMixinDoesNotEmitFovProjectionReset();
         testDeterministicDisabledJitter();
         testPresetJitterPhaseCounts();
         testPresetTextureMipBias();
         testProjectionJitterConvention();
         testJitterPrecedesViewBobbing();
+        testPublishedRasterProjectionRetainsPostTransform();
         testReusablePacketRing();
         testDiagnosticManifestIsolation();
         testTemporalCapabilityProfileAndProductionContract();
@@ -114,6 +117,46 @@ public final class TemporalContractTests {
                 "continuous FOV/projection change discarded the previous transform");
     }
 
+    private static void testDynamicTemporalScaleTransitions() {
+        RendererFeatureMask dynamic = RendererFeatureMask.of(
+                RendererFeatureMask.TEMPORAL_UPSCALING, RendererFeatureMask.DYNAMIC_TEMPORAL);
+        RendererFeatureMask fixed = RendererFeatureMask.of(RendererFeatureMask.TEMPORAL_UPSCALING);
+        RendererFeatureMask spatial = RendererFeatureMask.of(RendererFeatureMask.SPATIAL_UPSCALING);
+        FrameState first = scaleState(1280, 720, dynamic);
+        FrameState second = scaleState(960, 540, dynamic);
+        require(FrameState.transitionResetReasons(first, second, Set.of()).isEmpty(),
+                "dynamic temporal extent change reset history");
+        require(FrameState.transitionResetReasons(scaleState(1280, 720, fixed),
+                scaleState(960, 540, fixed), Set.of()).contains(
+                FrameState.HistoryResetReason.INTERNAL_RENDER_SCALE_CHANGE),
+                "fixed temporal extent change retained history");
+        require(FrameState.transitionResetReasons(scaleState(1280, 720, spatial),
+                scaleState(960, 540, spatial), Set.of()).contains(
+                FrameState.HistoryResetReason.INTERNAL_RENDER_SCALE_CHANGE),
+                "spatial extent change retained history");
+        require(FrameState.transitionResetReasons(first, scaleState(960, 540, fixed), Set.of()).contains(
+                FrameState.HistoryResetReason.INTERNAL_RENDER_SCALE_CHANGE),
+                "leaving dynamic temporal retained history");
+    }
+
+    private static FrameState scaleState(int width, int height, RendererFeatureMask features) {
+        Matrix4 identity = Matrix4.identity();
+        FrameState.Transforms transforms = new FrameState.Transforms(
+                identity, identity, identity, identity, identity, identity);
+        return new FrameState(FrameContract.temporalPreparationV1(),
+                0L, 1L, 0L, 1L, 1L, 1L,
+                RenderContractMode.LEGACY, LightingModel.VANILLA,
+                DisplayOutputMode.SDR, LightingPreset.BALANCED,
+                features, MetalExecutorKind.METAL3,
+                RendererGenerationConfig.CURRENT_FRAME_RESOURCE_CONTRACT_VERSION,
+                FrameState.ResourceBytes.NONE, FrameState.AdvancedLightingWork.NONE,
+                transforms, transforms, new FrameState.Extent(width, height),
+                new FrameState.Extent(1920, 1080), 1.0, 1.0,
+                FrameState.JitterOffset.ZERO, Set.of(), 0L, 0, 1.0 / 60.0,
+                0.05, 1024.0, FrameState.CameraPosition.ORIGIN,
+                FrameState.CameraPosition.ORIGIN, 1L, 1L, 1.0, 1.0);
+    }
+
     private static void testMixinDoesNotEmitFovProjectionReset() {
         try {
             String source = Files.readString(Path.of(
@@ -124,6 +167,10 @@ public final class TemporalContractTests {
             require(!source.contains("metallum$previousBaseProjection")
                             && !source.contains("metallum$hasPreviousBaseProjection"),
                     "obsolete per-frame base-projection reset state remains in the mixin");
+            require(source.contains("WeakReference<Entity> metallum$previousCameraEntity")
+                            && source.contains("!previousCamera.refersTo(cameraEntity)")
+                            && source.contains("TemporalResetEvents.signal(FrameState.HistoryResetReason.CAMERA_CUT)"),
+                    "camera identity must survive steady frames without retaining a disconnected level");
         } catch (java.io.IOException exception) {
             throw new AssertionError("could not read GameRenderer temporal source", exception);
         }
@@ -216,6 +263,73 @@ public final class TemporalContractTests {
                 "Bobbing regression guard did not distinguish post-projection jitter");
     }
 
+    private static void testPublishedRasterProjectionRetainsPostTransform() {
+        Matrix4f base = new Matrix4f().setPerspective(
+                (float) Math.toRadians(70.0), 16.0f / 9.0f, 0.05f, 1_000.0f, true
+        );
+        Matrix4f firstRaster = new Matrix4f(base).translate(0.1f, 0.05f, 0.0f).rotateZ(0.03f);
+        Matrix4f secondRaster = new Matrix4f(base).translate(0.12f, 0.06f, 0.0f).rotateZ(0.04f);
+        Matrix4 canonical = Matrix4.ofJoml(base);
+        Matrix4 identity = Matrix4.identity();
+        FrameState.Transforms firstTransforms = new FrameState.Transforms(
+                identity, identity, Matrix4.ofJoml(firstRaster), identity, identity, canonical
+        );
+        FrameState.Transforms secondTransforms = new FrameState.Transforms(
+                identity, identity, Matrix4.ofJoml(secondRaster), identity, identity, canonical
+        );
+        FrameStateTracker tracker = new FrameStateTracker();
+        tracker.publish(state(20L, 7L, 9L, 1600, 900, firstTransforms), Set.of());
+        FrameState second = tracker.publish(state(21L, 7L, 9L, 1600, 900, secondTransforms), Set.of());
+        require(second.historyResetReasons().isEmpty(), "continuous bob reset temporal history");
+        require(second.previousTransforms().projection().equals(Matrix4.ofJoml(firstRaster)),
+                "published previous raster discarded its post-projection transform");
+        require(second.previousTransforms().unjitteredProjection().equals(canonical),
+                "canonical lighting/FI camera projection changed with bob");
+        try (FrameStatePacketRing ring = new FrameStatePacketRing()) {
+            MemorySegment packet = ring.encode(second);
+            // FrameState ABI v3 column-major matrix offsets.
+            long previousRasterOffset = 648L;
+            long previousCanonicalOffset = 776L;
+            for (int element = 0; element < Matrix4.ELEMENT_COUNT; element++) {
+                require(Math.abs(packet.get(ValueLayout.JAVA_FLOAT,
+                                previousRasterOffset + element * Float.BYTES)
+                                - firstTransforms.projection().element(element)) <= 1.0e-6,
+                        "previous raster projection was lost in the native packet");
+                require(Math.abs(packet.get(ValueLayout.JAVA_FLOAT,
+                                previousCanonicalOffset + element * Float.BYTES)
+                                - canonical.element(element)) <= 1.0e-6,
+                        "canonical previous projection was overwritten in the native packet");
+            }
+        }
+        try {
+            String mixin = Files.readString(Path.of(
+                    "src/main/java/com/metallum/mixin/render/GameRendererMetalFxMixin.java"
+            ));
+            require(mixin.contains("Matrix4 projection = matrix(jitteredProjection);")
+                            && mixin.contains("Matrix4 unjitteredProjection = matrix(camera.projectionMatrix);"),
+                    "production projection publication no longer matches the raster/canonical packet contract");
+            String adapter = Files.readString(Path.of(
+                    "src/main/java/com/metallum/client/compat/sodium/mixin/TerrainProjectionMixin.java"
+            ));
+            require(mixin.contains("terrain.metallum$terrainRasterProjection()")
+                            && mixin.contains("terrainProjection.set(jitteredProjection);")
+                            && adapter.contains("sodium.sodium$getProjectionMatrix()"),
+                    "Sodium terrain must rasterize with the same projection as the Temporal packet");
+            require(mixin.contains("ProjectionMatrixBuffer;getBuffer(Lnet/minecraft/client/renderer/Projection;)")
+                            && mixin.contains("projection.getMatrix(this.metallum$hudProjection)")
+                            && mixin.contains("TemporalJitterProjection.apply(matrix, this.metallum$hudJitter,")
+                            && mixin.contains("this.metallum$hudJitter = null;"),
+                    "The hand must sample the current frame's jitter with its own HUD projection");
+            String gui = Files.readString(Path.of("src/main/java/com/metallum/mixin/render/GuiRendererHdrMixin.java"));
+            int resolve = gui.indexOf("this.metallum$drawTarget = HdrUiRenderTarget.begin(");
+            require(mixin.contains("TemporalDebugCrosshair.defer(") && resolve >= 0
+                            && gui.indexOf("TemporalDebugCrosshair.draw(") > resolve,
+                    "F3 axes must be drawn on the resolved GUI target");
+        } catch (java.io.IOException exception) {
+            throw new AssertionError("could not read production projection publication", exception);
+        }
+    }
+
     private static float maximumMatrixDelta(final Matrix4f left, final Matrix4f right) {
         float maximum = 0.0f;
         maximum = Math.max(maximum, Math.abs(left.m00() - right.m00()));
@@ -240,6 +354,18 @@ public final class TemporalContractTests {
     private static void testPresetTextureMipBias() {
         require(Math.abs(TemporalScalingMode.OFF.textureMipBias()) <= 1.0e-12,
                 "Disabled Temporal mode must not bias texture mip selection");
+        require(TemporalScalingMode.TEMPORAL.textureMipBiasUnits(960, 540, 1920, 1080) == -128,
+                "Dynamic Temporal at 50% must use -2.0 mip bias");
+        require(TemporalScalingMode.TEMPORAL.textureMipBiasUnits(1920, 1080, 1920, 1080) == -64,
+                "Dynamic Temporal at 100% must use -1.0 mip bias");
+        require(TemporalScalingMode.TEMPORAL.textureMipBiasUnits(1440, 810, 1920, 1080) == -91,
+                "Dynamic Temporal 75% bias must be quantized to S4.6");
+        require(TemporalScalingMode.TEMPORAL.textureMipBiasUnits(0, 540, 1920, 1080) == 0,
+                "Invalid extents must use the unbiased sampler");
+        require(TemporalScalingMode.OFF.textureMipBiasUnits(960, 540, 1920, 1080) == 0,
+                "Disabled Temporal must use the unbiased sampler");
+        require(TemporalScalingMode.PERFORMANCE.textureMipBiasUnits(1920, 1080, 1920, 1080) == -128,
+                "Fixed presets must retain their preset bias");
         double qualityMipBias = Math.log(0.75) / Math.log(2.0) - 1.0;
         require(Math.abs(TemporalScalingMode.QUALITY.textureMipBias() - qualityMipBias) <= 1.0e-6,
                 "Quality Temporal mip bias mismatch");
@@ -298,6 +424,17 @@ public final class TemporalContractTests {
         require(available.temporalProfile().diagnosticsSupported()
                         && available.formatUsageProfile().effectSpecificUsagesValidated(),
                 "reactive/format/usage profile was not decoded independently");
+        MetalCapabilities eligible = MetalCapabilities.fromNativeSnapshot(
+                MetalCapabilities.NATIVE_METAL3_BASE
+                        | MetalCapabilities.NATIVE_METALFX_TEMPORAL
+                        | MetalCapabilities.NATIVE_REQUIRED_TEXTURE_FORMATS_USAGES
+                        | MetalCapabilities.NATIVE_TEMPORAL_PROFILE_ELIGIBLE,
+                EdrCapabilities.SDR
+        );
+        require(eligible.canAttemptTemporalWorkspace()
+                        && !eligible.temporalProfile().diagnosticsSupported()
+                        && !eligible.formatUsageProfile().effectSpecificUsagesValidated(),
+                "cold Temporal eligibility must allow a workspace trial without claiming factory validation");
         FrameContract preparation = FrameContract.temporalPreparationV1();
         require(preparation.motionVectors().availability() == FrameContract.MotionVectorAvailability.UNAVAILABLE
                         && preparation.reactiveMask() == FrameContract.ReactiveMaskAvailability.UNAVAILABLE,
@@ -343,6 +480,17 @@ public final class TemporalContractTests {
         FrameState.Transforms transforms = new FrameState.Transforms(
                 identity, identity, projection, identity, identity, projection
         );
+        return state(submit, world, dimension, width, height, transforms);
+    }
+
+    private static FrameState state(
+            final long submit,
+            final long world,
+            final long dimension,
+            final int width,
+            final int height,
+            final FrameState.Transforms transforms
+    ) {
         return new FrameState(
                 FrameContract.temporalPreparationV1(),
                 0L, 1L, 0L, 1L, 1L, 1L,

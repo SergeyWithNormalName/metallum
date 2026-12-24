@@ -7,11 +7,21 @@ import java.util.Arrays;
 /** Fixed Metal fragment-buffer contract for L3 clustered direct lighting. */
 public final class AdvancedLightingBindingAbi {
     public static final int VERSION = AdvancedLightingLayout.ABI_VERSION;
+    public static final int BATCH_ORDERED = 1;
+    public static final int BATCH_ADAPTIVE_LOCAL_SHADOWS = 1 << 2;
+    public static final int BATCH_DENSE_STATIC_RECEIVER = 1 << 3;
+
+    /** The dense receiver override must not disable the separate weak-light budget. */
+    public static int batchFlags(boolean adaptiveLocalShadows, boolean denseStaticRequested) {
+        return BATCH_ORDERED | (adaptiveLocalShadows ? BATCH_ADAPTIVE_LOCAL_SHADOWS : 0)
+                | (adaptiveLocalShadows && denseStaticRequested ? BATCH_DENSE_STATIC_RECEIVER : 0);
+    }
 
     public static final int PARAMS_SLOT = 27;
     public static final int LIGHTS_SLOT = 28;
     public static final int CLUSTER_HEADERS_SLOT = 29;
     public static final int CLUSTER_INDICES_SLOT = 30;
+    public static final int WORLD_LIGHTS_SLOT = 7;
     public static final int L6_TEMPORAL_PARAMS_SLOT = 12;
     public static final int L6_TEMPORAL_HISTORY_SLOT = 10;
 
@@ -36,6 +46,10 @@ public final class AdvancedLightingBindingAbi {
     public static final int LIGHT_POSITION_RADIUS_OFFSET = 0;
     public static final int LIGHT_LINEAR_COLOR_INTENSITY_OFFSET = 16;
     public static final int LIGHT_METADATA_OFFSET = 32;
+    /** Per-light cube shape at upload metadata.z bit 3 and prepared metadata.w bit 3. */
+    public static final int LIGHT_FULL_CUBE_EMITTER_FLAG = 1 << 3;
+    // Shape survives cluster preparation. Bit 4 is reserved for block lighting.
+    public static final int LIGHT_EMITTER_SHAPE_MASK = LIGHT_FULL_CUBE_EMITTER_FLAG | (7 << 5);
 
     private static final int[] FRAGMENT_SLOTS = {
             PARAMS_SLOT,

@@ -5,6 +5,7 @@ import com.metallum.client.lighting.AdvancedLightingRuntime;
 import com.metallum.client.lighting.LightTemplate;
 import com.metallum.client.lighting.MinecraftLightPolicy;
 import com.metallum.client.lighting.StableLightIds;
+import com.metallum.client.lighting.reflection.geometry.GeometryReflectionScene;
 import com.metallum.client.voxel.VoxelClipmapController;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
@@ -28,6 +29,16 @@ abstract class ClientLevelAdvancedLightMixin {
             final BlockState newState,
             final CallbackInfo ci
     ) {
+        // Reflection source authority must observe actual block changes even when
+        // advanced-light collection is disabled; the Sodium dirty forwarding may
+        // arrive later and cannot stand in for this exact old/new transition.
+        if (!oldState.equals(newState)) {
+            ClientLevel level = (ClientLevel) (Object) this;
+            GeometryReflectionScene.global().invalidateBlockMutation(level,
+                    SectionPos.asLong(SectionPos.blockToSectionCoord(pos.getX()),
+                            SectionPos.blockToSectionCoord(pos.getY()),
+                            SectionPos.blockToSectionCoord(pos.getZ())));
+        }
         if (!AdvancedLightingRuntime.shouldCollect()) {
             return;
         }
@@ -59,7 +70,8 @@ abstract class ClientLevelAdvancedLightMixin {
                         ),
                         localIndex,
                         StableLightIds.block(dimension, pos.getX(), pos.getY(), pos.getZ()),
-                        replacement
+                        replacement,
+                        MinecraftLightPolicy.reducesBlockEmission(oldState, newState)
                 );
             }
         } catch (Throwable failure) {

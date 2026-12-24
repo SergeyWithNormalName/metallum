@@ -4,6 +4,7 @@ import com.metallum.client.renderer.SunShadowLayout;
 import com.metallum.client.voxel.VoxelBrickPatch;
 import com.metallum.client.voxel.VoxelClipmapLayout;
 import com.metallum.client.voxel.VoxelUploadBatch;
+import com.metallum.client.voxel.VoxelWorldToken;
 import org.joml.Vector3f;
 
 import java.util.Objects;
@@ -37,6 +38,10 @@ public final class SunShadowCache {
     private final long resourceBytes;
     private SunShadowFrame frozen;
     private boolean explicitlyDirty;
+    private VoxelWorldToken terrainWorld;
+    private long terrainClipmapGeneration;
+    private long terrainRevision;
+    private int terrainLevelCount;
     private long staticUpdates;
     private long staticReuses;
     private long dynamicUpdates;
@@ -86,6 +91,18 @@ public final class SunShadowCache {
         if (current == null || !current.needsShadowPass()) {
             return false;
         }
+        // The static pass redraws every caster from the accepted terrain meshes.
+        // A camera scroll or a later packet of the same mesh revision only updates
+        // the local-light clipmap. Reuse requires a completed static refresh.
+        if (!this.explicitlyDirty && batch.terrainRevision() > 0L
+                && batch.terrainRevision() != Long.MAX_VALUE
+                && batch.terrainRevision() == this.terrainRevision
+                && batch.clipmapGeneration() == this.terrainClipmapGeneration
+                && batch.world().equals(this.terrainWorld)
+                // The batch enforces sorted non-negative levels. Unknown layouts fail closed.
+                && batch.patches().getLast().level() < this.terrainLevelCount) {
+            return false;
+        }
         VoxelClipmapLayout.Budget voxelBudget = VoxelClipmapLayout.forPreset(voxelPreset(
                 current.budget().maximumDistance(), current.budget().cascadeCount()
         ));
@@ -107,6 +124,10 @@ public final class SunShadowCache {
                             current.shadowFromWorldRelative(cascade), current.cameraPosition(),
                             minimumX, minimumY, minimumZ, maximumX, maximumY, maximumZ
                     )) {
+                        this.terrainWorld = batch.world();
+                        this.terrainClipmapGeneration = batch.clipmapGeneration();
+                        this.terrainRevision = batch.terrainRevision();
+                        this.terrainLevelCount = voxelBudget.levels().size();
                         return markBlockInvalidated();
                     }
                 }
@@ -158,7 +179,14 @@ public final class SunShadowCache {
         }
         Vector3f frozenDirection = this.frozen.toLightWorld();
         Vector3f currentDirection = planned.toLightWorld();
-        return frozenDirection.dot(currentDirection) < SunShadowLayout.STATIC_CACHE_MIN_SUN_DIRECTION_DOT;
+        // A vertical caster projects a length proportional to cot(elevation).
+        // Tighten the angular budget near the horizon, where that length changes
+        // fastest. Chord distance retains precision for sub-milliradian changes.
+        float height = Math.min(Math.abs(frozenDirection.y), Math.abs(currentDirection.y));
+        float chord = SunShadowLayout.STATIC_CACHE_HORIZON_CHORD
+                + (SunShadowLayout.STATIC_CACHE_ZENITH_CHORD - SunShadowLayout.STATIC_CACHE_HORIZON_CHORD)
+                * height * height;
+        return frozenDirection.distanceSquared(currentDirection) > chord * chord;
     }
 
     private static boolean sameStaticEnvironment(

@@ -45,6 +45,22 @@ public enum TemporalScalingMode {
         return Math.log(this.linearScale()) / Math.log(2.0) - 1.0;
     }
 
+    /** Signed S4.6 sampler bias for the admitted input rectangle of dynamic Temporal. */
+    public int textureMipBiasUnits(final int renderWidth, final int renderHeight,
+                                   final int displayWidth, final int displayHeight) {
+        if (!this.enabled()) return 0;
+        double bias;
+        if (this.isDynamic()) {
+            if (renderWidth <= 0 || renderHeight <= 0 || displayWidth <= 0 || displayHeight <= 0) return 0;
+            double scale = Math.min(1.0, Math.min(renderWidth / (double) displayWidth,
+                    renderHeight / (double) displayHeight));
+            bias = Math.log(scale) / Math.log(2.0) - 1.0;
+        } else {
+            bias = this.textureMipBias();
+        }
+        return Math.max(-1024, Math.min(0, (int) Math.round(bias * 64.0)));
+    }
+
     public boolean enabled() {
         return this != OFF;
     }

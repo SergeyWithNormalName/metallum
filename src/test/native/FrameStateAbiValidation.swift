@@ -51,7 +51,7 @@ private func writeDouble(_ value: Double, at offset: Int, into bytes: inout [UIn
 
 private func validPacket() -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 848)
-    writeUInt32(3, at: 0, into: &bytes)
+    writeUInt32(4, at: 0, into: &bytes)
     writeUInt32(848, at: 4, into: &bytes)
     writeUInt32(1, at: 8, into: &bytes)
     writeUInt32(2, at: 12, into: &bytes)
@@ -130,8 +130,8 @@ private enum FrameStateAbiValidationMain {
                 throw ValidationFailure.message("Could not load native library")
             }
             defer { dlclose(handle) }
-            guard let symbol = dlsym(handle, "metallum_validate_frame_state_v3"),
-                  let setSymbol = dlsym(handle, "metallum_set_frame_state_v3"),
+            guard let symbol = dlsym(handle, "metallum_validate_frame_state_v4"),
+                  let setSymbol = dlsym(handle, "metallum_set_frame_state_v4"),
                   let initSymbol = dlsym(handle, "metallum_init_pipelines"),
                   let contractSymbol = dlsym(
                     handle,
@@ -148,6 +148,11 @@ private enum FrameStateAbiValidationMain {
             )
             let valid = validPacket()
             try require(validate(nativeValidate, valid) == 1, "Valid FrameState packet was rejected")
+
+            var highPreset = valid
+            writeUInt32(3, at: 120, into: &highPreset)
+            try require(validate(nativeValidate, highPreset) == 1,
+                        "HIGH lighting preset enum value was rejected")
 
             var unknownFeatureBit = valid
             writeUInt64((1 << 0) | (1 << 63), at: 96, into: &unknownFeatureBit)
@@ -273,7 +278,7 @@ private enum FrameStateAbiValidationMain {
                 nativeContract(devicePointer) == 1,
                 "Legacy SDR generation retained HDR/UI-seed PSOs or resources"
             )
-            print("Native FrameState ABI v3 validation passed (12 negative cases + 4 exact native generations)")
+            print("Native FrameState ABI v4 validation passed (12 negative cases + HIGH enum + 4 exact native generations)")
         } catch {
             fputs("Native FrameState ABI validation FAILED: \(error)\n", stderr)
             exit(EXIT_FAILURE)

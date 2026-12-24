@@ -9,6 +9,8 @@ import java.util.Locale;
  */
 public enum BenchmarkScalingMode {
     OFF(SpatialScalingMode.OFF, TemporalScalingMode.OFF),
+    SPATIAL(SpatialScalingMode.SPATIAL, TemporalScalingMode.OFF),
+    SPATIAL_FI(SpatialScalingMode.PERFORMANCE, TemporalScalingMode.OFF),
     QUALITY(SpatialScalingMode.QUALITY, TemporalScalingMode.OFF),
     PERFORMANCE(SpatialScalingMode.PERFORMANCE, TemporalScalingMode.OFF),
     ULTRA_PERFORMANCE(SpatialScalingMode.ULTRA_PERFORMANCE, TemporalScalingMode.OFF),
@@ -39,6 +41,16 @@ public enum BenchmarkScalingMode {
         // Both overrides are set together so persisted user settings never
         // leak into a measured segment. Temporal's request keeps Spatial
         // disabled in the regular renderer policy as an additional guard.
+        if (this == SPATIAL_FI) {
+            int targetHz = Integer.parseInt(System.getenv().getOrDefault(
+                    "METALLUM_BENCHMARK_FI_TARGET_HZ", "120"
+            ));
+            MetalFxUpscaling.setSpatialFrameInterpolationTarget(
+                    targetHz == 60
+                            ? SpatialFrameInterpolationTarget.HZ_60
+                            : SpatialFrameInterpolationTarget.HZ_120
+            );
+        }
         MetalFxSpatialScaling.setBenchmarkOverride(this.spatialMode);
         MetalFxTemporalScaling.setBenchmarkOverride(this.temporalMode);
     }

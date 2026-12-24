@@ -12,6 +12,9 @@ import com.metallum.client.lighting.LightTemplate;
 import com.metallum.client.lighting.LightWorldToken;
 import com.metallum.client.lighting.StaticLightSectionScanner;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.List;
 
@@ -21,8 +24,14 @@ public final class GiDirectSourceCpuTests {
     }
 
     public static void main(final String[] args) {
+        if (args.length == 1 && args[0].equals("--local-only-policy")) {
+            check(GiEnvironmentSource.localEmittersOnlyRequested(), "startup local-only opt-in absent");
+            optionalLocalEmittersOnlyExcludesOnlyGiEnvironmentPacket();
+            return;
+        }
         negativeCoordinateMath();
         staticOrderingAndExclusion();
+        GiStaticQueryBatchTests.run();
         dynamicFramesDoNotRotateStaticEpoch();
         idempotentStaticPublicationsDoNotRotateStaticEpoch();
         frozenTransportUsesActualStaticRegistryIdentity();
@@ -31,6 +40,7 @@ public final class GiDirectSourceCpuTests {
         transferredLiveMasksHaveDistinctDurableOwnership();
         interactiveFrozenPreparationUsesWallTime();
         environmentQuantization();
+        optionalLocalEmittersOnlyExcludesOnlyGiEnvironmentPacket();
         coherentEnvironmentObservationRejectsWeatherHybrid();
         staleEpochIsRejected();
         productionRootRelationOnlyAuthorizesMonotonicLifecycleAdvance();
@@ -40,7 +50,16 @@ public final class GiDirectSourceCpuTests {
         liveInputSuccessorRequiresAnExactStableGrid();
         liveInputRebasePreservesQueuedBacklog();
         queueBoundsCoalescingAndStarvation();
+        geometryReplayIsCascadeScopedAndSurvivesEpochRollover();
+        liveGeometryReplayUsesOnlyCompletedPacketProofs();
+        frozenTransportSettlementSurvivesIncrementalReplay();
+        try {
+            GiScrollAffectedOwnershipCpuTests.main(new String[0]);
+        } catch (Exception failure) {
+            throw new AssertionError("G3 geometry replay affected-mask contract failed", failure);
+        }
         nearCascadePreemptsOuterBacklogWithoutStarvingIt();
+        nearReplaySharesAgedOuterBatches();
         acceptedFailureRetriesAndStaleCompletionCannotPublish();
         sameCommandProjectedSourceSurvivesExactIdentityChurn();
         rotatedLifetimeCountersCanProveASettledCurrentField();
@@ -81,6 +100,47 @@ public final class GiDirectSourceCpuTests {
         check(Math.abs(a.toLightX() - 1.0F) < 0.00001F, "source direction normalization");
         check(a.quantizedDigest() == b.quantizedDigest(), "quantized environment digest");
         check(GiEnvironmentSource.nextEpoch(a, b) == a.epoch(), "stable environment epoch");
+    }
+
+    private static void optionalLocalEmittersOnlyExcludesOnlyGiEnvironmentPacket() {
+        EnvironmentDescriptor day = environment(1.0F, 1.0F, 0.0F);
+        EnvironmentDescriptor night = EnvironmentDescriptor.celestial(
+                EnvironmentDescriptor.Medium.AIR, 3.3F,
+                0.15F, 0.2F, 0.3F, 0.2F,
+                0.07F, 0.08F, 0.1F, 0.0F, 0.0F, 0.7F);
+        EnvironmentDescriptor rain = environment(0.7F, 0.76F, 1.0F);
+        GiEnvironmentSource physical = GiEnvironmentSource.fromDescriptor(5L, day, false);
+        check(physical.directionalRed() == day.directionalRed()
+                        && physical.skyRed() == day.skyRed()
+                        && physical.quantizedDigest() == GiEnvironmentSource.quantizedDigest(day, false),
+                "explicit physical GI environment override changed");
+        check(!day.moon() && night.moon(), "fixture must include actual sun and moon descriptors");
+        long zeroDigest = GiEnvironmentSource.quantizedDigest(day, true);
+        for (EnvironmentDescriptor descriptor : List.of(day, night, rain)) {
+            GiEnvironmentSource packet = GiEnvironmentSource.fromDescriptor(5L, descriptor, true);
+            check(packet.directionalRed() == 0.0F && packet.directionalGreen() == 0.0F
+                            && packet.directionalBlue() == 0.0F && packet.skyRed() == 0.0F
+                            && packet.skyGreen() == 0.0F && packet.skyBlue() == 0.0F
+                            && packet.toLightX() == 0.0F && packet.toLightY() == 0.0F
+                            && packet.toLightZ() == 0.0F,
+                    "local-only packet retained celestial or sky injection");
+            check(packet.quantizedDigest() == zeroDigest
+                            && GiEnvironmentSource.quantizedDigest(descriptor, true) == zeroDigest,
+                    "excluded environment motion/weather still rotates GI identity");
+            check(GiEnvironmentSource.nextEpoch(packet,
+                            GiEnvironmentSource.fromDescriptor(6L, rain, true)) == packet.epoch(),
+                    "local-only environment caused unnecessary field rebuild");
+            check(descriptor.directionalRed() + descriptor.skyRed() > 0.0F
+                            && descriptor.ambientRed() > 0.0F,
+                    "ordinary direct/sky/ambient descriptor must remain intact");
+        }
+        check(day.equals(environment(1.0F, 1.0F, 0.0F)),
+                "optional GI mapping mutated the ordinary immutable environment descriptor");
+        GiEnvironmentSource actual = GiEnvironmentSource.fromDescriptor(5L, day);
+        check(actual.quantizedDigest() == GiEnvironmentSource.quantizedDigest(day)
+                        && actual.quantizedDigest() == (GiEnvironmentSource.localEmittersOnlyRequested()
+                        ? zeroDigest : physical.quantizedDigest()),
+                "startup mode does not control both actual packet and observer identity coherently");
     }
 
     private static void coherentEnvironmentObservationRejectsWeatherHybrid() {
@@ -668,6 +728,251 @@ public final class GiDirectSourceCpuTests {
         }
     }
 
+    private static void liveGeometryReplayUsesOnlyCompletedPacketProofs() {
+        var first = epoch(1L, 1L);
+        var next = epoch(2L, 1L);
+        var replay = new GiDirectGeometryReplay();
+        replay.reset(first);
+        replay.requireCascade(first, 0, true);
+        try (var arena = Arena.ofConfined()) {
+            var header = arena.allocate(GiDirectSourceGpuResources.HEADER_BYTES, 8);
+            var bricks = arena.allocate(4L * GiDirectSourceGpuResources.BRICK_BYTES, 8);
+            int stride = GiSemanticDirectFieldView.CELLS_PER_BRICK * GiDirectSourceGpuResources.CELL_BYTES;
+            var cells = arena.allocate(4L * stride, 8);
+            var sources = arena.allocate(3L * GiDirectSourceGpuResources.SOURCE_BYTES, 8);
+            var packet = new GiDirectSourceGpuResources.PreparedBatch(header, bricks, cells, sources, 4, 3);
+            for (int i = 1; i < 4; i++) {
+                bricks.set(ValueLayout.JAVA_INT.withOrder(ByteOrder.LITTLE_ENDIAN),
+                        (long) i * GiDirectSourceGpuResources.BRICK_BYTES + 20, 1);
+            }
+            // An emitter without external lights, an empty brick, a content brick
+            // whose last cell traces rays, and a conservative UNKNOWN brick.
+            cells.set(ValueLayout.JAVA_BYTE, 8L, (byte) GiDirectSourceGpuResources.GEOMETRY_CONTENT);
+            cells.set(ValueLayout.JAVA_BYTE, stride + 8L, (byte) GiDirectSourceGpuResources.GEOMETRY_EMPTY);
+            cells.set(ValueLayout.JAVA_BYTE, 3L * stride - GiDirectSourceGpuResources.CELL_BYTES + 8L,
+                    (byte) GiDirectSourceGpuResources.GEOMETRY_CONTENT);
+            check(packet.geometryIndependentMask() == 0b1011, "external ray dependencies lost");
+            for (int flag : new int[]{108, 140}) {
+                header.set(ValueLayout.JAVA_FLOAT.withOrder(ByteOrder.LITTLE_ENDIAN), flag, 1.0f);
+                check(packet.geometryIndependentMask() == 0b1010, "sky or sun ray skipped");
+                header.set(ValueLayout.JAVA_FLOAT.withOrder(ByteOrder.LITTLE_ENDIAN), flag, 0.0f);
+            }
+            replay.completeBatch(first, new int[]{0, 1, 2, 63}, 4, packet.geometryIndependentMask());
+        }
+        // Replacing the emitter-only packet with one that traces rays revokes its proof.
+        replay.completeBatch(first, new int[]{0}, 1, 0);
+        replay.completeBatch(first, new int[]{4, 65, 5}, 3, 0);
+        replay.completeBatch(first, new int[]{66}, 1, 0);
+        replay.completeBatch(next, new int[]{2}, 1, 1);
+        check(!replay.canBegin(first, 0, false) && replay.canBegin(first, 0, true)
+                        && replay.begin(first, 0, true),
+                "live replay must wait for settled stamps and preserve G6 dirt");
+        check(replay.pendingBrickMask(0) == ~((1L << 63) | 0x32L)
+                        && replay.replayQueuedBricks() == 60 && replay.blocksPublication(0),
+                "expected only slots 1, 4, 5 and 63 exempt from the second sweep");
+        replay.rotate(next, 0b111L);
+        check(replay.pendingBrickMask(0) == ~((1L << 63) | 0x32L),
+                "unchanged geometry dropped unfinished live replay");
+        replay.reset(next);
+        replay.requireCascade(next, 0, true);
+        check(replay.begin(next, 0, true) && replay.pendingBrickMask(0) == -1L,
+                "structural reset inherited old completion proofs");
+
+        for (boolean live : new boolean[]{false, true}) {
+            replay.reset(first);
+            replay.requireCascade(first, 2, true);
+            int[] ids = new int[16];
+            for (int offset = 128; offset < 192; offset += 16) {
+                for (int i = 0; i < ids.length; i++) ids[i] = offset + i;
+                replay.completeBatch(first, ids, ids.length, 0xffff);
+            }
+            check(replay.begin(first, 2, live)
+                            && replay.pendingBrickMask(2) == (live ? 0L : -1L)
+                            && replay.replayQueuedBricks() == (live ? 0L : 64L)
+                            && replay.blocksPublication(2) != live
+                            && replay.g6AffectedCascadeMask() == (live ? 0L : 4L),
+                    "ray-free live completion or frozen full-sweep contract regressed");
+        }
+    }
+
+    private static void geometryReplayIsCascadeScopedAndSurvivesEpochRollover() {
+        long[] before = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+        long[] after = before.clone();
+        check(GiDirectGeometryReplay.changedCascadeMask(before, after) == 0L,
+                "source-only dynamic epoch invented geometry dirt");
+        after[GiDirectSourceLayout.brickId(1, 2, 1, 3)] = 9L;
+        after[GiDirectSourceLayout.brickId(2, 0, 0, 0)] = 4L;
+        long changed = GiDirectGeometryReplay.changedCascadeMask(before, after);
+        check(changed == ((1L << 1) | (1L << 2)),
+                "geometry stamp change did not select only touched cascades");
+
+        GiDirectSourceEpoch first = epoch(1L, 1L);
+        GiDirectSourceEpoch successor = epoch(2L, 1L);
+        GiDirectSourceEpoch sourceOnly = epoch(2L, 2L);
+        GiDirectGeometryReplay replay = new GiDirectGeometryReplay();
+        replay.reset(first);
+        replay.requireCascade(first, 0, true);
+        replay.requireCascade(first, 2, false);
+        check(replay.requiredCascadeMask() == ((1L << 0) | (1L << 2))
+                        && replay.blocksPublication(0) && !replay.blocksPublication(1),
+                "C0/C2 geometry dirt leaked to a clean C1 cascade");
+        check(!replay.canBegin(first, 0, false),
+                "geometry replay began before primary geometry/source inputs settled");
+        check(replay.canBegin(first, 0, true) && replay.begin(first, 0),
+                "C0 geometry replay did not begin with G6 invalidation ownership");
+        check(replay.pendingBrickMask(0) == GiDirectGeometryReplay.ALL_BRICKS
+                        && replay.replayQueuedBricks() == 64L,
+                "C0 replay did not cover all fixed receiver bricks");
+        replay.requireCascade(first, 0, true);
+        check(replay.requiredCascadeMask() == (1L << 2),
+                "same-epoch pending sweep re-armed indefinitely");
+
+        int[] firstSixteen = new int[16];
+        for (int index = 0; index < firstSixteen.length; index++) {
+            firstSixteen[index] = GiDirectSourceLayout.brickId(0, index & 3,
+                    (index >> 2) & 3, index >> 4);
+        }
+        replay.completeBatch(first, firstSixteen, firstSixteen.length);
+
+        // Content/source-only identity rotation preserves completed geometry work and leaves
+        // unfinished (including old in-flight) bits set for requeue under the new epoch.
+        int[] origins = new int[GiDirectSourceLayout.CASCADE_COUNT * 3];
+        long[] geometry = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+        long preservable = GiDirectGeometryReplay.preservableCascadeMask(
+                first, successor, origins, origins, geometry, geometry);
+        check(preservable == ((1L << GiDirectSourceLayout.CASCADE_COUNT) - 1L),
+                "content-only epoch did not prove unchanged geometry and placement");
+        replay.rotate(successor, preservable);
+        long remaining = GiDirectGeometryReplay.ALL_BRICKS & ~((1L << 16) - 1L);
+        check(replay.blocksPublication(0) && replay.pendingBrickMask(0) == remaining
+                        && replay.requiredCascadeMask() == (1L << 2),
+                "source-only epoch discarded completed geometry replay progress");
+        GiDirectDirtyQueue replayQueue = new GiDirectDirtyQueue();
+        replayQueue.rotateEpoch(successor);
+        GiDirectSourceCoordinator.enqueueGeometryReplayMask(
+                replayQueue, successor, 0, replay.pendingBrickMask(0), 10L
+        );
+        check(replayQueue.pendingCount() == 48,
+                "source-only epoch did not requeue exactly the unfinished replay bricks");
+        int[] stale = {GiDirectSourceLayout.brickId(0, 0, 0, 0)};
+        replay.completeBatch(first, stale, stale.length);
+        check(replay.pendingBrickMask(0) == remaining && replay.blocksPublication(0),
+                "stale old-epoch completion cleared preserved current replay work");
+
+        int[] remainder = new int[48];
+        int destination = 0;
+        for (int local = 16; local < 64; local++) {
+            remainder[destination++] = GiDirectSourceLayout.brickId(0, local & 3,
+                    (local >> 2) & 3, local >> 4);
+        }
+        replay.completeBatch(successor, remainder, 32);
+        int[] lastSixteen = java.util.Arrays.copyOfRange(remainder, 32, remainder.length);
+        check(!replay.finishesInBatch(0, lastSixteen, lastSixteen.length - 1)
+                        && replay.finishesInBatch(0, lastSixteen, lastSixteen.length)
+                        && !replay.finishesInBatch(2, lastSixteen, lastSixteen.length),
+                "only the accepted final replay batch may expose the cascade in the same submit");
+        replay.completeBatch(successor, lastSixteen, lastSixteen.length);
+        check(!replay.blocksPublication(0) && replay.blocksPublication(2),
+                "completed C0 replay did not release only C0 publication");
+
+        // Dynamic/source-only rollover leaves no geometry debt and must not trigger another sweep.
+        replay.rotate(sourceOnly, preservable);
+        check(!replay.blocksPublication(0) && replay.blocksPublication(2)
+                        && replay.replayQueuedBricks() == 0L,
+                "source-only rollover spuriously replayed converged C0 geometry");
+        check(replay.canBegin(sourceOnly, 2, true) && !replay.begin(sourceOnly, 2),
+                "clean geometry replay incorrectly marked C2 as physical G6 dirt");
+
+        GiDirectGeometryReplay changedGeometryReplay = new GiDirectGeometryReplay();
+        changedGeometryReplay.reset(first);
+        changedGeometryReplay.requireCascade(first, 1, true);
+        check(changedGeometryReplay.begin(first, 1), "C1 geometry replay did not begin");
+        changedGeometryReplay.completeBatch(first, new int[]{
+                GiDirectSourceLayout.brickId(1, 0, 0, 0),
+                GiDirectSourceLayout.brickId(1, 1, 0, 0)
+        }, 2);
+        long[] changedGeometry = geometry.clone();
+        changedGeometry[GiDirectSourceLayout.brickId(1, 2, 0, 0)]++;
+        long changedPreservable = GiDirectGeometryReplay.preservableCascadeMask(
+                first, successor, origins, origins, geometry, changedGeometry);
+        check((changedPreservable & (1L << 1)) == 0L
+                        && (changedPreservable & (1L << 0)) != 0L,
+                "geometry stamp delta did not invalidate only its own cascade progress");
+        changedGeometryReplay.rotate(successor, changedPreservable);
+        check(changedGeometryReplay.pendingBrickMask(1) == 0L
+                        && changedGeometryReplay.requiredCascadeMask() == (1L << 1)
+                        && changedGeometryReplay.blocksPublication(1),
+                "changed geometry did not restart the entire affected cascade");
+        check(changedGeometryReplay.canBegin(successor, 1, true)
+                        && changedGeometryReplay.begin(successor, 1)
+                        && changedGeometryReplay.pendingBrickMask(1) == GiDirectGeometryReplay.ALL_BRICKS,
+                "changed geometry replay did not requeue all 64 C1 bricks");
+        replay.requireCascade(sourceOnly, 0, true);
+        replay.begin(sourceOnly, 0);
+        replay.completeBatch(sourceOnly, firstSixteen, firstSixteen.length);
+        replay.completeBatch(sourceOnly, new int[]{
+                GiDirectSourceLayout.brickId(2, 0, 0, 0),
+                GiDirectSourceLayout.brickId(2, 1, 0, 0)
+        }, 2);
+        int[] scrolledOrigins = origins.clone();
+        scrolledOrigins[0] += 2;
+        GiDirectSourceEpoch scrolled = new GiDirectSourceEpoch(1L, 1L, 1L, 2L, 1L, 3L,
+                sourceOnly.staticLightWorld(), 1L, 2L);
+        long scrollPreservable = GiDirectGeometryReplay.preservableCascadeMask(
+                sourceOnly, scrolled, origins, scrolledOrigins, geometry, geometry);
+        check(scrollPreservable == ((1L << 1) | (1L << 2)),
+                "near scroll did not preserve the exact unmoved coarse grids");
+        replay.rotate(scrolled, scrollPreservable);
+        check(replay.requiredCascadeMask() == 1L && replay.pendingBrickMask(0) == 0L
+                        && replay.pendingBrickMask(2) == (GiDirectGeometryReplay.ALL_BRICKS & ~3L)
+                        && replay.replayQueuedBricks() == 62L,
+                "near scroll failed to restart moved C0 or lost completed C2 replay progress");
+        check(GiDirectGeometryReplay.preservableCascadeMask(
+                        scrolled, sourceOnly, origins, origins, geometry, geometry) == 0L,
+                "a regressed clipmap generation preserved replay progress");
+        GiDirectSourceEpoch structural = new GiDirectSourceEpoch(1L, 1L, 2L, 2L, 1L, 3L,
+                sourceOnly.staticLightWorld(), 1L, 2L);
+        check(GiDirectGeometryReplay.preservableCascadeMask(
+                        sourceOnly, structural, origins, origins, geometry, geometry) == 0L,
+                "a changed material epoch preserved stale replay progress");
+    }
+
+    private static void frozenTransportSettlementSurvivesIncrementalReplay() {
+        int count = GiDirectSourceLayout.TOTAL_BRICKS;
+        long[] content = new long[count], geometry = new long[count], sources = new long[count];
+        long[] desiredContent = new long[count], desiredGeometry = new long[count], desiredSources = new long[count];
+        desiredContent[21] = 12L;
+        desiredGeometry[37] = 7L;
+        desiredSources[21] = 19L;
+        System.arraycopy(desiredContent, 0, content, 0, count);
+        System.arraycopy(desiredGeometry, 0, geometry, 0, count);
+        System.arraycopy(desiredSources, 0, sources, 0, count);
+        // Simulate a post-scroll epoch where only changed bricks and the replay were queued;
+        // historical full-volume validity remains latched, while this epoch's counter is not.
+        var incremental = new GiDirectDirtyQueue.EpochTelemetry(67L, 67L, 0L, 0, 0, false);
+        check(GiDirectSourceCoordinator.isFrozenTransportPopulationSettled(
+                        true, incremental, false, content, geometry, sources,
+                        desiredContent, desiredGeometry, desiredSources),
+                "incrementally converged frozen source demanded a new 192-brick enqueue");
+        check(!GiDirectSourceCoordinator.isFrozenTransportPopulationSettled(
+                        true, new GiDirectDirtyQueue.EpochTelemetry(19L, 18L, 0L, 1, 0, false),
+                        false, content, geometry, sources, desiredContent, desiredGeometry, desiredSources),
+                "partial incremental queue exposed frozen transport");
+        check(!GiDirectSourceCoordinator.isFrozenTransportPopulationSettled(
+                        true, incremental, true, content, geometry, sources,
+                        desiredContent, desiredGeometry, desiredSources),
+                "pending replay exposed frozen transport");
+        desiredGeometry[37]++;
+        check(!GiDirectSourceCoordinator.isFrozenTransportPopulationSettled(
+                        true, incremental, false, content, geometry, sources,
+                        desiredContent, desiredGeometry, desiredSources),
+                "stale geometry stamp exposed frozen transport");
+        check(!GiDirectSourceCoordinator.isFrozenTransportPopulationSettled(
+                        false, incremental, false, content, geometry, sources,
+                        content, geometry, sources),
+                "never-established full volume exposed frozen transport");
+    }
+
     private static void queueBoundsCoalescingAndStarvation() {
         GiDirectSourceEpoch epoch = epoch(1L, 1L);
         GiDirectDirtyQueue queue = new GiDirectDirtyQueue();
@@ -684,6 +989,33 @@ public final class GiDirectSourceCpuTests {
         check(queue.telemetry().starvationPromotions() == drained, "starvation promotion");
         check(queue.telemetry().fullVolumeRebuilds() == 1L,
                 "initial full-field invalidation was not counted exactly once");
+    }
+
+    private static void nearReplaySharesAgedOuterBatches() {
+        GiDirectSourceEpoch epoch = epoch(1L, 1L);
+        for (boolean recovering : new boolean[] {false, true}) {
+            GiDirectDirtyQueue queue = new GiDirectDirtyQueue();
+            queue.rotateEpoch(epoch);
+            int outer = GiDirectSourceLayout.BRICKS_PER_CASCADE;
+            int[] batch = new int[GiDirectSourceLayout.MAX_DRAIN_PER_FRAME];
+            for (int i = 0; i < 32; i++) queue.enqueue(epoch, outer + i, 0);
+            long tick = GiDirectDirtyQueue.STARVATION_TICKS;
+            for (int i = 0; i < 14; i++) queue.enqueue(epoch, i, tick);
+            check(queue.drainTo(epoch, tick, batch, recovering) == 16, "short G3 recovery batch");
+            for (int i = 0; i < 16; i++) {
+                check(batch[i] == (recovering && i >= 4 ? i - 4 : outer + i),
+                        "G3 near recovery lost age order or blocked all near work");
+            }
+            queue.completeBatch(epoch, batch, 16);
+            check(queue.drainTo(epoch, tick + 1, batch, recovering) == 16,
+                    "unused near slots must drain outer work");
+            check(!recovering || (batch[0] == outer + 4 && batch[4] == 12 && batch[5] == 13
+                            && batch[6] == outer + 8 && batch[15] == outer + 17),
+                    "G3 recovery failed to hand spare slots back in age order");
+            queue.completeBatch(epoch, batch, 16);
+            check(queue.telemetry().algebraIsExact() && queue.pendingCount() == 14,
+                    "G3 recovery changed queue accounting");
+        }
     }
 
     private static void nearCascadePreemptsOuterBacklogWithoutStarvingIt() {
@@ -731,8 +1063,10 @@ public final class GiDirectSourceCpuTests {
                 "accepted G3 batch was not retained in flight");
 
         long[] desiredStamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+        long[] desiredGeometryStamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
         long[] desiredKeys = new long[GiDirectSourceLayout.TOTAL_BRICKS];
         long[] submittedStamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+        long[] submittedGeometryStamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
         long[] submittedKeys = new long[GiDirectSourceLayout.TOTAL_BRICKS];
         desiredStamps[3] = 31L;
         desiredStamps[7] = 37L;
@@ -741,7 +1075,7 @@ public final class GiDirectSourceCpuTests {
         GiDirectSourceCoordinator.AcceptedBatch accepted =
                 new GiDirectSourceCoordinator.AcceptedBatch();
         accepted.admit(
-                current, drained, count, desiredStamps, desiredKeys,
+                current, drained, count, desiredStamps, desiredGeometryStamps, desiredKeys,
                 1L, 101L, 103L, 10L, 2L
         );
         check(accepted.classify(current, GiDirectSourceGpuResources.STATUS_BUSY)
@@ -763,7 +1097,7 @@ public final class GiDirectSourceCpuTests {
         check(retried == count && drained[0] == 3 && drained[1] == 7,
                 "unchanged G3 inputs did not repeat the same accepted batch");
         accepted.admit(
-                current, drained, retried, desiredStamps, desiredKeys,
+                current, drained, retried, desiredStamps, desiredGeometryStamps, desiredKeys,
                 2L, 107L, 109L, 10L, 3L
         );
         check(accepted.classify(current, GiDirectSourceGpuResources.STATUS_OK)
@@ -773,7 +1107,7 @@ public final class GiDirectSourceCpuTests {
                         accepted.epoch(), accepted.brickIds(), accepted.count())
                         == GiDirectDirtyQueue.CompletionResult.COMPLETED,
                 "successful G3 retry did not retire current ownership");
-        accepted.publishTo(submittedStamps, submittedKeys);
+        accepted.publishTo(submittedStamps, submittedGeometryStamps, submittedKeys);
         accepted.clear();
         check(submittedStamps[3] == 31L && submittedStamps[7] == 37L
                         && submittedKeys[3] == 41L && submittedKeys[7] == 43L
@@ -787,7 +1121,7 @@ public final class GiDirectSourceCpuTests {
         desiredStamps[11] = 47L;
         desiredKeys[11] = 53L;
         accepted.admit(
-                current, drained, count, desiredStamps, desiredKeys,
+                current, drained, count, desiredStamps, desiredGeometryStamps, desiredKeys,
                 3L, 113L, 127L, 11L, 3L
         );
         GiDirectSourceEpoch next = epoch(2L, 2L);
@@ -834,8 +1168,10 @@ public final class GiDirectSourceCpuTests {
 
     private static void sameCommandProjectedSourceSurvivesExactIdentityChurn() {
         long[] desiredStamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+        long[] desiredGeometryStamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
         long[] desiredKeys = new long[GiDirectSourceLayout.TOTAL_BRICKS];
         long[] submittedStamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+        long[] submittedGeometryStamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
         long[] submittedKeys = new long[GiDirectSourceLayout.TOTAL_BRICKS];
         int[] acceptedBricks = new int[GiDirectSourceLayout.MAX_DRAIN_PER_FRAME];
         GiDirectSourceCoordinator.AcceptedBatch accepted =
@@ -855,18 +1191,20 @@ public final class GiDirectSourceCpuTests {
             acceptedBricks[1] = second;
             desiredStamps[first] = 1_000L + submit;
             desiredStamps[second] = 2_000L + submit;
+            desiredGeometryStamps[first] = 3_000L + submit;
+            desiredGeometryStamps[second] = 4_000L + submit;
             desiredKeys[first] = 3_000L + submit;
             desiredKeys[second] = 4_000L + submit;
             long commandBufferAddress = 10_000L + submit * 2L;
             long fenceAddress = 20_000L + submit * 2L;
             accepted.admit(
                     epoch(submit, 1L), acceptedBricks, 2,
-                    desiredStamps, desiredKeys, submit,
+                    desiredStamps, desiredGeometryStamps, desiredKeys, submit,
                     commandBufferAddress, fenceAddress, submit - 1L, 0L
             );
             check(accepted.closesEveryGapInCascade(
-                            0, submittedStamps, submittedKeys,
-                            desiredStamps, desiredKeys),
+                            0, submittedStamps, submittedGeometryStamps, submittedKeys,
+                            desiredStamps, desiredGeometryStamps, desiredKeys),
                     "same-command G3 batch did not close current exact cascade gaps at submit "
                             + submit);
             check(accepted.matchesSubmission(
@@ -887,18 +1225,21 @@ public final class GiDirectSourceCpuTests {
                             % GiDirectSourceLayout.BRICKS_PER_CASCADE;
                 }
                 desiredStamps[uncovered] = 9_999L;
+                desiredGeometryStamps[uncovered] = 9_998L;
                 desiredKeys[uncovered] = 8_888L;
                 check(!accepted.closesEveryGapInCascade(
-                                0, submittedStamps, submittedKeys,
-                                desiredStamps, desiredKeys),
+                                0, submittedStamps, submittedGeometryStamps, submittedKeys,
+                                desiredStamps, desiredGeometryStamps, desiredKeys),
                         "G3 projected completion hid an uncovered cascade gap");
                 desiredStamps[uncovered] = submittedStamps[uncovered];
+                desiredGeometryStamps[uncovered] = submittedGeometryStamps[uncovered];
                 desiredKeys[uncovered] = submittedKeys[uncovered];
             }
 
-            accepted.publishTo(submittedStamps, submittedKeys);
+            accepted.publishTo(submittedStamps, submittedGeometryStamps, submittedKeys);
             accepted.clear();
             check(Arrays.equals(submittedStamps, desiredStamps)
+                            && Arrays.equals(submittedGeometryStamps, desiredGeometryStamps)
                             && Arrays.equals(submittedKeys, desiredKeys),
                     "same-command exact identity did not converge after submit " + submit);
         }

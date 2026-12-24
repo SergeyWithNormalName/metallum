@@ -106,8 +106,7 @@ for token in \
     'require_value "$WARMUP_FRAMES" "1800" "G6 warmup frames"' \
     'require_value "$MEASURE_FRAMES" "3000" "G6 live/capture measurement frames"' \
     'require_value "$MEASURE_FRAMES" "3600" "G6 matrix measurement frames"' \
-    '&& [ "$GI_LIVE" -eq 0 ]; then' \
-    '&& [ "$GI_LIVE" -eq 0 ]; then' \
+    '&& [ "$GI_LIVE" -eq 0 ] && [ "$GI_QUALITY" -eq 0 ]' \
     'GI_G6_REQUEST mode=g6_live persistent=true dynamic=true receiver=true diagnostic_flags=false' \
     'g6_admission_prefix="METALLUM_BENCHMARK EVENT=GI_G6_ADMISSION "' \
     'requested=g6_live resolved=g6_live contract=6 state=READY' \
@@ -178,6 +177,8 @@ for token in \
     'receipts=511 orbit_field_stable=true queue_converged=true accounted_delta=0 status=PASS contract=6'; do
     grep -Fq -- "$token" "$RUNNER" || fail "runner wiring token is missing: $token"
 done
+[ "$(grep -Fc '&& [ "$GI_LIVE" -eq 0 ] && [ "$GI_QUALITY" -eq 0 ]; then' "$RUNNER")" -eq 2 ] \
+    || fail "quality and live GI must both be excluded from both release gates"
 
 for matrix_env in \
     HELD_ITEM ENTITY_ITEM ENTITY_POSITION_X ENTITY_POSITION_Y ENTITY_POSITION_Z \
@@ -283,9 +284,10 @@ for token in \
     'snapshot.staleRejects() != 0L' \
     'snapshot.rejectedCount() != 0L' \
     'snapshot.accountedBytes() > 25_165_824L' \
-    'snapshot.blockSamples() <= 0L' \
-    'snapshot.blockP95Submits() > 8' \
-    'snapshot.blockP99Submits() > 16' \
+    'staticQualityRoute && snapshot.blockSamples() == 0L' \
+    'snapshot.blockSamples() > 0L' \
+    'snapshot.blockP95Submits() <= 8' \
+    'snapshot.blockP99Submits() <= 16' \
     '!snapshot.blockSla()' \
     'snapshot.schedulerPending() != 0' \
     'snapshot.schedulerInFlight() != 0' \

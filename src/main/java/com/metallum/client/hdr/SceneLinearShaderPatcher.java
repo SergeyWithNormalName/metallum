@@ -78,12 +78,16 @@ public final class SceneLinearShaderPatcher {
                 || stage == Stage.VERTEX) {
             return Result.success(source);
         }
+        if (flavor == HdrShaderFlavor.SCENE_POST_LINEAR && DistantHorizonsShaders.NAMESPACE.equals(namespace)) {
+            String adapted = DistantHorizonsShaders.linearFragment(path, source);
+            return adapted == null ? Result.failure(source, "unknown DH scene shader " + path) : Result.success(adapted);
+        }
         return switch (flavor) {
             case LEGACY -> Result.success(source);
             case LEGACY_HDR_SEMANTIC -> Result.success(source);
             case SCENE_RASTER_LINEAR -> patchRasterBoundary(source);
             case SCENE_POST_LINEAR -> patchPost(namespace, path, source);
-            case METALLUM, METALLUM_ADVANCED, METALLUM_ADVANCED_L6_TEMPORAL, METALLUM_ADVANCED_REACTIVE,
+            case METALLUM, METALLUM_ADVANCED, METALLUM_ADVANCED_ZERO_SKY, METALLUM_ADVANCED_L6_TEMPORAL, METALLUM_ADVANCED_REACTIVE,
                     METALLUM_ADVANCED_AMBIENT_ONLY, METALLUM_ADVANCED_REACTIVE_AMBIENT_ONLY,
                     SUN_SHADOW -> Result.failure(
                     source,

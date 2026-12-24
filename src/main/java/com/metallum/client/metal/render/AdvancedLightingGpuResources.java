@@ -1,13 +1,19 @@
 package com.metallum.client.metal.render;
 
+import com.metallum.Metallum;
 import com.metallum.client.lighting.AdvancedLight;
 import com.metallum.client.lighting.LightFrameSnapshot;
 import com.metallum.client.lighting.LightSourceKind;
+import com.metallum.client.lighting.LocalShadowSourceClass;
+import com.metallum.client.lighting.MinecraftLightPolicy;
 import com.metallum.client.lighting.shader.AdvancedLightingBindingAbi;
 import com.metallum.client.metal.render.bridge.MetalNativeBridge;
 import com.metallum.client.metal.render.framegraph.AdvancedLightingFrameGraph;
 import com.metallum.client.metal.render.mtl.MTLCommandBuffer;
+import com.metallum.client.renderer.AdaptiveLocalLighting;
 import com.metallum.client.renderer.AdvancedLightingLayout;
+import com.metallum.client.renderer.LightingPreset;
+import com.metallum.client.renderer.RendererConfig;
 import com.metallum.client.renderer.temporal.FrameState;
 
 import java.lang.foreign.Arena;
@@ -27,7 +33,9 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
     static final int PRODUCTION_WORK_QUEUE_COUNT = 2;
 
     private static final int BATCH_MAGIC = 0x31424c4d;
-    private static final int ORDERED_BATCH_FLAG = 1;
+    private static final boolean DENSE_STATIC_RECEIVER_REQUESTED =
+            AdaptiveLocalLighting.distantStaticReceiverRequested();
+    private static final int STATIC_SHADOW_SOURCE_FLAG = 1 << 2;
     private static final int NATIVE_LAYOUT_BYTES = 128;
     private static final int COMPLETED_STATS_BYTES = 128;
 
@@ -38,6 +46,7 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
     private static final int BUFFER_STATISTICS = 4;
     private static final int BUFFER_SCRATCH = 5;
     private static final int BUFFER_L6_TEMPORAL_PARAMS = 6;
+    private static final int BUFFER_WORLD_LIGHTS = 7;
 
     private static final ValueLayout.OfInt LE_INT = ValueLayout.JAVA_INT
             .withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -49,6 +58,7 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
     record Bindings(
             MemorySegment params,
             MemorySegment lights,
+            MemorySegment worldLights,
             MemorySegment headers,
             MemorySegment indices,
             MemorySegment l6TemporalParams
@@ -56,6 +66,7 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
         Bindings {
             requireHandle(params, "lighting params");
             requireHandle(lights, "GPU lights");
+            requireHandle(worldLights, "GPU world lights");
             requireHandle(headers, "compact cluster headers");
             requireHandle(indices, "cluster indices");
             requireHandle(l6TemporalParams, "L6 temporal params");
@@ -79,6 +90,7 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
     private final MemorySegment completedStats;
     private final Bindings bindings;
     private MemorySegment context;
+    private boolean adaptiveLocalShadowsLogged;
 
     private AdvancedLightingGpuResources(
             final AdvancedLightingLayout.Budget budget,
@@ -144,6 +156,7 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
         Arena arena = null;
         try {
             requireBuffer(context, BUFFER_LIGHTS, budget.gpuLightBytes(), "GPU lights");
+            requireBuffer(context, BUFFER_WORLD_LIGHTS, budget.gpuLightWorldBytes(), "GPU world lights");
             requireBuffer(context, BUFFER_HEADERS, budget.clusterHeaderBytes(), "cluster headers");
             requireBuffer(context, BUFFER_INDICES, budget.clusterIndexBytes(), "cluster indices");
             requireBuffer(context, BUFFER_PARAMS, AdvancedLightingLayout.LIGHTING_PARAMS_BYTES,
@@ -161,6 +174,7 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
             Bindings bindings = new Bindings(
                     buffer(context, BUFFER_PARAMS),
                     buffer(context, BUFFER_LIGHTS),
+                    buffer(context, BUFFER_WORLD_LIGHTS),
                     buffer(context, BUFFER_HEADERS),
                     buffer(context, BUFFER_INDICES),
                     buffer(context, BUFFER_L6_TEMPORAL_PARAMS)
@@ -206,7 +220,8 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
 
     FrameUpload encode(
             final LightFrameSnapshot snapshot,
-            final FrameState frame
+            final FrameState frame,
+            final boolean ambientOnlyTerrain
     ) {
         ensureOpen();
         Objects.requireNonNull(snapshot, "snapshot");
@@ -232,13 +247,23 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
         putInt(packet, 16, AdvancedLightingLayout.GPU_LIGHT_STRIDE);
         putInt(packet, 20, lightCount);
         putInt(packet, 24, frame.inFlightSlot());
-        putInt(packet, 28, ORDERED_BATCH_FLAG);
+        boolean adaptiveLocalShadows = !ambientOnlyTerrain && adaptiveLocalShadows(frame);
+        if (adaptiveLocalShadows && lightCount > 0 && !this.adaptiveLocalShadowsLogged) {
+            this.adaptiveLocalShadowsLogged = true;
+            Metallum.LOGGER.info("Adaptive local shadows enabled: preset={}, GI={}",
+                    frame.lightingPreset(), RendererConfig.load().globalIllumination());
+        }
+        putInt(packet, 28, AdvancedLightingBindingAbi.batchFlags(
+                adaptiveLocalShadows, DENSE_STATIC_RECEIVER_REQUESTED));
         putLong(packet, 32, frame.frameId());
         putLong(packet, 40, frame.submitIndex());
         putLong(packet, 48, frame.lightingGenerationId());
 
+        boolean observeHalfDensity = HalfDiffuseRenderer.ENABLED && adaptiveLocalShadows;
+        int halfStaticNearby = 0;
         FrameState.CameraPosition camera = frame.currentCameraPosition();
         int generationLow = (int) frame.lightingGenerationId();
+        boolean nether = snapshot.world() != null && "minecraft:the_nether".equals(snapshot.world().dimensionId());
         for (int index = 0; index < lightCount; index++) {
             AdvancedLight light = snapshot.lights().get(index);
             long base = AdvancedLightingLayout.UPLOAD_HEADER_BYTES
@@ -246,17 +271,52 @@ final class AdvancedLightingGpuResources implements AutoCloseable {
             putFloat(packet, base, relative(light.x(), camera.x(), "light x"));
             putFloat(packet, base + 4, relative(light.y(), camera.y(), "light y"));
             putFloat(packet, base + 8, relative(light.z(), camera.z(), "light z"));
-            putFloat(packet, base + 12, Math.min(light.radius(), (float) frame.farPlane()));
+            // Shape the direct light only. GI and shadow ownership still use the source snapshot.
+            boolean lava = MinecraftLightPolicy.isLavaEmitter(light);
+            float radius = directRadius(light.radius(), lava, nether);
+            putFloat(packet, base + 12, Math.min(radius, (float) frame.farPlane()));
             putFloat(packet, base + 16, light.red());
-            putFloat(packet, base + 20, light.green());
-            putFloat(packet, base + 24, light.blue());
-            putFloat(packet, base + 28, light.intensity());
+            putFloat(packet, base + 20, lava ? (nether ? 0.225f : 0.145f) : light.green());
+            putFloat(packet, base + 24, lava ? (nether ? 0.025f : 0.012f) : light.blue());
+            putFloat(packet, base + 28, lava ? lavaIntensity(light.intensity(), nether) : light.intensity());
             putInt(packet, base + 32, (int) light.stableId());
             putInt(packet, base + 36, (int) (light.stableId() >>> 32));
-            putInt(packet, base + 40, light.kind() == LightSourceKind.BLOCK ? 1 : 2);
+            int sourceFlags = light.kind() == LightSourceKind.BLOCK ? 1 : 2;
+            if (light.kind() == LightSourceKind.BLOCK
+                    || light.shadowSourceClass() == LocalShadowSourceClass.CAMERA_HELD) {
+                sourceFlags |= light.emitterShape().flags;
+            }
+            if (adaptiveLocalShadows && light.shadowSourceClass() == LocalShadowSourceClass.STATIC_CACHE) {
+                sourceFlags |= STATIC_SHADOW_SOURCE_FLAG;
+                if (observeHalfDensity) {
+                    double x=light.x()-camera.x(),y=light.y()-camera.y(),z=light.z()-camera.z();
+                    if (x*x+y*y+z*z <= 16.0*16.0 && light.intensity()>0.0f) halfStaticNearby++;
+                }
+            }
+            putInt(packet, base + 40, sourceFlags);
             putInt(packet, base + 44, generationLow);
         }
+        if (HalfDiffuseRenderer.ENABLED) HalfDiffuseRenderer.observeDensity(frame.submitIndex(),halfStaticNearby);
         return new FrameUpload(packet, lightCount, byteSize, productionDispatchCount(lightCount));
+    }
+
+    static float directRadius(float radius, boolean lava, boolean nether) {
+        return lava && nether ? Math.min(14.0f, radius) : radius;
+    }
+
+    static float lavaIntensity(float source, boolean nether) {
+        // A single level-15 cell contributes 3.15. Roll off only the extra energy from
+        // merging many cells. Keep more of the luminous pool in ordinary caves.
+        float excess = Math.max(source - 3.15f, 0.0f);
+        float knee = nether ? 18.0f : 24.0f;
+        return Math.min(source, 3.15f) + knee * excess / (knee + excess);
+    }
+
+    private static boolean adaptiveLocalShadows(final FrameState frame) {
+        if (!AdaptiveLocalLighting.shadowsRequested() || frame.lightingPreset() == LightingPreset.ULTRA) {
+            return false;
+        }
+        return AdaptiveLocalLighting.eligible(RendererConfig.load());
     }
 
     static int productionDispatchCount(final int lightCount) {

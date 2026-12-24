@@ -7,6 +7,7 @@ import org.joml.Matrix4f;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.DoubleSupplier;
 
 /**
  * Keeps camera translation on an integer light-space texel phase without ever projecting
@@ -39,7 +40,27 @@ public final class SunShadowStabilizer {
     private boolean preparedEligible;
     private boolean preparedMoon;
 
+    private final DoubleSupplier sprintFovDegrees;
+    private float sprintTangent;
+
     public SunShadowStabilizer() {
+        this(() -> 0.0);
+    }
+
+    public SunShadowStabilizer(final DoubleSupplier sprintFovDegrees) {
+        this.sprintFovDegrees = Objects.requireNonNull(sprintFovDegrees);
+    }
+
+    float receiverRadiusFactor(final float tangentX, final float tangentY) {
+        // A changing projection otherwise rescales every caster during sprint
+        // transitions. Reserve the sprint cone, but keep zooms and wider views.
+        if (tangentY >= this.sprintTangent * 0.65f && tangentY <= this.sprintTangent) {
+            // Quantize away projection roundoff and use the upper edge so
+            // the fitted cone always encloses the widest corner.
+            float aspect = (Math.round(4096.0f * tangentX / tangentY) + 0.5f) / 4096.0f;
+            return (float) Math.sqrt(1.0f + (1.0f + aspect * aspect) * this.sprintTangent * this.sprintTangent);
+        }
+        return (float) Math.sqrt(1.0f + tangentX * tangentX + tangentY * tangentY);
     }
 
     void prepare(
@@ -58,6 +79,9 @@ public final class SunShadowStabilizer {
             return;
         }
 
+        double degrees = this.sprintFovDegrees.getAsDouble();
+        this.sprintTangent = degrees > 0.0 && degrees < 150.0
+                ? (float) Math.tan(Math.toRadians(degrees) * 0.5) * 1.00001f : 0.0f;
         FrameState.CameraPosition current = frame.currentCameraPosition();
         boolean hardReset = this.previousCamera == null
                 || frame.submitIndex() < this.preparedSubmitIndex
@@ -113,10 +137,10 @@ public final class SunShadowStabilizer {
                 this.residualY[cascade] += lightView.m01() * this.cameraDeltaX
                         + lightView.m11() * this.cameraDeltaY
                         + lightView.m21() * this.cameraDeltaZ;
-                this.residualX[cascade] = wrapToHalfTexel(
+                this.residualX[cascade] = wrapToCasterPeriod(
                         this.residualX[cascade], worldUnitsPerTexel
                 );
-                this.residualY[cascade] = wrapToHalfTexel(
+                this.residualY[cascade] = wrapToCasterPeriod(
                         this.residualY[cascade], worldUnitsPerTexel
                 );
             }
@@ -139,9 +163,11 @@ public final class SunShadowStabilizer {
         return false;
     }
 
-    private static double wrapToHalfTexel(final double value, final double texel) {
-        double wholeTexels = Math.floor(value / texel + 0.5);
-        double wrapped = value - wholeTexels * texel;
+    private static double wrapToCasterPeriod(final double value, final double texel) {
+        // MetallumTerrainShadowCaster thins foliage on a 2x2 lattice.
+        // An odd texel translation flips the retained samples on every leaf.
+        double period = 2.0 * texel;
+        double wrapped = value - Math.floor(value / period + 0.5) * period;
         if (!Double.isFinite(wrapped)) {
             throw new IllegalStateException("Shadow translation phase is not finite");
         }

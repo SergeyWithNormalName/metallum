@@ -1,0 +1,25 @@
+tasks.register("labPbrUnitTest", JavaExec) {
+    group = "verification"
+    description = "Validates LabPBR format, material data mipmaps and resource priority"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("com.metallum.client.material.labpbr.LabPbrFormatTests")
+}
+
+tasks.register("labPbrShaderUnitTest", JavaExec) {
+    group = "verification"
+    description = "Validates LabPBR channel decoding and terrain shader source transformation"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("com.metallum.client.material.labpbr.LabPbrShaderTests")
+}
+
+tasks.register("labPbrCodegenTest", JavaExec) {
+    group = "verification"
+    description = "Compiles actual LabPBR terrain variants to SPIR-V and Metal with external binding validation"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("com.metallum.client.metal.render.LabPbrCodegenTests")
+}
+
+tasks.named("check") { dependsOn("labPbrUnitTest", "labPbrShaderUnitTest", "labPbrCodegenTest") }

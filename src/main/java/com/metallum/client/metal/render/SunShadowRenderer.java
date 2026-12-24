@@ -1,7 +1,7 @@
 package com.metallum.client.metal.render;
 
 import com.metallum.client.lighting.SunShadowFrame;
-import com.metallum.client.sodium.SodiumShadowCompatibility;
+import com.metallum.client.compat.sodium.SodiumShadowCompatibility;
 import com.metallum.client.renderer.temporal.FrameState.CameraPosition;
 import com.mojang.blaze3d.ProjectionType;
 import com.mojang.blaze3d.framegraph.FrameGraphBuilder;
@@ -17,8 +17,6 @@ import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
-import org.joml.Vector3f;
-import org.joml.Vector3fc;
 import org.joml.Vector4f;
 import org.jspecify.annotations.Nullable;
 
@@ -32,8 +30,6 @@ public final class SunShadowRenderer {
     private static Matrix4f activeTerrainCasterProjection;
     @Nullable
     private static CameraPosition activeCameraPosition;
-    @Nullable
-    private static Vector3f activeTerrainToLightWorld;
     @Nullable
     private static Runnable activeTerrainCleanup;
     private static long activeCascadeToken;
@@ -89,10 +85,6 @@ public final class SunShadowRenderer {
 
     public static @Nullable CameraPosition activeCameraPosition() {
         return activeCameraPosition;
-    }
-
-    public static @Nullable Vector3fc activeTerrainToLightWorld() {
-        return activeTerrainToLightWorld;
     }
 
     /** Identifies one cascade so Sodium uploads once for its SOLID+CUTOUT pair. */
@@ -208,7 +200,6 @@ public final class SunShadowRenderer {
         activeTerrainProjection = frame.shadowFromView(cascade);
         activeTerrainCasterProjection = frame.shadowFromWorldRelative(cascade);
         activeCameraPosition = frame.cameraPosition();
-        activeTerrainToLightWorld = frame.toLightWorld();
         activeCascadeToken = frame.submitIndex() * 8L + cascade + 1L;
         activeRasterDepthBias = frame.reverseZRasterDepthBias();
         activeRasterSlopeBias = frame.reverseZRasterSlopeBias();
@@ -219,7 +210,6 @@ public final class SunShadowRenderer {
         activeTerrainProjection = null;
         activeTerrainCasterProjection = null;
         activeCameraPosition = frame.cameraPosition();
-        activeTerrainToLightWorld = frame.toLightWorld();
         activeCascadeToken = 0L;
         activeRasterDepthBias = frame.reverseZRasterDepthBias();
         activeRasterSlopeBias = frame.reverseZRasterSlopeBias();
@@ -248,7 +238,6 @@ public final class SunShadowRenderer {
         activeTerrainProjection = null;
         activeTerrainCasterProjection = null;
         activeCameraPosition = null;
-        activeTerrainToLightWorld = null;
         activeCascadeToken = 0L;
     }
 

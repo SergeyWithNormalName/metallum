@@ -1,17 +1,9 @@
 package com.metallum.client.metalfx;
 
-import com.metallum.client.metal.render.MetalDevice;
-
 /**
- * Dynamic Resolution Scaling (DRS) Controller.
- *
- * <p>Target frame budget: 60 FPS (16.66ms / 16.67ms frame time limit).
- * Dynamically adjusts render_extent linear scale between 1.0x (100% native)
- * and 0.5x (or 0.4x) based on completed presented-command-buffer GPU duration. Uses a dual-threshold
- * hysteresis state machine with EMA smoothing. A downscale settles for a
- * bounded number of completed frames before another resize can be requested;
- * this is essential for Temporal MetalFX, whose input resources are sized per
- * extent.</p>
+ * Gameplay uses real render intervals and smoothed GPU time. FI and benchmark
+ * profiles use the separate GPU-only hysteresis path below. Both paths share
+ * the active scaler's bounds and notify the same resize boundary.
  */
 public final class MetallumDrsController {
     public static final float TARGET_FRAME_TIME_MS = 16.666666f;
@@ -33,6 +25,13 @@ public final class MetallumDrsController {
     public static final int SCALE_DOWN_SETTLE_FRAMES = 6;
     public static final float EMA_ALPHA = 0.10f;
 
+    // Renderer intervals include CPU work and pacing, but exclude generated frames.
+    // A presented command buffer can span more than one overlapping source interval.
+    private static final int CADENCE_WINDOW = 36;
+    private static int cadenceFrames;
+    private static double cadenceSeconds;
+    private static int recoveryDelay; // Measured in cadence windows.
+    private static float lastRaisedScale;
     private static boolean enabled = false;
     private static float currentScale = MAX_SCALE;
     /** Zero means no completed GPU sample has arrived for this DRS session yet. */
@@ -42,6 +41,7 @@ public final class MetallumDrsController {
     private static float minScaleBound = MIN_SCALE;
     /** Dynamic Temporal narrows this without changing the normal Spatial DRS policy. */
     private static float maxScaleBound = MAX_SCALE;
+    private static float targetFramesPerSecond = 60.0f;
 
     private MetallumDrsController() {
     }
@@ -56,10 +56,8 @@ public final class MetallumDrsController {
             if (!enabled) {
                 reset();
             } else {
-                currentScale = MAX_SCALE;
-                scaleUpHoldoffCounter = 0;
-                scaleDownSettleCounter = 0;
-                emaGpuTimeMs = 0.0f;
+                currentScale = maxScaleBound;
+                clearFeedbackHistory();
                 applyScaleChange();
             }
         }
@@ -89,6 +87,27 @@ public final class MetallumDrsController {
         return maxScaleBound;
     }
 
+    public static synchronized float targetFramesPerSecond() {
+        return targetFramesPerSecond;
+    }
+
+    /** Selects the real-frame GPU budget used by Spatial DRS. */
+    public static synchronized void setTargetFramesPerSecond(final float targetFps) {
+        float normalized = Float.isFinite(targetFps) && targetFps > 0.0f
+                ? targetFps : 60.0f;
+        if (Math.abs(targetFramesPerSecond - normalized) < 0.25f) return;
+        targetFramesPerSecond = normalized;
+        clearFeedbackHistory();
+    }
+
+    public static synchronized float highThresholdMs() {
+        return 1_000.0f / targetFramesPerSecond * 0.93f;
+    }
+
+    public static synchronized float lowThresholdMs() {
+        return 1_000.0f / targetFramesPerSecond * 0.81f;
+    }
+
     public static synchronized void setMinScaleBound(final float minBound) {
         setScaleBounds(minBound, maxScaleBound);
     }
@@ -102,17 +121,27 @@ public final class MetallumDrsController {
         maxScaleBound = Math.clamp(maxBound, minScaleBound, MAX_SCALE);
         if (currentScale < minScaleBound) {
             currentScale = minScaleBound;
+            clearFeedbackHistory();
             applyScaleChange();
         }
     }
 
-    public static synchronized void reset() {
-        currentScale = MAX_SCALE;
+    static synchronized void clearFeedbackHistory() {
+        cadenceFrames = 0;
+        cadenceSeconds = 0;
+        recoveryDelay = 0;
+        lastRaisedScale = 0;
         emaGpuTimeMs = 0.0f;
         scaleUpHoldoffCounter = 0;
         scaleDownSettleCounter = 0;
+    }
+
+    public static synchronized void reset() {
+        currentScale = MAX_SCALE;
+        clearFeedbackHistory();
         minScaleBound = MIN_SCALE;
         maxScaleBound = MAX_SCALE;
+        targetFramesPerSecond = 60.0f;
     }
 
     public static synchronized void setScaleDirectForTest(final float scale) {
@@ -124,14 +153,12 @@ public final class MetallumDrsController {
         }
     }
 
-    /** Atomically enters a Dynamic Temporal range; callers have already selected its scaler path. */
+    /** Sets the initial extent of an already-selected dynamic scaler without reusing old feedback. */
     static synchronized void setScaleForDynamicMode(final float scale) {
         float clamped = Math.clamp(scale, minScaleBound, maxScaleBound);
         if (Math.abs(currentScale - clamped) > 1.0e-5f) {
             currentScale = clamped;
-            emaGpuTimeMs = 0.0f;
-            scaleUpHoldoffCounter = 0;
-            scaleDownSettleCounter = 0;
+            clearFeedbackHistory();
             applyScaleChange();
         }
     }
@@ -141,10 +168,68 @@ public final class MetallumDrsController {
     }
 
     public static synchronized boolean isLockedOut() {
-        return MetalFxSpatialScaling.isBenchmarkOverrideActive()
-                || MetalFxTemporalScaling.isBenchmarkOverrideActive()
+        if (MetalFxUpscaling.manualDynamicFiActive()) return false;
+        // Preserve the historical benchmark lock except for the explicit live
+        // Spatial diagnostic, which needs the same feedback as normal play.
+        boolean dynamicTemporalBenchmark = MetalFxTemporalScaling.isBenchmarkOverrideActive()
+                && MetalFxTemporalScaling.requestedMode().isDynamic();
+        boolean dynamicSpatialBenchmark = MetalFxSpatialScaling.isBenchmarkOverrideActive()
+                && MetalFxSpatialScaling.requestedMode() == SpatialScalingMode.SPATIAL
+                && !MetalFxTemporalScaling.isRequested();
+        return ((MetalFxSpatialScaling.isBenchmarkOverrideActive()
+                || MetalFxTemporalScaling.isBenchmarkOverrideActive()) && !dynamicSpatialBenchmark && !dynamicTemporalBenchmark)
                 || MetalFxSpatialScaling.isFixedPresetActive()
                 || MetalFxTemporalScaling.isFixedPresetActive();
+    }
+
+    /** One real render start per interval. Discard stale intervals after pauses or resizes. */
+    static synchronized void recordSourceInterval(final long nanos) {
+        if (!enabled) return;
+        if (nanos < 2_000_000L || nanos > 250_000_000L) {
+            cadenceFrames = 0;
+            cadenceSeconds = 0;
+            return;
+        }
+        // GPU completion may miss the window boundary. Keep collecting for
+        // another window before expiring the observations.
+        if (cadenceFrames >= 2 * CADENCE_WINDOW) {
+            cadenceFrames = 0;
+            cadenceSeconds = 0;
+        }
+        cadenceSeconds += nanos * 1.0e-9;
+        cadenceFrames++;
+    }
+
+    /** Live DRS only. FI and benchmark overrides retain their own pacing contracts. */
+    static synchronized void updateLiveFrameTime(final float gpuMs) {
+        if (!enabled || !Float.isFinite(gpuMs) || gpuMs <= 0 || isLockedOut()) return;
+        emaGpuTimeMs = emaGpuTimeMs == 0 ? gpuMs : EMA_ALPHA * gpuMs + (1 - EMA_ALPHA) * emaGpuTimeMs;
+        if (cadenceFrames < CADENCE_WINDOW) return;
+        double ratio = cadenceFrames / (cadenceSeconds * targetFramesPerSecond);
+        cadenceFrames = 0;
+        cadenceSeconds = 0;
+        float previous = currentScale;
+        // Near a hard cap, only GPU headroom can reveal spare capacity. Above
+        // target, sustained real throughput outweighs inflated buffer duration.
+        if (ratio < 0.97 && emaGpuTimeMs > highThresholdMs()) {
+            // Estimate the affordable pixel count. Bound the change after a stall.
+            float factor = Math.max(0.75f, (float) Math.sqrt(ratio));
+            currentScale = roundedDownScale(currentScale * factor);
+            if (currentScale < previous && previous == lastRaisedScale) {
+                recoveryDelay = 6;
+            }
+            lastRaisedScale = 0;
+        } else if (ratio >= 1.13 || (ratio >= 0.97 && emaGpuTimeMs < lowThresholdMs())) {
+            if (currentScale < maxScaleBound && (recoveryDelay == 0 || ratio > 1.30)) {
+                currentScale = Math.min(maxScaleBound, Math.round((currentScale + SCALE_STEP) * 100) / 100f);
+                lastRaisedScale = currentScale;
+            }
+        }
+        if (recoveryDelay > 0) recoveryDelay--;
+        if (Math.abs(previous - currentScale) > 1.0e-5f) {
+            emaGpuTimeMs = 0;
+            applyScaleChange();
+        }
     }
 
     public static synchronized void updateGpuFrameTime(final float gpuTimeMs) {
@@ -168,14 +253,16 @@ public final class MetallumDrsController {
             return;
         }
 
-        if (emaGpuTimeMs > HIGH_THRESHOLD_MS) {
+        float highThreshold = highThresholdMs();
+        float lowThreshold = lowThresholdMs();
+        if (emaGpuTimeMs > highThreshold) {
             scaleUpHoldoffCounter = 0;
             if (currentScale > minScaleBound) {
                 // Pixel-bound work approximately follows the square of the
                 // linear extent. Jump directly toward the measured budget
                 // instead of resizing once for every stale completed sample.
                 float requestedScale = currentScale * (float) Math.sqrt(
-                        HIGH_THRESHOLD_MS / emaGpuTimeMs
+                        highThreshold / emaGpuTimeMs
                 );
                 float newScale = roundedDownScale(requestedScale);
                 if (Math.abs(newScale - currentScale) > 1.0e-5f) {
@@ -184,7 +271,7 @@ public final class MetallumDrsController {
                     applyScaleChange();
                 }
             }
-        } else if (emaGpuTimeMs < LOW_THRESHOLD_MS) {
+        } else if (emaGpuTimeMs < lowThreshold) {
             scaleUpHoldoffCounter++;
             if (scaleUpHoldoffCounter >= SCALE_UP_HOLDOFF_FRAMES) {
                 scaleUpHoldoffCounter = 0;
@@ -197,7 +284,7 @@ public final class MetallumDrsController {
                 }
             }
         } else {
-            // Stable frame budget region (13.5ms <= emaGpuTimeMs <= 15.5ms)
+            // Stable frame budget region between the current target thresholds.
             scaleUpHoldoffCounter = 0;
         }
     }

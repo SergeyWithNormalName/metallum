@@ -132,7 +132,7 @@ final class VoxelBrickPacker implements AutoCloseable {
         int chromaticLength = VoxelChromaticFilter.packedBytesFor(opticalLength);
         byte[] payload = new byte[VoxelBrickPatch.OCCUPANCY_BYTES + opticalLength + chromaticLength];
         byte[] chromatic = new byte[chromaticLength];
-        short[] shapes = new short[opticalLength];
+        short[] shapes = null;
         ByteBuffer littleEndian = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
         long originX = Math.multiplyExact(key.brickX(), baseEdge);
         long originY = Math.multiplyExact(key.brickY(), baseEdge);
@@ -166,8 +166,14 @@ final class VoxelBrickPacker implements AutoCloseable {
                             blockIndex,
                             chromaticId
                     );
-                    shapes[blockIndex] = contributor.absent()
+                    short shape = contributor.absent()
                             ? 0 : contributor.snapshot().shapeProxyIdUnchecked(localIndex);
+                    if (shape != 0) {
+                        if (shapes == null) {
+                            shapes = new short[opticalLength];
+                        }
+                        shapes[blockIndex] = shape;
+                    }
                     if (sourceMask != 0L) {
                         writeOccupancy(
                                 littleEndian, sourceMask, subdivision, blockX, blockY, blockZ

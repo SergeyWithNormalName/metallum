@@ -29,9 +29,11 @@ final class TemporalDiagnosticResources implements AutoCloseable {
         boolean debugVis = System.getenv("METALLUM_DEBUG_VISUALIZATION") != null;
         try {
             for (int slot = 0; slot < resources.pairs.length; slot++) {
+                // Linked FI borrows Temporal motion in its next command buffer.
+                // Keep its producer writes visible through Metal's hazard tracking.
                 MetalGpuTexture motion = new MetalGpuTexture(
                         device, usage, "Metallum temporal diagnostic motion " + slot,
-                        GpuFormat.RG16_FLOAT, width, height, 1, 1
+                        GpuFormat.RG16_FLOAT, width, height, 1, 1, needsReactiveMask
                 );
                 MetalGpuTexture reactive = null;
                 MetalGpuTexture classification = null;

@@ -1,5 +1,8 @@
 package com.metallum.client.metal.render;
 
+import com.metallum.client.lighting.cloud.CloudAppearanceShader;
+import com.metallum.client.lighting.water.WaterStarReflection;
+
 import com.metallum.client.hdr.HdrPipelinePolicy;
 import com.metallum.client.hdr.HdrShaderFlavor;
 import com.metallum.client.hdr.MetallumMaterialPreflightGate;
@@ -11,14 +14,19 @@ import com.metallum.client.gi.live.GiLiveRuntime;
 import com.metallum.client.lighting.reflection.VertexReflectionBindingAbi;
 import com.metallum.client.lighting.reflection.VertexReflectionExperiment;
 import com.metallum.client.lighting.shader.AdvancedDirectLightingShaderPatcher;
+import com.metallum.client.lighting.shader.SparseSolidEraseShaderPatcher;
+import com.metallum.client.lighting.reflection.geometry.GeometryReflectionDynamicModels;
+import com.metallum.client.lighting.reflection.geometry.GeometryReflectionRuntime;
 import com.metallum.client.lighting.shader.AdvancedLightingBindingAbi;
 import com.metallum.client.lighting.shader.AdvancedLightingPreflightGate;
 import com.metallum.client.lighting.shader.CloudShadowBindingAbi;
 import com.metallum.client.lighting.shader.EnvironmentShadowBindingAbi;
+import com.metallum.client.lighting.shader.PlanarReflectionBindingAbi;
 import com.metallum.client.lighting.shader.L6TemporalShaderPatcher;
+import com.metallum.client.lighting.shader.GlassOpticsShader;
 import com.metallum.client.lighting.shader.L6TemporalShadowExperiment;
 import com.metallum.client.lighting.shader.VoxelShadowBindingAbi;
-import com.metallum.client.sodium.SodiumLightSidecar;
+import com.metallum.client.compat.sodium.SodiumLightSidecar;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.pipeline.BindGroupLayout;
 import com.mojang.blaze3d.pipeline.BindGroupLayout.UniformDescription;
@@ -38,6 +46,7 @@ import org.jspecify.annotations.Nullable;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.util.shaderc.Shaderc;
 import org.lwjgl.util.spvc.Spv;
 import org.lwjgl.util.spvc.Spvc;
 import org.lwjgl.util.spvc.SpvcMslShaderInterfaceVar2;
@@ -63,6 +72,12 @@ final class MetalCrossShaderCompiler {
             "fragColor", 0,
             L6TemporalShaderPatcher.HISTORY_OUTPUT, 1
     );
+    private static final Map<String, Integer> SPARSE_SOLID_MISS_OUTPUT_LOCATIONS = Map.of(
+            "metallumSparseMissPosition", 2,
+            "metallumSparseMissNormal", 3,
+            "metallumSparseMissAlbedo", 4,
+            "metallumSparseMissDepthTransmittance", 5
+    );
     private static final String VOXEL_TRAVERSAL_LOOP_MSL =
             "    for (uint hardStep = 0u; hardStep < maxSteps; hardStep++)";
     private static final String VOXEL_TRAVERSAL_LOOP_NO_UNROLL_MSL =
@@ -74,6 +89,8 @@ final class MetalCrossShaderCompiler {
     static MetalCompiledRenderPipeline compile(final MetalDevice device, final RenderPipeline pipeline, final ShaderSource shaderSource) {
         try {
             HdrPipelinePolicy.Role role = classifyPipeline(pipeline);
+            var nativeTerrain = compileNativeTerrain(device, pipeline, shaderSource, role);
+            if (nativeTerrain != null) return nativeTerrain;
             EnumMap<HdrShaderFlavor, MetalCompiledRenderPipeline.ShaderVariantSource> variants =
                     new EnumMap<>(HdrShaderFlavor.class);
 
@@ -84,6 +101,26 @@ final class MetalCrossShaderCompiler {
                     HdrShaderFlavor.LEGACY
             );
             variants.put(HdrShaderFlavor.LEGACY, legacy);
+            if (WaterReducedReflectionRenderer.isHiZReceiverPipeline(pipeline) || HalfDiffuseRenderer.isCapture(pipeline)) {
+                // Depth and normal data have no scene-linear or reactive color attachment.
+                // Reuse the canonical Sodium binding indices even after unused stages disappear.
+                var receiver = compileVariant(device, pipeline, shaderSource,
+                        HdrShaderFlavor.METALLUM_ADVANCED, legacy.resources());
+                validateUtilityVariantLayout(pipeline, legacy, receiver);
+                variants.put(HdrShaderFlavor.METALLUM_ADVANCED, receiver);
+                return new MetalCompiledRenderPipeline(device, pipeline, HdrPipelinePolicy.Role.UNKNOWN, variants);
+            }
+
+
+            if (HalfDiffuseRenderer.isConsumer(pipeline)) {
+                var basic = compileVariant(device,pipeline,shaderSource,HdrShaderFlavor.METALLUM_ADVANCED,legacy.resources());
+                var reactive = compileVariant(device,pipeline,shaderSource,HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE,legacy.resources());
+                validateVariantParity(device,pipeline,HdrShaderFlavor.METALLUM_ADVANCED,legacy,basic);
+                validateVariantParity(device,pipeline,HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE,legacy,reactive);
+                variants.put(HdrShaderFlavor.METALLUM_ADVANCED,basic);
+                variants.put(HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE,reactive);
+                return new MetalCompiledRenderPipeline(device,pipeline,role,variants);
+            }
 
             if (com.metallum.client.hdr.HdrSemanticState.isRequested()
                     && role == HdrPipelinePolicy.Role.SCENE_RASTER) {
@@ -95,7 +132,7 @@ final class MetalCrossShaderCompiler {
                             HdrShaderFlavor.LEGACY_HDR_SEMANTIC
                     );
                     validateVariantParity(
-                            pipeline, HdrShaderFlavor.LEGACY_HDR_SEMANTIC, legacy, semantic
+                            device, pipeline, HdrShaderFlavor.LEGACY_HDR_SEMANTIC, legacy, semantic
                     );
                     variants.put(HdrShaderFlavor.LEGACY_HDR_SEMANTIC, semantic);
                 } catch (ShaderCompileException | RuntimeException exception) {
@@ -116,7 +153,7 @@ final class MetalCrossShaderCompiler {
                             shaderSource,
                             sceneFlavor
                     );
-                    validateVariantParity(pipeline, sceneFlavor, legacy, sceneLinear);
+                    validateVariantParity(device, pipeline, sceneFlavor, legacy, sceneLinear);
                     variants.put(sceneFlavor, sceneLinear);
                 } catch (ShaderCompileException | RuntimeException exception) {
                     SceneLinearPreflightGate.rejectSceneVariant(
@@ -135,7 +172,7 @@ final class MetalCrossShaderCompiler {
                                 shaderSource,
                                 HdrShaderFlavor.METALLUM
                         );
-                        validateVariantParity(pipeline, HdrShaderFlavor.METALLUM, legacy, material);
+                        validateVariantParity(device, pipeline, HdrShaderFlavor.METALLUM, legacy, material);
                         variants.put(HdrShaderFlavor.METALLUM, material);
                     } catch (ShaderCompileException | RuntimeException exception) {
                         MetallumMaterialPreflightGate.rejectMaterialVariant(
@@ -156,13 +193,22 @@ final class MetalCrossShaderCompiler {
                             HdrShaderFlavor.METALLUM_ADVANCED
                     );
                     validateVariantParity(
-                            pipeline,
+                            device, pipeline,
                             HdrShaderFlavor.METALLUM_ADVANCED,
                             legacy,
                             advanced
                     );
                     variants.put(HdrShaderFlavor.METALLUM_ADVANCED, advanced);
                     if (isSodiumTerrainReceiverPipeline(pipeline)) {
+                        try {
+                            var zeroSky = compileVariant(device, pipeline, shaderSource,
+                                    HdrShaderFlavor.METALLUM_ADVANCED_ZERO_SKY);
+                            validateVariantParity(device, pipeline, HdrShaderFlavor.METALLUM_ADVANCED_ZERO_SKY, legacy, zeroSky);
+                            variants.put(HdrShaderFlavor.METALLUM_ADVANCED_ZERO_SKY, zeroSky);
+                        } catch (ShaderCompileException | RuntimeException exception) {
+                            com.metallum.Metallum.LOGGER.warn("Failed to compile zero-sky terrain variant for {}: {}",
+                                    pipeline.getLocation(), failureMessage(exception));
+                        }
                         try {
                             MetalCompiledRenderPipeline.ShaderVariantSource ambient = compileVariant(
                                     device,
@@ -171,7 +217,7 @@ final class MetalCrossShaderCompiler {
                                     HdrShaderFlavor.METALLUM_ADVANCED_AMBIENT_ONLY
                             );
                             validateVariantParity(
-                                    pipeline,
+                                    device, pipeline,
                                     HdrShaderFlavor.METALLUM_ADVANCED_AMBIENT_ONLY,
                                     legacy,
                                     ambient
@@ -192,7 +238,7 @@ final class MetalCrossShaderCompiler {
                                 HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE
                         );
                         validateVariantParity(
-                                pipeline,
+                                device, pipeline,
                                 HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE,
                                 legacy,
                                 reactive
@@ -209,7 +255,7 @@ final class MetalCrossShaderCompiler {
                                         HdrShaderFlavor.METALLUM_ADVANCED_L6_TEMPORAL
                                 );
                                 validateVariantParity(
-                                        pipeline,
+                                        device, pipeline,
                                         HdrShaderFlavor.METALLUM_ADVANCED_L6_TEMPORAL,
                                         legacy,
                                         temporal
@@ -232,7 +278,7 @@ final class MetalCrossShaderCompiler {
                                     HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE_AMBIENT_ONLY
                             );
                             validateVariantParity(
-                                    pipeline,
+                                    device, pipeline,
                                     HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE_AMBIENT_ONLY,
                                     legacy,
                                     reactiveAmbient
@@ -265,7 +311,7 @@ final class MetalCrossShaderCompiler {
                             HdrShaderFlavor.SUN_SHADOW,
                             legacy.resources()
                     );
-                    validateShadowVariantLayout(pipeline, legacy, shadow);
+                    validateUtilityVariantLayout(pipeline, legacy, shadow);
                     variants.put(HdrShaderFlavor.SUN_SHADOW, shadow);
                 } catch (ShaderCompileException | RuntimeException exception) {
                     AdvancedLightingPreflightGate.rejectAdvancedVariant(
@@ -340,6 +386,10 @@ final class MetalCrossShaderCompiler {
             for (Map.Entry<HdrShaderFlavor, MetalCompiledRenderPipeline.ShaderVariantSource> entry
                     : variants.entrySet()) {
                 MetalCompiledRenderPipeline.ShaderVariantSource variant = entry.getValue();
+                if (variant.terrainSpecialization() != null) {
+                    patchedVariants.put(entry.getKey(), variant);
+                    continue;
+                }
                 SodiumLightSidecarMslPatcher.Result patch = SodiumLightSidecarMslPatcher.patch(
                         variant.vertexMsl(),
                         variant.vertexEntryPoint(),
@@ -385,6 +435,127 @@ final class MetalCrossShaderCompiler {
         }
     }
 
+    // Standard Advanced terrain owns the fixed Sodium resource ABI. Utility passes
+    // select Advanced unconditionally, and ordinary passes load other contracts on use.
+    @Nullable
+    private static MetalCompiledRenderPipeline compileNativeTerrain(
+            final MetalDevice device, final RenderPipeline pipeline, final ShaderSource shaderSource,
+            final HdrPipelinePolicy.Role role
+    ) {
+        if (!NativeTerrainRaster.supportsCompleteRaster()
+                || !AdvancedLightingPreflightGate.shouldCompileAdvancedVariants()
+                || !NativeTerrainRaster.isNativeTerrainPipeline(pipeline)
+                || (isSodiumReflectionTerrainPipeline(pipeline) && SodiumLightSidecar.isConfigured())) {
+            return null;
+        }
+        var advanced = NativeTerrainRaster.probe(device, pipeline, HdrShaderFlavor.METALLUM_ADVANCED);
+        if (advanced == null || !matchesNativeTerrainLayout(pipeline, advanced.resources())) return null;
+
+        var eager = new EnumMap<HdrShaderFlavor, MetalCompiledRenderPipeline.ShaderVariantSource>(HdrShaderFlavor.class);
+        eager.put(HdrShaderFlavor.METALLUM_ADVANCED, advanced);
+        if (WaterReducedReflectionRenderer.isHiZReceiverPipeline(pipeline) || HalfDiffuseRenderer.isCapture(pipeline)) {
+            return new MetalCompiledRenderPipeline(device, pipeline, HdrPipelinePolicy.Role.UNKNOWN, eager);
+        }
+
+        var reactive = NativeTerrainRaster.probe(device, pipeline, HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE);
+        if (reactive == null || !role.supportsSceneLinearFlavor()) return null;
+        validateVariantParity(device, pipeline, HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE, advanced, reactive);
+        eager.put(HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE, reactive);
+        if (HalfDiffuseRenderer.isConsumer(pipeline)) {
+            return new MetalCompiledRenderPipeline(device, pipeline, role, eager);
+        }
+
+        var deferred = new EnumMap<HdrShaderFlavor, MetalCompiledRenderPipeline.DeferredShader>(HdrShaderFlavor.class);
+        deferred.put(HdrShaderFlavor.LEGACY, deferredTerrainShader(device, pipeline, shaderSource, advanced,
+                HdrShaderFlavor.LEGACY));
+        if (com.metallum.client.hdr.HdrSemanticState.isRequested() && role == HdrPipelinePolicy.Role.SCENE_RASTER) {
+            deferred.put(HdrShaderFlavor.LEGACY_HDR_SEMANTIC, deferredTerrainShader(device, pipeline, shaderSource,
+                    advanced, HdrShaderFlavor.LEGACY_HDR_SEMANTIC));
+        }
+        if (SceneLinearPreflightGate.shouldCompileSceneVariants()) {
+            var flavor = role.sceneLinearFlavor();
+            deferred.put(flavor, deferredTerrainShader(device, pipeline, shaderSource, advanced, flavor));
+        }
+        if (MetallumMaterialPreflightGate.shouldCompileMaterialVariants()) {
+            deferred.put(HdrShaderFlavor.METALLUM, deferredTerrainShader(device, pipeline, shaderSource, advanced,
+                    HdrShaderFlavor.METALLUM));
+        }
+        for (var flavor : List.of(HdrShaderFlavor.METALLUM_ADVANCED_ZERO_SKY,
+                HdrShaderFlavor.METALLUM_ADVANCED_AMBIENT_ONLY,
+                HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE_AMBIENT_ONLY)) {
+            var nativeVariant = NativeTerrainRaster.probe(device, pipeline, flavor);
+            if (nativeVariant != null) {
+                validateVariantParity(device, pipeline, flavor, advanced, nativeVariant);
+                eager.put(flavor, nativeVariant);
+            } else if (flavor != HdrShaderFlavor.METALLUM_ADVANCED_ZERO_SKY) {
+                // Zero-sky is a lookup-only fast path. When it has no native shader,
+                // getPrewarmedZeroSkyPipeline keeps using the full Advanced shader.
+                deferred.put(flavor, deferredTerrainShader(device, pipeline, shaderSource, advanced, flavor));
+            }
+        }
+        if (isSunShadowCasterPipeline(pipeline)) {
+            var shadow = NativeTerrainRaster.probe(device, pipeline, HdrShaderFlavor.SUN_SHADOW);
+            if (shadow != null) {
+                validateUtilityVariantLayout(pipeline, advanced, shadow);
+                eager.put(HdrShaderFlavor.SUN_SHADOW, shadow);
+            } else {
+                deferred.put(HdrShaderFlavor.SUN_SHADOW, deferredTerrainShader(device, pipeline, shaderSource,
+                        advanced, HdrShaderFlavor.SUN_SHADOW));
+            }
+        }
+        var compiled = new MetalCompiledRenderPipeline(device, pipeline, role, eager, deferred);
+        if (compiled.isValid() && SodiumNativePreflight.isActive()) {
+            com.metallum.Metallum.LOGGER.info(
+                    "METALLUM_NATIVE_TERRAIN_PREFLIGHT pipeline={} eager_native={} deferred_glsl={}",
+                    pipeline.getLocation(), eager.keySet(), deferred.keySet());
+        }
+        return compiled;
+    }
+
+    private static MetalCompiledRenderPipeline.DeferredShader deferredTerrainShader(
+            final MetalDevice device, final RenderPipeline pipeline, final ShaderSource shaderSource,
+            final MetalCompiledRenderPipeline.ShaderVariantSource canonical, final HdrShaderFlavor flavor
+    ) {
+        return () -> {
+            var shader = compileVariant(device, pipeline, shaderSource, flavor, canonical.resources());
+            if (flavor == HdrShaderFlavor.SUN_SHADOW) {
+                validateUtilityVariantLayout(pipeline, canonical, shader);
+            } else {
+                validateVariantParity(device, pipeline, flavor, canonical, shader);
+            }
+            return shader;
+        };
+    }
+
+    private static boolean matchesNativeTerrainLayout(
+            final RenderPipeline pipeline, final List<MetalCompiledRenderPipeline.ResourceBinding> bindings
+    ) {
+        var layouts = pipeline.getBindGroupLayouts();
+        var uniforms = BindGroupLayout.flattenUniforms(layouts);
+        var samplers = BindGroupLayout.flattenSamplers(layouts);
+        int pushConstants = bindings.stream().anyMatch(binding -> binding.name().equals("push_constants")) ? 1 : 0;
+        if (uniforms.size() + samplers.size() != bindings.size() - pushConstants) return false;
+        for (var binding : bindings) {
+            switch (binding.kind()) {
+                case UNIFORM_BUFFER -> {
+                    if (binding.name().equals("push_constants")) continue;
+                    var uniform = findUniform(uniforms, binding.name());
+                    if (uniform == null || uniform.gpuFormat() != null) return false;
+                }
+                case SAMPLED_IMAGE -> {
+                    if (!samplers.contains(binding.name())) return false;
+                }
+                case TEXEL_BUFFER -> {
+                    var uniform = findUniform(uniforms, binding.name());
+                    if (uniform == null || !Objects.equals(uniform.gpuFormat(), binding.texelBufferFormat())) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     private static String failureMessage(final Exception exception) {
         String message = exception.getMessage();
         return message == null || message.isBlank()
@@ -408,6 +579,44 @@ final class MetalCrossShaderCompiler {
             final HdrShaderFlavor flavor,
             @Nullable final List<MetalCompiledRenderPipeline.ResourceBinding> canonicalResources
     ) throws ShaderCompileException {
+        return compileVariant(device,pipeline,shaderSource,flavor,canonicalResources,false);
+    }
+
+    /** Separate opt-in source/cache entry. It never replaces the ordinary compiled variant. */
+    static MetalCompiledRenderPipeline.ShaderVariantSource compileSignedMetalLabVariant(
+            final MetalDevice device, final RenderPipeline pipeline, final ShaderSource shaderSource,
+            final HdrShaderFlavor flavor, final List<MetalCompiledRenderPipeline.ResourceBinding> canonicalResources
+    ) throws ShaderCompileException {
+        if (!com.metallum.client.metal.render.bridge.SignedMetalLabNative.requested()
+                || flavor == HdrShaderFlavor.SUN_SHADOW) {
+            throw new ShaderCompileException("Signed metal lab variant refused");
+        }
+        var variant = compileVariant(device,pipeline,shaderSource,flavor,canonicalResources,true);
+        if (!SodiumLightSidecar.isRuntimeActive() || !SodiumLightSidecarMslPatcher.isTarget(pipeline)) return variant;
+        // Ordinary preflight patches this same vertex module outside named descriptors. The lab
+        // fragment may not silently replace that vertex function or fail identity solely because
+        // its deterministic external sidecar patch was omitted.
+        device.sodiumLightSidecarBindings();
+        int dataSlot = Math.addExact(MetalCompiledRenderPipeline.firstAvailableVertexBufferSlot(canonicalResources),
+                MetalRenderPass.MAX_VERTEX_BUFFERS);
+        var patch = SodiumLightSidecarMslPatcher.patch(variant.vertexMsl(), variant.vertexEntryPoint(),
+                dataSlot, Math.addExact(dataSlot, 1));
+        if (!patch.success()) throw new ShaderCompileException("Signed metal lab sidecar vertex patch failed: " + patch.reason());
+        return new MetalCompiledRenderPipeline.ShaderVariantSource(patch.source(), variant.fragmentMsl(),
+                variant.vertexEntryPoint(), variant.fragmentEntryPoint(), variant.resources(),
+                variant.semanticOutput(), variant.signedMetalLabWriterKind());
+    }
+
+    private static MetalCompiledRenderPipeline.ShaderVariantSource compileVariant(
+            final MetalDevice device, final RenderPipeline pipeline, final ShaderSource shaderSource,
+            final HdrShaderFlavor flavor,
+            @Nullable final List<MetalCompiledRenderPipeline.ResourceBinding> canonicalResources,
+            final boolean signedMetalLab
+    ) throws ShaderCompileException {
+        if (!signedMetalLab) {
+            var nativeVariant = NativeTerrainRaster.probe(device, pipeline, flavor);
+            if (nativeVariant != null) return nativeVariant;
+        }
         boolean vertexReflection = VertexReflectionExperiment.isLayoutEnabled()
                 && isSodiumReflectionTerrainPipeline(pipeline)
                 && isAdvancedFlavor(flavor);
@@ -415,20 +624,59 @@ final class MetalCrossShaderCompiler {
                 ? withVertexReflectionDefine(pipeline.getShaderDefines())
                 : pipeline.getShaderDefines();
         ShaderDefines fragmentDefines = vertexDefines;
-        IntermediaryShaderModule vertexSpirv = device.getOrCompileShader(
-                pipeline.getVertexShader(),
-                ShaderType.VERTEX,
-                vertexDefines,
-                shaderSource,
-                flavor
-        );
-        IntermediaryShaderModule fragmentSpirv = device.getOrCompileShader(
-                pipeline.getFragmentShader(),
-                ShaderType.FRAGMENT,
-                fragmentDefines,
-                shaderSource,
-                flavor
-        );
+        boolean nonWaterTerrain = isSodiumReflectionTerrainPipeline(pipeline)
+                && !"pipeline/translucent_terrain".equals(pipeline.getLocation().getPath())
+                && isAdvancedFlavor(flavor);
+        if (nonWaterTerrain) {
+            var builder = ShaderDefines.builder();
+            for (String flag : fragmentDefines.flags()) builder.define(flag);
+            for (var value : fragmentDefines.values().entrySet()) builder.define(value.getKey(), value.getValue());
+            fragmentDefines = builder.define("METALLUM_NON_WATER_TERRAIN_V1", 1).build();
+        }
+        boolean glassOptics = !signedMetalLab && isAdvancedFlavor(flavor)
+                && !com.metallum.client.metal.render.bridge.SignedMetalLabNative.requested()
+                && isSodiumReflectionTerrainPipeline(pipeline)
+                && "pipeline/translucent_terrain".equals(pipeline.getLocation().getPath())
+                && MetalCompiledRenderPipeline.usesStraightAlphaBlend(pipeline);
+        if (glassOptics) {
+            var builder = ShaderDefines.builder();
+            for (String flag : fragmentDefines.flags()) builder.define(flag);
+            for (var value : fragmentDefines.values().entrySet()) builder.define(value.getKey(), value.getValue());
+            fragmentDefines = builder.define(GlassOpticsShader.DEFINE).build();
+        }
+        if ((HalfDiffuseRenderer.isCapture(pipeline) || HalfDiffuseRenderer.isConsumer(pipeline)) && isAdvancedFlavor(flavor)) {
+            var builder = ShaderDefines.builder();
+            for (String flag : fragmentDefines.flags()) builder.define(flag);
+            for (var value : fragmentDefines.values().entrySet()) builder.define(value.getKey(), value.getValue());
+            fragmentDefines = builder.define("METALLUM_HALF_DIFFUSE_PASS_V1", 1).build();
+        }
+        if (signedMetalLab) {
+            var builder = ShaderDefines.builder();
+            for (String flag : fragmentDefines.flags()) builder.define(flag);
+            for (var value : fragmentDefines.values().entrySet()) builder.define(value.getKey(),value.getValue());
+            builder.define(SignedMetalLabOutputs.DEFINE,1);
+            if (SignedMetalLabOutputs.requiresZeroOnly(pipeline)) {
+                // Postblend delta requires destination provenance. Blended/masked writers only
+                // erase eligibility, even when their Geometry material happens to be metallic.
+                builder.define(SignedMetalLabOutputs.ZERO_ONLY_DEFINE,1);
+            }
+            fragmentDefines = builder.build();
+        }
+        IntermediaryShaderModule vertexSpirv;
+        IntermediaryShaderModule fragmentSpirv;
+        if (!signedMetalLab && SodiumPreflightShaderCompiler.isActive()) {
+            MetalDevice.ShaderModulePair pair = device.getOrCompileShaderPair(
+                    pipeline.getVertexShader(), vertexDefines,
+                    pipeline.getFragmentShader(), fragmentDefines,
+                    shaderSource, flavor);
+            vertexSpirv = pair.vertex();
+            fragmentSpirv = pair.fragment();
+        } else {
+            vertexSpirv = device.getOrCompileShader(
+                    pipeline.getVertexShader(), ShaderType.VERTEX, vertexDefines, shaderSource, flavor);
+            fragmentSpirv = device.getOrCompileShader(
+                    pipeline.getFragmentShader(), ShaderType.FRAGMENT, fragmentDefines, shaderSource, flavor);
+        }
         if (vertexSpirv == IntermediaryShaderModule.INVALID || fragmentSpirv == IntermediaryShaderModule.INVALID) {
             throw new IllegalStateException(
                     "Couldn't compile " + flavor + " shader for pipeline " + pipeline.getLocation()
@@ -440,9 +688,17 @@ final class MetalCrossShaderCompiler {
         );
         IntermediaryShaderModule fragmentLayoutSpirv = withoutExternalShadowSamplers(
                 fragmentSpirv,
-                flavor
+                flavor,
+                nonWaterTerrain
         );
         fragmentLayoutSpirv = withoutExternalL6TemporalResources(fragmentLayoutSpirv, flavor);
+        fragmentLayoutSpirv = withoutCloudContactDepth(fragmentLayoutSpirv);
+        if (vertexSpirv.outputs().stream().anyMatch(output -> CloudAppearanceShader.EDGE_VARYING.equals(output.name()))
+                != fragmentSpirv.inputs().stream().anyMatch(input -> CloudAppearanceShader.EDGE_VARYING.equals(input.name()))) {
+            throw new ShaderCompileException("Material cloud shaders require matching vertex and fragment layouts");
+        }
+        // Fragment chest atlas is borrowed/external too; it must never enter Mojang's named pipeline descriptors.
+        fragmentLayoutSpirv = withoutExternalVertexReflectionSamplers(fragmentLayoutSpirv, flavor);
 
         List<VulkanBindGroupLayout.Entry> layoutEntries = new ArrayList<>();
         if (canonicalResources != null) {
@@ -457,10 +713,12 @@ final class MetalCrossShaderCompiler {
                 tolerateUnprovidedInputs(MetalPipelineSupport.vertexAttributeNames(pipeline), vertexLayoutSpirv.inputs()),
                 layoutEntries
         );
+        var nativeBindings = canonicalResources != null && NativeTerrainRaster.isVanillaTerrain(pipeline)
+                ? canonicalResources : List.<MetalCompiledRenderPipeline.ResourceBinding>of();
         MslShader vertexMsl = spirvToMsl(
                 vertexSpirv.spirv(),
                 layoutEntries.size(),
-                vertexAttributeFormats(pipeline)
+                vertexAttributeFormats(pipeline), Map.of(), nativeBindings
         );
 
         fragmentLayoutSpirv.rebind(
@@ -470,35 +728,113 @@ final class MetalCrossShaderCompiler {
         boolean reactive = flavor == HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE_AMBIENT_ONLY;
         boolean temporal = flavor == HdrShaderFlavor.METALLUM_ADVANCED_L6_TEMPORAL;
+        Map<String, Integer> outputLocations = reactive ? L8_REACTIVE_OUTPUT_LOCATIONS
+                : temporal ? L6_TEMPORAL_OUTPUT_LOCATIONS : Map.of();
+        boolean sparseSolidMiss = isAdvancedFlavor(flavor) && HalfDiffuseRenderer.isConsumer(pipeline)
+                && fragmentDefines.flags().contains(SparseSolidMissCapture.DEFINE);
+        boolean sparseErase = isAdvancedFlavor(flavor) && SparseSolidMissCapture.erase(pipeline);
+        if (sparseSolidMiss || sparseErase) {
+            outputLocations = new HashMap<>(outputLocations);
+            outputLocations.put("fragColor", 0);
+            if (sparseSolidMiss) {
+                outputLocations.putAll(SPARSE_SOLID_MISS_OUTPUT_LOCATIONS);
+            } else {
+                outputLocations.put(SparseSolidEraseShaderPatcher.OUTPUT, 2);
+            }
+        }
+        if (glassOptics) {
+            outputLocations = new HashMap<>(outputLocations);
+            outputLocations.put("fragColor", 0);
+            outputLocations.put(GlassOpticsShader.TRANSMISSION_OUTPUT, GlassOpticsShader.INTERMEDIATE_LOCATION);
+        }
         MslShader fragmentMsl = spirvToMsl(
                 fragmentSpirv.spirv(),
                 layoutEntries.size(),
                 Map.of(),
-                reactive ? L8_REACTIVE_OUTPUT_LOCATIONS
-                        : temporal ? L6_TEMPORAL_OUTPUT_LOCATIONS : Map.of()
+                SignedMetalLabOutputs.locations(extractVariableNames(fragmentSpirv.outputs()), outputLocations),
+                nativeBindings
         );
 
         String fragmentSource = isAdvancedFlavor(flavor)
                 ? preserveVoxelShadowTraversalLoop(fragmentMsl.source())
                 : fragmentMsl.source();
+        if (fragmentSource.contains(com.metallum.client.lighting.reflection.geometry.GeometryReflectionEntityTextureArray.GLSL_SAMPLER)) {
+            fragmentSource = com.metallum.client.lighting.reflection.geometry.GeometryReflectionEntityTextureArray
+                    .rebindExternalSampler(fragmentSource);
+        }
+        if (WaterReducedReflectionRenderer.leanCaptureRequested()
+                && WaterReducedReflectionRenderer.isGeometryCapturePipeline(pipeline)
+                && isAdvancedFlavor(flavor)) {
+            fragmentSource = specializeReducedWaterCapture(fragmentSource);
+        }
+        if (HalfDiffuseRenderer.isCapture(pipeline) && isAdvancedFlavor(flavor)) {
+            String guard = "if (((device uint*)&metallumLighting.extentAndClusterCap)[0u] > 0u)";
+            if (countOccurrences(fragmentSource,guard)==1) {
+                fragmentSource=fragmentSource.replace(guard,"if (true)");
+            } else {
+                com.metallum.Metallum.LOGGER.info("HALF_DIFFUSE_LEAN_SHADER guard unavailable");
+            }
+        }
         if (reactive) {
             validateL8ReactiveMslOutputs(fragmentSource);
         } else if (temporal) {
             validateL6TemporalMslOutputs(fragmentSource);
         }
+        if (glassOptics) {
+            fragmentSource = GlassOpticsShader.bindTransmissionOutput(fragmentSource, reactive || temporal);
+        }
+        if (sparseSolidMiss) {
+            validateSparseSolidMissOutputs(fragmentSource, SPARSE_SOLID_MISS_OUTPUT_LOCATIONS);
+        } else if (sparseErase) {
+            validateSparseSolidMissOutputs(fragmentSource, Map.of(SparseSolidEraseShaderPatcher.OUTPUT, 2));
+        }
+        if (fragmentSource.contains(CloudAppearanceShader.EDGE_VARYING)
+                && net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("distanthorizons")) {
+            fragmentSource = DistantCloudDepth.adapt(fragmentSource);
+        }
+        SignedMetalLabOutputs.validate(fragmentSource,signedMetalLab);
+        if (signedMetalLab && device.signedMetalLabModuleKind(fragmentSpirv) == SignedMetalLabWriterKind.NONE)
+            throw new ShaderCompileException("Signed metal lab source/module classification missing");
         String vertexEntryPoint = extractEntryPoint(vertexMsl.source(), VERTEX_ENTRY_PATTERN, "main0");
         String fragmentEntryPoint = extractEntryPoint(fragmentSource, FRAGMENT_ENTRY_PATTERN, "main0");
         List<MetalCompiledRenderPipeline.ResourceBinding> resources = List.copyOf(
                 buildResourceBindings(layoutEntries, vertexMsl, fragmentMsl)
         );
+        if (!nativeBindings.isEmpty()) {
+            var reflected = new HashSet<>(resources.stream().map(MetalCompiledRenderPipeline.ResourceBinding::name).toList());
+            var canonical = new HashSet<>(nativeBindings.stream().map(MetalCompiledRenderPipeline.ResourceBinding::name).toList());
+            if (!reflected.equals(canonical)) {
+                throw new ShaderCompileException("Terrain variant descriptors differ: " + reflected + " / " + canonical);
+            }
+        }
+        String vertexSource = vertexMsl.source();
+        if ("distanthorizons".equals(pipeline.getLocation().getNamespace())) {
+            fragmentSource = DistantWaterShader.adapt(pipeline.getLocation().getPath(), fragmentSource);
+            vertexSource = DistantHorizonsLighting.adapt(pipeline.getLocation().getNamespace(),
+                    pipeline.getLocation().getPath(), MetalCompiledRenderPipeline.firstAvailableVertexBufferSlot(resources),
+                    vertexSource);
+        }
         return new MetalCompiledRenderPipeline.ShaderVariantSource(
-                vertexMsl.source(),
+                vertexSource,
                 fragmentSource,
                 vertexEntryPoint,
                 fragmentEntryPoint,
-                resources,
-                fragmentSource.contains("[[color(1)]]")
+                nativeBindings.isEmpty() ? resources : nativeBindings,
+                fragmentSource.contains("[[color(1)]]"),
+                signedMetalLab ? device.signedMetalLabModuleKind(fragmentSpirv) : SignedMetalLabWriterKind.NONE
         );
+    }
+
+    private static final String REDUCED_WATER_CAPTURE_GUARD =
+            "if (((device uint*)&metallumLighting.extentAndClusterCap)[0u] > 0u)";
+
+    /** The nonempty-scene guard is invariant for an admitted capture PSO; folding it lets Metal DCE the full shade path. */
+    static String specializeReducedWaterCapture(final String source) {
+        if (countOccurrences(source, REDUCED_WATER_CAPTURE_GUARD) != 1
+                || countOccurrences(source, "metallumCaptureReducedWaterV1(") != 2) {
+            throw new IllegalStateException("Reduced water capture specialization anchor changed");
+        }
+        return source.replace(REDUCED_WATER_CAPTURE_GUARD, "if (true)");
     }
 
     /**
@@ -544,14 +880,14 @@ final class MetalCrossShaderCompiler {
         }
     }
 
-    private static void validateShadowVariantLayout(
+    private static void validateUtilityVariantLayout(
             final RenderPipeline pipeline,
             final MetalCompiledRenderPipeline.ShaderVariantSource legacy,
             final MetalCompiledRenderPipeline.ShaderVariantSource shadow
     ) {
         if (shadow.semanticOutput() || legacy.resources().size() != shadow.resources().size()) {
             throw new IllegalStateException(
-                    "L4 shadow variant changed the canonical resource count for "
+                    "Terrain utility variant changed the canonical resource count for "
                             + pipeline.getLocation()
             );
         }
@@ -563,7 +899,7 @@ final class MetalCrossShaderCompiler {
                     || expected.bindingIndex() != actual.bindingIndex()
                     || !Objects.equals(expected.texelBufferFormat(), actual.texelBufferFormat())) {
                 throw new IllegalStateException(
-                        "L4 shadow variant changed canonical binding " + index + " for "
+                        "Terrain utility variant changed canonical binding " + index + " for "
                                 + pipeline.getLocation() + ": expected=" + expected
                                 + ", actual=" + actual
                 );
@@ -574,6 +910,14 @@ final class MetalCrossShaderCompiler {
     private static IntermediaryShaderModule withoutExternalShadowSamplers(
             final IntermediaryShaderModule module,
             final HdrShaderFlavor flavor
+    ) {
+        return withoutExternalShadowSamplers(module, flavor, false);
+    }
+
+    private static IntermediaryShaderModule withoutExternalShadowSamplers(
+            final IntermediaryShaderModule module,
+            final HdrShaderFlavor flavor,
+            final boolean nonWaterTerrain
     ) {
         if (!isAdvancedFlavor(flavor)) {
             return module;
@@ -586,22 +930,27 @@ final class MetalCrossShaderCompiler {
         boolean isAmbientOnly = flavor == HdrShaderFlavor.METALLUM_ADVANCED_AMBIENT_ONLY
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE_AMBIENT_ONLY;
         if (isAmbientOnly) {
-            if (removed != 0) {
+            if (removed == 0) {
+                return module;
+            }
+            boolean geometryMirrorOnly = removed == 1 && GeometryReflectionRuntime.layoutEnabled()
+                    && module.samplers().stream().anyMatch(sampler -> AdvancedDirectLightingShaderPatcher
+                    .PLANAR_REFLECTION_SAMPLER.equals(sampler.name()));
+            if (!geometryMirrorOnly) {
+                throw new IllegalStateException("Ambient-only Advanced fragment exposes unexpected external shadow samplers");
+            }
+        } else {
+            // Diagnostic L4 ablation leaves the original declarations in the module.
+            int expectedRemoved = AdvancedDirectLightingShaderPatcher.totalExternalSamplerCount();
+            boolean strippedReflectionOnly = nonWaterTerrain
+                    && removed >= AdvancedDirectLightingShaderPatcher.externalShadowSamplerCount()
+                    && removed <= expectedRemoved;
+            if (removed != expectedRemoved && !strippedReflectionOnly) {
                 throw new IllegalStateException(
-                        "Ambient-only Advanced fragment must not expose external shadow samplers (removed " + removed + ", expected 0)"
+                        "Advanced fragment must expose exactly " + expectedRemoved
+                                + " external L4/cloud shadow samplers (removed " + removed + ")"
                 );
             }
-            return module;
-        }
-        // The GLSL ablation removes receiver work, not the original external sampler
-        // declarations.  They must still be stripped from the intermediary module so
-        // the generated Metal diagnostic variant has no external L4/cloud texture/sampler bindings.
-        int expectedRemoved = AdvancedDirectLightingShaderPatcher.totalExternalSamplerCount();
-        if (removed != expectedRemoved) {
-            throw new IllegalStateException(
-                    "Advanced fragment must expose exactly " + expectedRemoved
-                            + " external L4/cloud shadow samplers (removed " + removed + ")"
-            );
         }
         return new IntermediaryShaderModule(
                 module.name(),
@@ -640,6 +989,18 @@ final class MetalCrossShaderCompiler {
         );
     }
 
+    private static IntermediaryShaderModule withoutCloudContactDepth(final IntermediaryShaderModule module) {
+        var samplers = module.samplers();
+        if (samplers.stream().noneMatch(sampler -> CloudAppearanceShader.CONTACT_DEPTH_TEXTURE.equals(sampler.name()))) {
+            return module;
+        }
+        var declared = samplers.stream()
+                .filter(sampler -> !CloudAppearanceShader.CONTACT_DEPTH_TEXTURE.equals(sampler.name()))
+                .toList();
+        return new IntermediaryShaderModule(module.name(), module.spirv(), module.uniformBuffers(), declared,
+                module.outputs(), module.inputs());
+    }
+
     /**
      * Reflection textures are native-owned external vertex bindings, not ordinary pipeline
      * descriptors. Keep the GLSL name in SPIR-V so MSL declares slot 10, but omit it
@@ -655,6 +1016,13 @@ final class MetalCrossShaderCompiler {
         var filtered = module.samplers().stream()
                 .filter(sampler -> !VertexReflectionExperiment.isExperimentSampler(sampler.name()))
                 .filter(sampler -> !GiReceiverBindingAbi.isExternalSampler(sampler.name()))
+                .filter(sampler -> !com.metallum.client.lighting.reflection.geometry.ChestReflectionBindingAbi.SAMPLER.equals(sampler.name()))
+                .filter(sampler -> !com.metallum.client.lighting.reflection.geometry.GeometryReflectionEntityTextureArray.GLSL_SAMPLER.equals(sampler.name()))
+                .filter(sampler -> !com.metallum.client.lighting.reflection.geometry.GeometryWaterRefractionShader.isExternalSampler(sampler.name()))
+                .filter(sampler -> !GlassOpticsShader.PYRAMID_TEXTURE.equals(sampler.name()))
+                .filter(sampler -> !WaterStarReflection.SAMPLER.equals(sampler.name()))
+                .filter(sampler -> !"metallumHalfDiffuseTextureV1".equals(sampler.name()))
+                .filter(sampler -> !com.metallum.client.material.labpbr.LabPbrBindingAbi.isExternalSampler(sampler.name()))
                 .toList();
         if (filtered.size() == module.samplers().size()) {
             return module;
@@ -703,6 +1071,7 @@ final class MetalCrossShaderCompiler {
     }
 
     private static void validateVariantParity(
+            final MetalDevice device,
             final RenderPipeline pipeline,
             final HdrShaderFlavor flavor,
             final MetalCompiledRenderPipeline.ShaderVariantSource legacy,
@@ -718,6 +1087,7 @@ final class MetalCrossShaderCompiler {
         if (flavor == HdrShaderFlavor.METALLUM
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_L6_TEMPORAL
+                || flavor == HdrShaderFlavor.METALLUM_ADVANCED_ZERO_SKY
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_AMBIENT_ONLY
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE_AMBIENT_ONLY) {
@@ -730,8 +1100,8 @@ final class MetalCrossShaderCompiler {
                                 + pipeline.getLocation()
                 );
             }
-            if (isAdvancedFlavor(flavor)) {
-                validateAdvancedLightingBindings(pipeline, flavor, variant);
+            if (isAdvancedFlavor(flavor) && variant.terrainSpecialization() == null) {
+                validateAdvancedLightingBindings(pipeline, flavor, variant, device.usesTwoCascadeTerrainPso(pipeline));
             }
         } else if (flavor != HdrShaderFlavor.LEGACY_HDR_SEMANTIC
                 && flavor != HdrShaderFlavor.SCENE_RASTER_LINEAR
@@ -757,13 +1127,96 @@ final class MetalCrossShaderCompiler {
     private static void validateAdvancedLightingBindings(
             final RenderPipeline pipeline,
             final HdrShaderFlavor flavor,
-            final MetalCompiledRenderPipeline.ShaderVariantSource variant
+            final MetalCompiledRenderPipeline.ShaderVariantSource variant,
+            final boolean twoCascades
     ) {
         boolean giReceiver = GiReceiverRuntime.isRequested()
                 && isSodiumReflectionTerrainPipeline(pipeline);
+        if (variant.fragmentMsl().contains(WaterStarReflection.SAMPLER)) {
+            WaterStarReflection.validateMsl(variant.fragmentMsl());
+            for (MetalCompiledRenderPipeline.ResourceBinding binding : variant.resources()) {
+                if (binding.kind() == MetalCompiledRenderPipeline.ResourceKind.SAMPLED_IMAGE
+                        && (binding.stageMask() & MetalCompiledRenderPipeline.STAGE_FRAGMENT) != 0
+                        && binding.bindingIndex() == WaterStarReflection.SLOT) {
+                    throw new IllegalStateException("Water stars overlap canonical fragment sampler " + binding.name());
+                }
+            }
+        }
+        if (variant.fragmentMsl().contains(com.metallum.client.material.labpbr.LabPbrBindingAbi.SPECULAR_SAMPLER)) {
+            if (variant.fragmentMsl().contains(com.metallum.client.material.labpbr.LabPbrBindingAbi.NORMAL_SAMPLER)) {
+                com.metallum.client.material.labpbr.LabPbrBindingAbi.validateMsl(variant.fragmentMsl());
+            } else {
+                com.metallum.client.material.labpbr.LabPbrBindingAbi.validateSpecularOnlyMsl(variant.fragmentMsl());
+            }
+            for (MetalCompiledRenderPipeline.ResourceBinding binding : variant.resources()) {
+                if (binding.kind() == MetalCompiledRenderPipeline.ResourceKind.SAMPLED_IMAGE
+                        && com.metallum.client.material.labpbr.LabPbrBindingAbi.ownsTextureSlot(binding.bindingIndex())) {
+                    throw new IllegalStateException("LabPBR external texture overlaps canonical sampler " + binding.name());
+                }
+            }
+        }
+        if (variant.fragmentMsl().contains("metallumChestAtlasV1")) {
+            com.metallum.client.lighting.reflection.geometry.ChestReflectionBindingAbi.validateMsl(variant.fragmentMsl());
+            for (MetalCompiledRenderPipeline.ResourceBinding binding : variant.resources())
+                if(binding.kind()==MetalCompiledRenderPipeline.ResourceKind.SAMPLED_IMAGE && binding.bindingIndex()==5)
+                    throw new IllegalStateException("chest atlas external slot5 overlaps canonical sampler " + binding.name());
+        }
+        if (variant.fragmentMsl().contains(
+                com.metallum.client.lighting.reflection.geometry.GeometryReflectionEntityTextureArray.GLSL_SAMPLER)) {
+            com.metallum.client.lighting.reflection.geometry.GeometryReflectionEntityTextureArray
+                    .validateMsl(variant.fragmentMsl());
+        }
+        if (variant.fragmentMsl().contains(com.metallum.client.lighting.reflection.geometry.GeometryWaterRefractionShader.COLOR_SAMPLER)) {
+            com.metallum.client.lighting.reflection.geometry.GeometryWaterRefractionShader.validateMsl(variant.fragmentMsl());
+            for (MetalCompiledRenderPipeline.ResourceBinding binding : variant.resources()) {
+                if (binding.kind() == MetalCompiledRenderPipeline.ResourceKind.SAMPLED_IMAGE
+                        && (binding.stageMask() & MetalCompiledRenderPipeline.STAGE_FRAGMENT) != 0
+                        && (binding.bindingIndex() == com.metallum.client.lighting.reflection.geometry.GeometryWaterRefractionShader.COLOR_SLOT
+                        || binding.bindingIndex() == com.metallum.client.lighting.reflection.geometry.GeometryWaterRefractionShader.DEPTH_SLOT)) {
+                    throw new IllegalStateException("Water refraction overlaps canonical fragment sampler " + binding.name());
+                }
+            }
+        }
+        boolean planarGeometryBase = variant.fragmentMsl().contains(PlanarReflectionBindingAbi.GEOMETRY_BASE_BLOCK);
+        if (planarGeometryBase) {
+            String marker = "[[buffer(" + PlanarReflectionBindingAbi.GEOMETRY_BASE_BUFFER_SLOT + ")]]";
+            if (countOccurrences(variant.fragmentMsl(), marker) != 1) {
+                throw new IllegalStateException("Geometry water base has an invalid fragment buffer binding");
+            }
+        }
+        boolean dynamicGeometry = variant.fragmentMsl().contains("MetallumGeometryDynamicModelsV1");
+        if (dynamicGeometry && countOccurrences(variant.fragmentMsl(),
+                "[[buffer(" + GeometryReflectionDynamicModels.BUFFER_SLOT + ")]]") != 1) {
+            throw new IllegalStateException("Geometry dynamic models have an invalid fragment buffer binding");
+        }
+        boolean pagedGeometry = variant.fragmentMsl().contains("MetallumGeometryTerrainPagesV1");
+        if (pagedGeometry && (countOccurrences(variant.fragmentMsl(),
+                "[[buffer(" + GeometryReflectionPagedTerrainGpu.ARENA_SLOT + ")]]") != 1
+                || countOccurrences(variant.fragmentMsl(),
+                "[[buffer(" + GeometryReflectionGpuResources.BUFFER_SLOT + ")]]") != 1)) {
+            throw new IllegalStateException("Geometry terrain pages have invalid fragment buffer bindings");
+        }
         for (MetalCompiledRenderPipeline.ResourceBinding binding : variant.resources()) {
+            if (pagedGeometry && binding.kind() == MetalCompiledRenderPipeline.ResourceKind.UNIFORM_BUFFER
+                    && (binding.bindingIndex() == GeometryReflectionPagedTerrainGpu.ARENA_SLOT
+                    || binding.bindingIndex() == GeometryReflectionGpuResources.BUFFER_SLOT)) {
+                throw new IllegalStateException("Geometry terrain pages overlap canonical binding " + binding.name());
+            }
+            if (dynamicGeometry && binding.kind() == MetalCompiledRenderPipeline.ResourceKind.UNIFORM_BUFFER
+                    && binding.bindingIndex() == GeometryReflectionDynamicModels.BUFFER_SLOT) {
+                throw new IllegalStateException("Geometry dynamic models overlap canonical binding " + binding.name());
+            }
+            if (planarGeometryBase
+                    && ((binding.kind() == MetalCompiledRenderPipeline.ResourceKind.UNIFORM_BUFFER
+                            && binding.bindingIndex() == PlanarReflectionBindingAbi.GEOMETRY_BASE_BUFFER_SLOT)
+                        || (binding.kind() == MetalCompiledRenderPipeline.ResourceKind.SAMPLED_IMAGE
+                            && binding.bindingIndex() == PlanarReflectionBindingAbi.TEXTURE_SLOT))) {
+                throw new IllegalStateException("Geometry water base overlaps canonical binding " + binding.name());
+            }
             if (binding.kind() == MetalCompiledRenderPipeline.ResourceKind.UNIFORM_BUFFER
                     && (AdvancedLightingBindingAbi.ownsFragmentSlot(binding.bindingIndex())
+                    || (isSodiumReflectionTerrainPipeline(pipeline)
+                        && binding.bindingIndex() == AdvancedLightingBindingAbi.WORLD_LIGHTS_SLOT)
                     || binding.bindingIndex() == EnvironmentShadowBindingAbi.PARAMS_SLOT
                     || VoxelShadowBindingAbi.ownsFragmentSlot(binding.bindingIndex()))) {
                 throw new IllegalStateException(
@@ -788,11 +1241,26 @@ final class MetalCrossShaderCompiler {
             boolean reflectionOwnsVertexSlot = slot == VertexReflectionBindingAbi.PARAMS_BUFFER_SLOT
                     && VertexReflectionExperiment.isLayoutEnabled()
                     && isSodiumReflectionTerrainPipeline(pipeline);
+            boolean giOwnsFineTopology = giReceiver && GiLiveRuntime.isRequested()
+                    && (slot == 28 || slot == 29);
             if (countOccurrences(variant.fragmentMsl(), marker) != 1
-                    || (variant.vertexMsl().contains(marker) && !reflectionOwnsVertexSlot)) {
+                    || (variant.vertexMsl().contains(marker)
+                        && !reflectionOwnsVertexSlot && !giOwnsFineTopology)) {
                 throw new IllegalStateException(
                         "Advanced lighting fragment buffer slot " + slot
                                 + " is missing, repeated, or visible to the vertex stage for pipeline "
+                                + pipeline.getLocation()
+                );
+            }
+        }
+        if (isSodiumReflectionTerrainPipeline(pipeline)) {
+            String worldLightsMarker = "[[buffer(" + AdvancedLightingBindingAbi.WORLD_LIGHTS_SLOT + ")]]";
+            if (countOccurrences(variant.fragmentMsl(), worldLightsMarker) > 1
+                    || variant.vertexMsl().contains(worldLightsMarker)) {
+                throw new IllegalStateException(
+                        "Terrain world-lights fragment buffer slot "
+                                + AdvancedLightingBindingAbi.WORLD_LIGHTS_SLOT
+                                + " is repeated or visible to the vertex stage for pipeline "
                                 + pipeline.getLocation()
                 );
             }
@@ -901,7 +1369,7 @@ final class MetalCrossShaderCompiler {
         }
         boolean isAmbientOnly = flavor == HdrShaderFlavor.METALLUM_ADVANCED_AMBIENT_ONLY
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE_AMBIENT_ONLY;
-        if (isAmbientOnly) {
+        if (isAmbientOnly || flavor == HdrShaderFlavor.METALLUM_ADVANCED_ZERO_SKY) {
             for (int slot : EnvironmentShadowBindingAbi.shadowTextureSlots()) {
                 String textureMarker = "[[texture(" + slot + ")]]";
                 String samplerMarker = "[[sampler(" + slot + ")]]";
@@ -910,7 +1378,7 @@ final class MetalCrossShaderCompiler {
                         || variant.vertexMsl().contains(textureMarker)
                         || variant.vertexMsl().contains(samplerMarker)) {
                     throw new IllegalStateException(
-                            "Ambient-only fragment retained L4 shadow texture/sampler slot " + slot
+                            flavor + " fragment retained L4 shadow texture/sampler slot " + slot
                                     + " for " + pipeline.getLocation()
                     );
                 }
@@ -922,7 +1390,7 @@ final class MetalCrossShaderCompiler {
                     || variant.vertexMsl().contains(cloudTextureMarker)
                     || variant.vertexMsl().contains(cloudSamplerMarker)) {
                 throw new IllegalStateException(
-                        "Ambient-only fragment retained Cloud shadow texture/sampler slot "
+                        flavor + " fragment retained Cloud shadow texture/sampler slot "
                                 + CloudShadowBindingAbi.TEXTURE_SLOT + " for " + pipeline.getLocation()
                 );
             }
@@ -938,13 +1406,14 @@ final class MetalCrossShaderCompiler {
         for (int slot : EnvironmentShadowBindingAbi.shadowTextureSlots()) {
             String textureMarker = "[[texture(" + slot + ")]]";
             String samplerMarker = "[[sampler(" + slot + ")]]";
-            if (countOccurrences(variant.fragmentMsl(), textureMarker) != 1
-                    || countOccurrences(variant.fragmentMsl(), samplerMarker) != 1
+            int expected = twoCascades && slot == EnvironmentShadowBindingAbi.SHADOW_TEXTURE_2_SLOT ? 0 : 1;
+            if (countOccurrences(variant.fragmentMsl(), textureMarker) != expected
+                    || countOccurrences(variant.fragmentMsl(), samplerMarker) != expected
                     || variant.vertexMsl().contains(textureMarker)
                     || variant.vertexMsl().contains(samplerMarker)) {
                 throw new IllegalStateException(
                         "L4 shadow texture/sampler slot " + slot
-                                + " is missing, repeated, or visible to the vertex stage for "
+                                + " does not match the cascade budget or is visible to the vertex stage for "
                                 + pipeline.getLocation()
                 );
             }
@@ -1009,6 +1478,7 @@ final class MetalCrossShaderCompiler {
     private static boolean isAdvancedFlavor(final HdrShaderFlavor flavor) {
         return flavor == HdrShaderFlavor.METALLUM_ADVANCED
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_L6_TEMPORAL
+                || flavor == HdrShaderFlavor.METALLUM_ADVANCED_ZERO_SKY
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_AMBIENT_ONLY
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE
                 || flavor == HdrShaderFlavor.METALLUM_ADVANCED_REACTIVE_AMBIENT_ONLY;
@@ -1025,7 +1495,7 @@ final class MetalCrossShaderCompiler {
                 && fragment.getNamespace().equals("minecraft")
                 && vertex.getPath().equals(AdvancedDirectLightingShaderPatcher.VANILLA_ENTITY_PATH)
                 && fragment.getPath().equals(AdvancedDirectLightingShaderPatcher.VANILLA_ENTITY_PATH);
-        return sodiumTerrain || vanillaEntity;
+        return sodiumTerrain || vanillaEntity || NativeTerrainRaster.isVanillaTerrain(pipeline);
     }
 
     private static HdrPipelinePolicy.Role classifyPipeline(final RenderPipeline pipeline) {
@@ -1249,14 +1719,15 @@ final class MetalCrossShaderCompiler {
             final int pushConstantBinding,
             final Map<String, GpuFormat> attributeFormats
     ) throws ShaderCompileException {
-        return spirvToMsl(spirvBytes, pushConstantBinding, attributeFormats, Map.of());
+        return spirvToMsl(spirvBytes, pushConstantBinding, attributeFormats, Map.of(), List.of());
     }
 
     private static MslShader spirvToMsl(
             final ByteBuffer spirvBytes,
             final int pushConstantBinding,
             final Map<String, GpuFormat> attributeFormats,
-            final Map<String, Integer> fragmentOutputLocations
+            final Map<String, Integer> fragmentOutputLocations,
+            final List<MetalCompiledRenderPipeline.ResourceBinding> nativeBindings
     ) throws ShaderCompileException {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             IntBuffer spirvWords = spirvBytes.asIntBuffer();
@@ -1313,6 +1784,9 @@ final class MetalCrossShaderCompiler {
                 PointerBuffer pResources = stack.mallocPointer(1);
                 checkSpvc(Spvc.spvc_compiler_create_shader_resources(compiler, pResources), "spvc_compiler_create_shader_resources");
                 long resources = pResources.get(0);
+                if (!nativeBindings.isEmpty()) {
+                    bindNativeTerrainResources(stack, compiler, resources, nativeBindings);
+                }
 
                 PointerBuffer pList = stack.mallocPointer(1);
                 PointerBuffer pCount = stack.mallocPointer(1);
@@ -1329,6 +1803,35 @@ final class MetalCrossShaderCompiler {
             } finally {
                 Spvc.spvc_context_destroy(context);
             }
+        }
+    }
+
+    static String compileSparseSolidCompute(final String glsl) throws ShaderCompileException {
+        long compiler = Shaderc.shaderc_compiler_initialize();
+        if (compiler == 0) {
+            throw new ShaderCompileException("Could not initialize shaderc");
+        }
+        // Shaderc's CharSequence overload copies the entire shader to LWJGL's small thread stack.
+        ByteBuffer source = MemoryUtil.memUTF8(glsl, false);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long result = Shaderc.shaderc_compile_into_spv(compiler, source, Shaderc.shaderc_compute_shader,
+                    stack.UTF8("sparse-solid.comp"), stack.UTF8("main"), 0);
+            if (result == 0) {
+                throw new ShaderCompileException("No sparse SOLID SPIR-V");
+            }
+            try {
+                if (Shaderc.shaderc_result_get_compilation_status(result)
+                        != Shaderc.shaderc_compilation_status_success) {
+                    throw new ShaderCompileException(Shaderc.shaderc_result_get_error_message(result));
+                }
+                return spirvToMsl(Objects.requireNonNull(Shaderc.shaderc_result_get_bytes(result)),
+                        0, Map.of()).source();
+            } finally {
+                Shaderc.shaderc_result_release(result);
+            }
+        } finally {
+            MemoryUtil.memFree(source);
+            Shaderc.shaderc_compiler_release(compiler);
         }
     }
 
@@ -1400,6 +1903,17 @@ final class MetalCrossShaderCompiler {
         }
     }
 
+    private static void validateSparseSolidMissOutputs(final String source, Map<String, Integer> locations) {
+        locations.forEach((name, location) -> {
+            String attribute = "[[color(" + location + ")]]";
+            String type = location == 5 ? "float2" : "float4";
+            if (!source.contains(type + " " + name + " " + attribute + ";")
+                    || countOccurrences(source, attribute) != 1) {
+                throw new IllegalStateException("Sparse SOLID miss MSL output is not canonical: " + name);
+            }
+        });
+    }
+
     private static void validateL8ReactiveMslOutputs(final String source) {
         boolean color = source.contains("float4 fragColor [[color(0)]];");
         boolean reactive = source.contains("float metallumL8ReactiveMask [[color(1)]];");
@@ -1418,6 +1932,31 @@ final class MetalCrossShaderCompiler {
                 || countOccurrences(source, "[[color(0)]]") != 1
                 || countOccurrences(source, "[[color(1)]]") != 1) {
             throw new IllegalStateException("L6 temporal MSL output locations are not canonical");
+        }
+    }
+
+    private static void bindNativeTerrainResources(
+            final MemoryStack stack, final long compiler, final long resources,
+            final List<MetalCompiledRenderPipeline.ResourceBinding> bindings
+    ) throws ShaderCompileException {
+        PointerBuffer list = stack.mallocPointer(1);
+        PointerBuffer count = stack.mallocPointer(1);
+        for (int type : new int[]{Spvc.SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, Spvc.SPVC_RESOURCE_TYPE_SAMPLED_IMAGE}) {
+            checkSpvc(Spvc.spvc_resources_get_resource_list_for_type(resources, type, list, count),
+                    "reflecting native terrain resources");
+            int size = (int) count.get(0);
+            if (size == 0) continue;
+            var reflected = SpvcReflectedResource.create(list.get(0), size);
+            for (int index = 0; index < size; index++) {
+                var resource = reflected.get(index);
+                for (var binding : bindings) {
+                    if (binding.name().equals(resource.nameString())) {
+                        Spvc.spvc_compiler_set_decoration(compiler, resource.id(), Spv.SpvDecorationBinding,
+                                binding.bindingIndex());
+                        break;
+                    }
+                }
+            }
         }
     }
 

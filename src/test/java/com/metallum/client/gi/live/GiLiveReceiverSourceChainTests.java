@@ -45,14 +45,209 @@ public final class GiLiveReceiverSourceChainTests {
     }
 
     public static void main(final String[] arguments) throws Exception {
+        if (arguments.length == 1 && arguments[0].equals("--isolated-component")) {
+            testRealComponentGeneratedMsl();
+            return;
+        }
         testDefaultOffAndFailClosedPatchAdmission();
+        testDiagnosticReceiverGain();
+        com.metallum.client.renderer.GiDiagnosticModeTests.main(new String[0]);
         testSparseSurfaceNormalization();
         testThreeCascadeVertexOnlySourceContract();
         testCarrierFailureAndReflectionCoexistence();
+        testReceiverAbiMatchesNativeParams();
+        testGeometryEditRetainsReceiverHistory();
         testSourceTickAndSteadyAllocationGuards();
         testTerminalFailClosedPublicationGuards();
+        testPhysicalScrollBasisAdmissionGuard();
         testRealGeneratedMslForEveryTerrainFlavor();
+        testIsolatedComponentProcesses();
         System.out.println("G6 live receiver source-chain tests passed");
+    }
+
+    private static void testPhysicalScrollBasisAdmissionGuard() throws Exception {
+        String coordinator = Files.readString(Path.of(
+                "src/main/java/com/metallum/client/gi/live/GiLiveCoordinator.java"));
+        String classification = slice(coordinator,
+                "private GiLiveUpdateClass classifyObservation(",
+                "private boolean hasCompatibleReceiverCascade(");
+        require(classification.indexOf("if (!hasCompatibleReceiverCascade(field))") >= 0
+                        && classification.indexOf("if (!hasCompatibleReceiverCascade(field))")
+                        < classification.indexOf("boolean originsChanged"),
+                "physical grid overlap must be checked before per-observation scroll admission");
+        require(!classification.contains("BRICK_EDGE_CELLS")
+                        && !classification.contains("boundedScroll")
+                        && classification.contains("return GiLiveUpdateClass.SCROLL;"),
+                "safe multi-brick displacement must use physical overlap, not one-brick observations");
+        String transition = slice(coordinator, "private void beginObservedUpdate(",
+                "private void beginRetainedProvisionalOverlap(");
+        require(transition.contains("&& hasCompatibleReceiverCascade(field)")
+                        && transition.indexOf("classifyObservation(")
+                        < transition.indexOf("shouldRetainPendingBasis("),
+                "source/environment overlap cannot retain an incompatible physical basis");
+        String component = slice(coordinator, "static boolean physicalScrollComponentCompatible(",
+                "/** Environment irradiance changes");
+        require(component.contains("long delta = (long) nextOrigin - physicalOrigin;")
+                        && component.contains("delta % cellSize == 0")
+                        && component.contains("Math.abs(delta / cellSize) < 32L"),
+                "physical scroll guard must match native alignment and strict 32-cell range");
+        require(coordinator.contains("reportRejectedAdmission(status, epoch, 0, true, true, true);")
+                        && coordinator.contains("reportRejectedAdmission(status, epoch, cascade, prepare,")
+                        && coordinator.contains("static boolean nativeSubmissionAccepted(final int status)")
+                        && count(coordinator, "if (!nativeSubmissionAccepted(status))") == 2,
+                "both remap-only and transport rejection paths require failure receipts");
+        String planning = slice(coordinator, "private void computeProvisionalMasks(",
+                "private void computePhysicalScrollPlan(");
+        int fullRebuild = planning.indexOf("this.requiredMasks[cascade] = GiLiveLayout.ALL_BRICKS_MASK;");
+        int preservedRemap = planning.indexOf(
+                "if (this.observed && this.preserveExact) computePhysicalScrollPlan(field);");
+        require(fullRebuild >= 0 && preservedRemap > fullRebuild
+                        && planning.indexOf("return;", fullRebuild) > preservedRemap,
+                "preserved environment rebuild must carry physical scroll flags before returning");
+        String nativeSource = Files.readString(Path.of("src/main/native/gi/GiLive.swift"));
+        String retainedGuard = slice(nativeSource,
+                "guard dxBlocks == 0, dyBlocks == 0, dzBlocks == 0,",
+                "retainedExact = retainedExactBrickMasks[cascade]");
+        require(retainedGuard.contains("return metallumGiTransportStatusRejected")
+                        && retainedGuard.contains("G6 live reject retained origin mismatch")
+                        && !retainedGuard.contains("retainedExactBrickMasks[cascade] == 0"),
+                "native same-grid admission must reject displaced exact origins even with mask zero");
+    }
+
+    private static void testDiagnosticReceiverGain() throws Exception {
+        var normal = GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                fragmentSource(), GlobalIlluminationMode.DYNAMIC);
+        var amplified = GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                fragmentSource(), GlobalIlluminationMode.DYNAMIC_DIAGNOSTIC_5X);
+        require(normal.success() && amplified.success(), "normal/diagnostic source admitted");
+        String expected = normal.source().replace("+ metallumGiIncomingAmbient * 3.0 * metallumGiStyleStrength; // "
+                        + GiLiveReceiverShaderPatcher.GAMEPLAY_GAIN_MARKER,
+                "+ metallumGiIncomingAmbient * 5.0; // " + GiLiveReceiverShaderPatcher.DIAGNOSTIC_GAIN_MARKER);
+        require(amplified.source().equals(expected), "diagnostic differs only at final indirect add");
+        require(count(normal.source(), "metallumGiIncomingAmbient * 3.0") == 1
+                        && count(normal.source(), GiLiveReceiverShaderPatcher.GAMEPLAY_GAIN_MARKER) == 1
+                        && count(normal.source(), GiLiveReceiverShaderPatcher.STYLE_STRENGTH_MARKER) == 1
+                        && normal.source().contains("clamp(metallumEnvironment.styleLightingAndSss.x, 0.0, 1.25)"),
+                "gameplay scales only the final indirect add by the uniform style GI strength after the incoming clamp");
+        var normalAgain = GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                normal.source(), GlobalIlluminationMode.DYNAMIC);
+        require(normalAgain.success() && normalAgain.source().equals(normal.source()), "gameplay idempotence prevents9x");
+        require(!GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                normal.source().replace("metallumGiIncomingAmbient * 3.0", "metallumGiIncomingAmbient * 9.0"),
+                GlobalIlluminationMode.DYNAMIC).success(), "tampered gameplay gain fails closed");
+        require(!GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                amplified.source().replace("metallumGiIncomingAmbient * 5.0", "metallumGiIncomingAmbient * 15.0"),
+                GlobalIlluminationMode.DYNAMIC_DIAGNOSTIC_5X).success(), "diagnostic is absolute5x, never15x");
+        require(normal.source().indexOf("max(" + GiReceiverBindingAbi.VARYING + ".rgb, vec3(0.0))")
+                        < normal.source().indexOf("metallumGiIncomingAmbient * 3.0"), "clamp precedes gameplay gain");
+        var physical = GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                fragmentSource(), GlobalIlluminationMode.OFF);
+        require(physical.success() && normal.source().equals(physical.source().replace(
+                        "+ metallumGiIncomingAmbient;", "+ metallumGiIncomingAmbient * 3.0 * metallumGiStyleStrength; // "
+                                + GiLiveReceiverShaderPatcher.GAMEPLAY_GAIN_MARKER)),
+                "gameplay changes only final indirect; physical oracle/fallback/direct/emission retained");
+        require(!GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                physical.source(), GlobalIlluminationMode.DYNAMIC).success(), "legacy unscaled cached shader requires rebuild");
+        var twice = GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                amplified.source(), GlobalIlluminationMode.DYNAMIC_DIAGNOSTIC_5X);
+        require(twice.success() && twice.source().equals(amplified.source()), "gain idempotence prevents25x");
+        require(!GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                amplified.source(), GlobalIlluminationMode.DYNAMIC).success(), "mode mismatch requires rebuild");
+        require(GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.VERTEX,
+                basicVertexSource(), GlobalIlluminationMode.DYNAMIC).source().equals(
+                GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.VERTEX,
+                        basicVertexSource(), GlobalIlluminationMode.DYNAMIC_DIAGNOSTIC_5X).source()),
+                "vertex/sampler/cascade input unchanged");
+        String raw = preprocess(SODIUM_NAMESPACE, SODIUM_TERRAIN, MetallumMaterialShaderPatcher.Stage.FRAGMENT);
+        var material = MetallumMaterialShaderPatcher.patch(SODIUM_NAMESPACE, SODIUM_TERRAIN,
+                MetallumMaterialShaderPatcher.Stage.FRAGMENT, raw);
+        var advanced = AdvancedDirectLightingShaderPatcher.patch(SODIUM_NAMESPACE, SODIUM_TERRAIN,
+                MetallumMaterialShaderPatcher.Stage.FRAGMENT, LightingModel.ADVANCED,
+                material.source(), TerrainEnvironmentSpecialization.FULL, false);
+        var actual = GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                advanced.source(), GlobalIlluminationMode.DYNAMIC_DIAGNOSTIC_5X);
+        require(material.success() && advanced.success() && actual.success(), "actual diagnostic fragment admission");
+        require(count(actual.source(), "metallumGiIncomingAmbient * 5.0") == 1
+                && exactlyOneRhoOverPiAfterGiComposition(actual.source()), "one gain/one albedo composition");
+        String msl = compileToMsl(actual.source(), ShaderType.FRAGMENT,
+                ShaderDefines.builder().define("USE_VERTEX_COMPRESSION").define("USE_FOG").build());
+        require(msl.contains("5.0"), "actual diagnostic GLSL-SPIRV-MSL multiplier survives");
+        var actualGameplay = GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                advanced.source(), GlobalIlluminationMode.DYNAMIC);
+        require(actualGameplay.success() && count(actualGameplay.source(), "metallumGiIncomingAmbient * 3.0") == 1
+                        && count(actualGameplay.source(), GiLiveReceiverShaderPatcher.STYLE_STRENGTH_MARKER) == 1
+                        && exactlyOneRhoOverPiAfterGiComposition(actualGameplay.source()), "actual gameplay gain/receiver Lambert once");
+        String gameplayMsl = compileToMsl(actualGameplay.source(), ShaderType.FRAGMENT,
+                ShaderDefines.builder().define("USE_VERTEX_COMPRESSION").define("USE_FOG").build());
+        require(gameplayMsl.contains("3.0"), "actual gameplay GLSL-SPIRV-MSL multiplier survives");
+    }
+
+    private static void testIsolatedComponentProcesses() throws Exception {
+        for (String component : new String[]{"carrier", "irradiance", "sample_uv", "normal", "world_position"}) {
+            ProcessBuilder process = new ProcessBuilder(
+                    Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "--enable-native-access=ALL-UNNAMED", "-cp", System.getProperty("java.class.path"),
+                    GiLiveReceiverSourceChainTests.class.getName(), "--isolated-component");
+            process.environment().put("METALLUM_BENCHMARK", "1");
+            process.environment().put("METALLUM_GI_VISUAL_IMAGE_PROBE", "1");
+            process.environment().put("METALLUM_GI_VISUAL_COMPONENT", component);
+            require(process.inheritIO().start().waitFor() == 0,
+                    "isolated component generated MSL failed: " + component);
+        }
+    }
+
+    private static void testRealComponentGeneratedMsl() throws Exception {
+        String component = GiLiveReceiverShaderPatcher.visualProbeComponent();
+        require(component != null, "component test requires its explicit isolated environment");
+        String vertexMsl = null;
+        String fragmentMsl = null;
+        for (MetallumMaterialShaderPatcher.Stage stage : MetallumMaterialShaderPatcher.Stage.values()) {
+            String input = preprocess(SODIUM_NAMESPACE, SODIUM_TERRAIN, stage);
+            MetallumMaterialShaderPatcher.Result material = MetallumMaterialShaderPatcher.patch(
+                    SODIUM_NAMESPACE, SODIUM_TERRAIN, stage, input);
+            AdvancedDirectLightingShaderPatcher.Result advanced = AdvancedDirectLightingShaderPatcher.patch(
+                    SODIUM_NAMESPACE, SODIUM_TERRAIN, stage, LightingModel.ADVANCED,
+                    material.source(), TerrainEnvironmentSpecialization.FULL, false);
+            GiLiveReceiverShaderPatcher.Result live = GiLiveReceiverShaderPatcher.patch(
+                    stage == MetallumMaterialShaderPatcher.Stage.VERTEX
+                            ? GiLiveReceiverShaderPatcher.Stage.VERTEX : GiLiveReceiverShaderPatcher.Stage.FRAGMENT,
+                    advanced.source());
+            require(material.success() && advanced.success() && live.success(),
+                    component + " real terrain source rejected: " + live.failureReason());
+            if (stage == MetallumMaterialShaderPatcher.Stage.VERTEX) {
+                int inward = count(live.source(), "- metallumGiFaceNormal * 0.0009765625");
+                require(inward == (component.equals("sample_uv") ? 4 : 3),
+                        component + " unexpectedly changed production sample coordinates");
+                if (component.equals("normal")) require(live.source().contains(
+                        "vec4(0.5 * (metallumGiFaceNormal + vec3(1.0)), 1.0)"), "normal output differs");
+                if (component.equals("sample_uv")) require(live.source().contains(
+                        "vec4(clamp((metallumGiCameraRelativePosition "
+                                + "- metallumGiFaceNormal * 0.0009765625 + vec3(metallumGiCameraBlock - "
+                                + "metallumGiReceiver.cascadeOrigins[0].xyz)) * "
+                                + "metallumGiReceiver.cascadeScaleAndCellSize[0].xyz, "
+                                + "vec3(0.5 / 32.0), vec3(31.5 / 32.0)), 1.0)"),
+                        "sample UV diagnostic lost camera-relative integer-origin mapping");
+                if (component.equals("world_position")) require(live.source().contains(
+                        "vec4(vec3(metallumGiCameraBlock) + metallumGiCameraRelativePosition, 1.0)"),
+                        "signed world position output differs");
+            } else {
+                require(live.source().lastIndexOf("fragColor = vec4(" + GiReceiverBindingAbi.VARYING + ".rgb, 1.0);")
+                                > live.source().lastIndexOf("discard;"),
+                        component + " does not overwrite primary fragment RGB after material cutout");
+            }
+            String msl = compileToMsl(live.source(), stage == MetallumMaterialShaderPatcher.Stage.VERTEX
+                    ? ShaderType.VERTEX : ShaderType.FRAGMENT,
+                    ShaderDefines.builder().define("USE_VERTEX_COMPRESSION").define("USE_FOG")
+                            .define("ALPHA_CUTOUT", 0.5F).build());
+            if (stage == MetallumMaterialShaderPatcher.Stage.VERTEX) vertexMsl = msl;
+            else fragmentMsl = msl;
+        }
+        require(vertexMsl != null && fragmentMsl != null
+                        && vertexMsl.contains(GiReceiverBindingAbi.VARYING)
+                        && fragmentMsl.contains("in." + GiReceiverBindingAbi.VARYING),
+                component + " generated MSL lost vertex→fragment component transport");
+        System.out.println("GI_G6_COMPONENT_GENERATED_MSL component=" + component
+                + " vertex_sha256=" + sha256(vertexMsl) + " fragment_sha256=" + sha256(fragmentMsl));
     }
 
     private static void testSparseSurfaceNormalization() {
@@ -128,17 +323,17 @@ public final class GiLiveReceiverSourceChainTests {
                         && count(fragment.source(),
                         "// " + GiLiveReceiverShaderPatcher.MARKER) == 1,
                 "G6 patch marker is missing or repeated");
-        require(count(vertex.source(), "textureLod(") == 12,
-                "G6 did not retain exactly four bounded vertex reads per cascade");
+        require(count(vertex.source(), "texelFetch(") == 12,
+                "G6 did not retain four statically bounded fetch sites per cascade");
         require(count(vertex.source(), "uvec2 sampleableBrickMasks[3];") == 1
                         && !fragment.source().contains("sampleableBrickMasks"),
                 "G6 exact-visible brick masks are missing or escaped into fragment source");
         for (String sampler : GiReceiverBindingAbi.samplerNames()) {
             require(count(vertex.source(), "uniform sampler3D " + sampler + ";") == 1
-                            && count(vertex.source(), sampler + ", metallumGiSampleUvw") == 3,
-                    "G6 vertex source lost three reads for " + sampler);
+                            && count(vertex.source(), "texelFetch(" + sampler + ",") == 3,
+                    "G6 vertex source lost three bounded fetch sites for " + sampler);
             require(!fragment.source().contains("sampler3D " + sampler)
-                            && !fragment.source().contains("textureLod(\n        " + sampler),
+                            && !fragment.source().contains("texelFetch(" + sampler + ","),
                     "G6 fragment source retained 3D receiver resource " + sampler);
         }
         for (int cascade = 0; cascade < 3; cascade++) {
@@ -161,6 +356,12 @@ public final class GiLiveReceiverSourceChainTests {
             String sampleable = "metallumGiFootprintSampleable" + cascade;
             String confidenceCoverage = "metallumGiConfidenceCoverage" + cascade;
             String surfaceCoverage = "metallumGiSurfaceCoverage" + cascade;
+            String knownSum = "metallumGiKnownSum" + cascade;
+            String irradiance = "metallumGiIrradiance" + cascade;
+            String faceIndex = "metallumGiFaceIndex" + cascade;
+            String packedPair = "metallumGiPackedPair" + cascade;
+            String tapWeight = "metallumGiTapWeight" + cascade;
+            String tapEnergy = "metallumGiTapEnergy" + cascade;
             String coverageValid = "metallumGiCoverageValid" + cascade;
             String sparseScale = "metallumGiSparseScale" + cascade;
             int footprintStart = cascadeBlock.indexOf("vec3 " + sampleCell + " =");
@@ -168,8 +369,9 @@ public final class GiLiveReceiverSourceChainTests {
             int exactOpenBrace = exactGate < 0 ? -1 : cascadeBlock.indexOf('{', exactGate);
             int exactCloseBrace = matchingBrace(cascadeBlock, exactOpenBrace);
             require(compact.contains("vec3 " + sampleCell + " = clamp( "
-                            + "metallumGiLocal" + cascade
-                            + " * 32.0, vec3(0.5), vec3(31.5));")
+                            + cascade + " == 0 ? metallumGiLocal" + cascade
+                            + " * 32.0 : floor(metallumGiLocal" + cascade
+                            + " * 32.0) + vec3(0.5), vec3(0.5), vec3(31.5));")
                             && compact.contains("uvec3 " + minCell
                             + " = uvec3(clamp(floor( " + sampleCell
                             + " - vec3(0.5)), vec3(0.0), vec3(31.0)));")
@@ -195,12 +397,20 @@ public final class GiLiveReceiverSourceChainTests {
                             && compact.contains("bool " + sampleable + " = true;")
                             && compact.contains(sampleable + " = " + sampleable + " && (" + word
                             + " & (1u << (" + brick + " & 31u))) != 0u;")
+                            && compact.contains("for (int metallumGiTapZ" + cascade
+                            + " = 0; metallumGiTapZ" + cascade + " < 2;")
+                            && compact.contains("for (int metallumGiTapY" + cascade
+                            + " = 0; metallumGiTapY" + cascade + " < 2;")
+                            && compact.contains("for (int metallumGiTapX" + cascade
+                            + " = 0; metallumGiTapX" + cascade + " < 2;")
                             && footprintStart >= 0 && exactGate > footprintStart
                             && exactCloseBrace > exactOpenBrace
                             && count(cascadeBlock.substring(
-                            exactOpenBrace, exactCloseBrace), "textureLod(") == 4,
+                            exactOpenBrace, exactCloseBrace), "texelFetch(") == 4
+                            && compact.contains("if (" + faceIndex + " < 2u)")
+                            && compact.contains("else if (" + faceIndex + " < 4u)"),
                     "G6 cascade " + cascade
-                            + " does not sampleable-gate its four reads by every trilinear-footprint brick");
+                            + " does not sampleable-gate its bounded 2x2x2 face-filter footprint");
             require(count(vertex.source(),
                             "receiverState.x & (1u << " + cascade + ")") == 1
                             && count(vertex.source(),
@@ -208,24 +418,32 @@ public final class GiLiveReceiverSourceChainTests {
                             && count(vertex.source(),
                             "metallumGiCascadeValid" + cascade) >= 3
                             && compact.contains("vec3 metallumGiSurfacePosition" + cascade
-                            + " = metallumGiWorldPosition - metallumGiFaceNormal"
+                            + " = metallumGiCameraRelativePosition - metallumGiFaceNormal"
                             + " * 0.0009765625;")
                             && compact.contains("vec2 " + confidenceCoverage
-                            + " = textureLod( " + GiReceiverBindingAbi.CONFIDENCE_SAMPLER
-                            + ", " + sampleCell.replace("Cell", "Uvw") + ", 0.0).rg;")
-                            && compact.contains("float " + surfaceCoverage + " = "
-                            + confidenceCoverage + ".g;")
+                            + " = texelFetch(" + GiReceiverBindingAbi.CONFIDENCE_SAMPLER
+                            + ", metallumGiAtlasCell" + cascade + ", 0).rg;")
+                            && compact.contains("uint metallumGiFaceMask" + cascade
+                            + " = uint(round(" + confidenceCoverage + ".g * 255.0));")
+                            && compact.contains("if ((metallumGiFaceMask" + cascade
+                            + " & (1u << " + faceIndex + ")) == 0u) continue;")
+                            && compact.contains("uvec4 metallumGiHalfWords" + cascade
+                            + " = uvec4(round(" + packedPair + " * 65535.0));")
+                            && compact.contains(irradiance + " += " + tapEnergy
+                            + " * " + tapWeight + ";")
+                            && compact.contains(surfaceCoverage + " += " + tapWeight + ";")
+                            && compact.contains(knownSum + " += " + confidenceCoverage
+                            + ".r * " + tapWeight + ";")
                             && compact.contains("bool " + coverageValid
                             + " = metallumGiFinite" + cascade + " && " + surfaceCoverage
-                            + " > 0.0 && " + surfaceCoverage + " <= 1.0;")
+                            + " > 0.0 && " + surfaceCoverage + " <= 1.00001;")
                             && compact.contains("float " + sparseScale + " = "
                             + coverageValid + " ? min(1.0 / " + surfaceCoverage
                             + ", 8.0) : 0.0;")
-                            && compact.contains("metallumGiShRedValue" + cascade
-                            + " *= " + sparseScale + ";")
+                            && compact.contains(irradiance + " *= " + sparseScale + ";")
                             && compact.contains("metallumGiKnownSupport" + cascade
-                            + " = " + coverageValid + " ? clamp(" + confidenceCoverage
-                            + ".r * " + sparseScale + ", 0.0, 1.0) : 0.0;")
+                            + " = " + coverageValid + " ? clamp(" + knownSum
+                            + " * " + sparseScale + ", 0.0, 1.0) : 0.0;")
                             && compact.contains("metallumGiCascadeValid" + cascade
                             + " = metallumGiKnownSupport" + cascade + " > 0.0;"),
                     "G6 cascade " + cascade + " is absent or structurally incomplete");
@@ -250,10 +468,40 @@ public final class GiLiveReceiverSourceChainTests {
                         && GiLiveReceiverShaderPatcher.combineCascadeSample(
                         8.0F, true, 2.0F, true, 1.0F, 1.0F) == 2.0F
                         && GiLiveReceiverShaderPatcher.combineCascadeSample(
-                        0.0F, false, 2.0F, true, 1.0F, 0.01F) == 2.0F
+                        0.0F, false, 2.0F, true, 1.0F, 0.01F) == 0.02F
                         && GiLiveReceiverShaderPatcher.combineCascadeSample(
                         8.0F, true, 2.0F, true, Float.NaN, 1.0F) == 8.0F,
                 "G6 reliability handoff can replace stable coarse light with an unknown near sample");
+
+        require(vertex.source().contains("// METALLUM_GI_COVERAGE_PREMULTIPLIED_V1")
+                        && vertex.source().contains("metallumGiCascadeFade2 * metallumGiKnownSupport2")
+                        && vertex.source().contains("mix(metallumGiBlended, metallumGiCascadeValue2")
+                        && !vertex.source().contains("metallumGiBlended = metallumGiCascadeValue2;")
+                        && !vertex.source().contains(": metallumGiCascadeValue0;")
+                        && !vertex.source().contains(": metallumGiCascadeValue1;"),
+                "G6 missing coarser/outer support bypasses spatial coverage fade");
+        require(GiLiveReceiverShaderPatcher.combineCascadeSample(0,false,8,true,0,1)==0
+                        && GiLiveReceiverShaderPatcher.combineCascadeSample(0,false,8,true,.5F,1)==4
+                        && GiLiveReceiverShaderPatcher.combineCascadeSample(0,false,8,true,1,1)==8
+                        && GiLiveReceiverShaderPatcher.combineCascadeSample(0,false,8,true,1,.25F)==2
+                        && GiLiveReceiverShaderPatcher.combineCascadeSample(0,false,8,true,1,0)==0
+                        && GiLiveReceiverShaderPatcher.combineCascadeSample(8,true,0,true,0,1)==8
+                        && GiLiveReceiverShaderPatcher.combineCascadeSample(8,true,0,false,1,1)==8,
+                "G6 field boundary must converge to existing far ambient without amplifying partial support");
+        float previous = -1;
+        for (int step=0; step<=1000; step++) {
+            float coverage=step/1000F;
+            float value=GiLiveReceiverShaderPatcher.combineCascadeSample(0,false,8,true,coverage,1);
+            require(value>=previous && value>=0 && value<=8,"G6 outer support ramp is non-monotone or amplifies energy");
+            previous=value;
+            float chain=GiLiveReceiverShaderPatcher.combineCascadeSample(value,true,2,true,coverage,.5F);
+            require(chain>=Math.min(value,2)-.000001F && chain<=Math.max(value,2)+.000001F,
+                    "G6 cascade transition exceeds the convex energy envelope");
+        }
+        String outerFadeCorrupted=vertex.source().replace(
+                "metallumGiCascadeFade2 * metallumGiKnownSupport2", "1.0 /* outer fade removed */");
+        require(!GiLiveReceiverShaderPatcher.patch(GiLiveReceiverShaderPatcher.Stage.VERTEX,outerFadeCorrupted).success(),
+                "G6 idempotent validator admits an unfaded outer-field hard edge");
 
         require(!fragment.source().contains("sampler3D")
                         && !fragment.source().contains("textureLod(")
@@ -355,12 +603,12 @@ public final class GiLiveReceiverSourceChainTests {
         int zeroOutput = source.indexOf(
                 GiReceiverBindingAbi.VARYING + " = vec4(0.0);"
         );
-        int firstSample = source.indexOf("textureLod(");
+        int firstFetch = source.indexOf("texelFetch(");
         require(carrierSafe >= 0 && contractReady > carrierSafe
                         && source.contains(
                         "metallumGiCarrierSafe && metallumGiPositionAxisCarrier")
                         && zeroOutput > contractReady
-                        && firstSample > contractReady
+                        && firstFetch > contractReady
                         && source.contains("if (metallumGiContractReady")
                         && source.contains("if (metallumGiBlendedValid)"),
                 "G6 unsafe carrier/contract path is not zero-output and fail-closed");
@@ -374,11 +622,100 @@ public final class GiLiveReceiverSourceChainTests {
                         && reflected.source().contains(
                         "metallumReflectionGiAxisEligible ? metallumReflectionFaceCode : 0u")
                         && reflected.source().contains(
-                        "vec3 metallumGiWorldPosition = metallumWorldPos;")
+                        "vec3 metallumGiCameraRelativePosition = metallumCameraBlockRel;")
                         && reflected.source().contains(
                         "metallumGiCarrierSafe && metallumGiPositionAxisCarrier")
-                        && count(reflected.source(), "textureLod(") == 12,
+                        && count(reflected.source(), "texelFetch(") == 12,
                 "G6 did not reuse reflection world/face truth without duplicating its camera ABI");
+    }
+
+    private static void testReceiverAbiMatchesNativeParams() throws IOException {
+        String gate = GiReceiverBindingAbi.PARAMS_BLOCK + ".receiverState.z == "
+                + GiLiveLayout.ABI_VERSION + "u;";
+        for (String input : new String[]{basicVertexSource(), reflectionVertexSource()}) {
+            GiLiveReceiverShaderPatcher.Result patched = GiLiveReceiverShaderPatcher.patch(
+                    GiLiveReceiverShaderPatcher.Stage.VERTEX, input);
+            require(patched.success() && count(patched.source(), gate) == 1,
+                    "G6 terrain rejects the ABI written by the native receiver params");
+            String stale = patched.source().replace(gate,
+                    GiReceiverBindingAbi.PARAMS_BLOCK + ".receiverState.z == "
+                            + (GiLiveLayout.ABI_VERSION - 1) + "u;");
+            require(!GiLiveReceiverShaderPatcher.patch(
+                            GiLiveReceiverShaderPatcher.Stage.VERTEX, stale).success(),
+                    "G6 idempotent validation admitted a stale receiver ABI gate");
+        }
+        String nativeSource = Files.readString(Path.of("src/main/native/gi/GiLive.swift"));
+        require(nativeSource.contains("private let metallumGiLiveAbiVersionV1: Int32 = "
+                        + GiLiveLayout.ABI_VERSION)
+                        && nativeSource.contains("raw.storeBytes(of: UInt32(metallumGiLiveAbiVersionV1),\n"
+                        + "                       toByteOffset: 104, as: UInt32.self)"),
+                "Swift must write the same ABI at the exact GLSL receiverState.z offset");
+    }
+
+    private static void testGeometryEditRetainsReceiverHistory() throws IOException {
+        String identity = workspaceSource(
+                "src/main/java/com/metallum/client/gi/semantic/GiSemanticFieldIdentityView.java");
+        String transportView = workspaceSource(
+                "src/main/java/com/metallum/client/gi/semantic/GiSemanticTransportFieldView.java");
+        String coordinator = workspaceSource(
+                "src/main/java/com/metallum/client/gi/live/GiLiveCoordinator.java");
+        String geometryObservation = slice(coordinator,
+                "private void observeGeometryChanges(", "static long changedGeometryCascadeMask(");
+        String geometryAck = slice(coordinator,
+                "private void acknowledgeFullyExactCascade(", "static boolean matchesAuthoritativeSourceIdentity(");
+        String nativeSource = workspaceSource("src/main/native/gi/GiLive.swift");
+        String nativeWriteParams = slice(nativeSource,
+                "private func writeParams(", "func bindVertex(");
+        String nativeEncode = slice(nativeSource,
+                "func encodeCascade(", "private func writeParams(");
+        require(identity.contains("long geometryMutationGeneration(int cascade);")
+                        && transportView.contains("geometryMutationGeneration(cascade)"),
+                "G6 cannot observe G2 geometry before the G3 source epoch catches up");
+        require(coordinator.contains("observeGeometryChanges(field)")
+                        && coordinator.indexOf("observeGeometryChanges(field)")
+                        < coordinator.indexOf("retirePendingBatch(stats, submitIndex)")
+                        && coordinator.contains("pendingGeometryDebtCascadeMask")
+                        && coordinator.contains("geometryDebtBrickMask(")
+                        && coordinator.contains("mergeGeometryDebtCascadeMask(")
+                        && coordinator.contains("geometryPlanSerials[cascade] = this.geometryDebtSerials[cascade]"),
+                "geometry debt must be detected before G6 BUSY returns and remain cascade-local");
+        require(geometryObservation.contains("this.geometryDebtSerials[cascade]++")
+                        && !geometryObservation.contains("this.resources.")
+                        && geometryAck.contains("geometryDebtReceiptMayClear(")
+                        && geometryAck.indexOf("geometryDebtReceiptMayClear(")
+                        < geometryAck.indexOf("acknowledgeLiveAffectedBrickMask("),
+                "geometry dirt must queue replay without hiding compatible history");
+        require(nativeWriteParams.contains(
+                        "carrierSafe ? receiverBrickMasks[cascade] & ~suppressed[cascade] : 0")
+                        && nativeEncode.contains(
+                        "exactBrickMasks[cascade] = retainedExact & ~header.reserved1")
+                        && nativeEncode.contains(
+                        "receiverBrickMasks[cascade] = preserving ? retainedReceiver : 0")
+                        && nativeEncode.contains("if preparing && !preserving && !scrolling"),
+                "dirty bricks must stay visible until overwritten on compatible grids and reset elsewhere");
+        String reductionGate = slice(coordinator,
+                "if (reductionPending) {", "if (!sourceEnvironmentIdentityReady(");
+        String nativeReduction = slice(nativeSource,
+                "func discardReceiverHistory(", "func invalidate(rawHeader:");
+        require(reductionGate.contains("stats.buildInFlight()")
+                        && reductionGate.contains("copyObservedLiveAffectedBrickMasks(")
+                        && reductionGate.contains("prepareReceiverReductionMasks(")
+                        && reductionGate.contains("? STATUS_RETAINED_HISTORY : STATUS_INPUT_NOT_READY")
+                        && coordinator.contains("this.receiverReductionMasks[cascade] = expandTransportHalo(affected)")
+                        && coordinator.contains("if (!scopeReductionToPhysicalGrid && shouldRetainPendingBasis(")
+                        && coordinator.contains("? this.receiverReductionMasks[cascade] : this.reducedSourceMasks[cascade]")
+                        && nativeWriteParams.contains("receiverBrickMasks[cascade] & ~suppressed[cascade]")
+                        && nativeReduction.contains("guard inFlightMask == 0")
+                        && nativeReduction.contains("receiverBrickMasks[cascade] &= ~mask")
+                        && nativeReduction.contains("retainedReceiverBrickMasks[cascade] &= ~mask"),
+                "a removed emitter must hide affected history across pending writes and handoff");
+        GiLiveReceiverShaderPatcher.Result patched = GiLiveReceiverShaderPatcher.patch(
+                GiLiveReceiverShaderPatcher.Stage.VERTEX, basicVertexSource());
+        require(patched.success()
+                        && patched.source().contains("sampleableBrickMasks[0]")
+                        && patched.source().contains("sampleableBrickMasks[1]")
+                        && patched.source().contains("sampleableBrickMasks[2]"),
+                "generated Metal receiver must continue to gate fetches with per-cascade masks");
     }
 
     private static void testSourceTickAndSteadyAllocationGuards() throws IOException {
@@ -473,6 +810,9 @@ public final class GiLiveReceiverSourceChainTests {
                         && advancedDedupe > giOffer
                         && visibilityDecision > advancedDedupe
                         && count(entityExtraction, "giCollector.offer(light);") == 1
+                        && entityExtraction.contains("if (GiDynamicSourceCollector.dynamicEmittersRequested()"
+                                + "\n                        && giCollector != null && light != null) {")
+                        && entityExtraction.substring(advancedDedupe).contains("collector.offer(light);")
                         && !cameraHeldExtraction.contains("GiDynamicSourceCollector")
                         && !cameraHeldExtraction.contains("giCollector")
                         && !mixin.contains(
@@ -499,6 +839,19 @@ public final class GiLiveReceiverSourceChainTests {
         String liveGpu = workspaceSource(
                 "src/main/java/com/metallum/client/gi/live/GiLiveGpuResources.java"
         );
+        String remapPreparation = slice(
+                liveGpu,
+                "public int encodeScrollRemap(",
+                "public int bindVertex("
+        );
+        require(liveGpu.contains("invalidPreparationState(prepareCascade,")
+                        && liveGpu.contains("return !prepareCascade && preparedCellGeneration != epochVersion;")
+                        && liveGpu.contains("boolean refresh = prepareCascade || this.semanticPacketGeneration != epochVersion;")
+                        && liveGpu.contains("packetState.refreshForTransport(")
+                        && remapPreparation.contains("packetState.beginScrollRemap(epoch.version());")
+                        && !remapPreparation.contains("field.copyCascade(")
+                        && !remapPreparation.contains("countCells("),
+                "G6 scroll remap copied semantic cells instead of deferring the packet to transport");
         String cascadePlan = slice(
                 liveGpu,
                 "public int planCascade(",
@@ -509,13 +862,40 @@ public final class GiLiveReceiverSourceChainTests {
                         && !cascadePlan.contains("final long sourceTick")
                         && !cascadePlan.contains("final GiLiveLayout.ResetKind resetKind"),
                 "G6 cascade refinement no longer latches its epoch source tick/reset kind");
+        String liveCoordinator = workspaceSource(
+                "src/main/java/com/metallum/client/gi/live/GiLiveCoordinator.java"
+        );
+        String authoritativePlan = slice(
+                liveCoordinator,
+                "private int prepareCascadePlan(",
+                "private void acknowledgeFullyExactCascade("
+        );
+        int planAdmission = authoritativePlan.indexOf("this.resources.planCascade(");
+        int planStatusCheck = authoritativePlan.indexOf(
+                "if (status != GiLiveLayout.STATUS_OK) {", planAdmission
+        );
+        int preparedMirrorReset = authoritativePlan.indexOf(
+                "this.cascadePreparation.markAcceptedPlan(cascade, retainPrepared);", planStatusCheck
+        );
+        require(planAdmission >= 0 && planStatusCheck > planAdmission
+                        && preparedMirrorReset > planStatusCheck
+                        && liveCoordinator.contains(
+                        "boolean prepare = this.cascadePreparation.requiresPreparation(cascade);"),
+                "G6 accepted cascade re-plan did not clear Java prepared state after native reset");
+        String nativePreparationSource = workspaceSource(
+                "src/main/native/gi/GiLive.swift"
+        );
+        String nativePlan = slice(
+                nativePreparationSource,
+                "private func applyCascadePlan(",
+                "func invalidate(rawHeader:"
+        );
+        require(nativePlan.contains("preparedMask &= ~bit"),
+                "native accepted cascade plan no longer resets its preparation bit");
         String statsQuery = slice(
                 liveGpu,
                 "private Stats queryStats()",
                 "@Override"
-        );
-        String liveCoordinator = workspaceSource(
-                "src/main/java/com/metallum/client/gi/live/GiLiveCoordinator.java"
         );
         String liveObserve = slice(
                 liveCoordinator,
@@ -532,7 +912,8 @@ public final class GiLiveReceiverSourceChainTests {
                         "this.direct.observedLiveEnvironmentDigest()")
                         && liveObserve.contains(
                         "if (!sourceEnvironmentIdentityReady(environmentDigest))")
-                        && liveObserve.indexOf("int retirementStatus = retirePendingBatch(stats);")
+                        && liveObserve.indexOf(
+                        "int retirementStatus = retirePendingBatch(stats, submitIndex);")
                         < liveObserve.indexOf(
                         "if (!sourceEnvironmentIdentityReady(environmentDigest))")
                         && liveObserve.contains(
@@ -541,7 +922,7 @@ public final class GiLiveReceiverSourceChainTests {
                 "G6 observation is no longer keyed to G3's admitted environment identity");
         String observationRotation = slice(
                 liveObserve,
-                "boolean changed = observationChanged(",
+                "boolean changed = reductionPending || observationChanged(",
                 "long dynamicEpoch = dynamic.epoch().sourceEpoch();"
         );
         int acceptedWriteGate = observationRotation.indexOf(
@@ -576,7 +957,7 @@ public final class GiLiveReceiverSourceChainTests {
                         && liveObserve.contains(
                         "GiDirectSourceCoordinator.LiveSource available = staticHealthy")
                         && liveObserve.contains(
-                        "if (!sourceMatchesObservation(field, available, dynamic))")
+                        "available != null && sourceMatchesObservation(field, available, dynamic)")
                         && liveCoordinator.contains(
                         "beginLatencyPending(observedUpdateClass, affectedSubmitIndex, "
                                 + "publicationSubmitIndex);")
@@ -625,48 +1006,23 @@ public final class GiLiveReceiverSourceChainTests {
                         "boolean retainedFullResetRoot = shouldRetainOpenFullResetChild(")
                         < observedUpdateBody.indexOf("this.fullResetRootOpen = true;"),
                 "deferred FULL_RESET can be dropped by child retention or fail to open its root");
-        int planningLoop = liveObserve.indexOf("do {");
-        int planCascade = liveObserve.indexOf(
-                "if (!prepareNextCascadePlan(", planningLoop
-        );
-        int continuePlanning = liveObserve.indexOf(
-                "shouldContinueAuthoritativePlanning(", planCascade
-        );
-        int finalPlanStats = liveObserve.indexOf(
-                "stats = this.resources.stats();", continuePlanning
-        );
-        int finalPlanReceipt = liveObserve.indexOf(
-                "observeCompletion(stats, submitIndex);", finalPlanStats
-        );
-        int unavailableReturn = liveObserve.indexOf(
-                "if (authoritativeSourceUnavailable && this.scheduler.pendingCount() == 0) {",
-                finalPlanReceipt
-        );
-        require(planningLoop >= 0 && planCascade > planningLoop
-                        && continuePlanning > planCascade
-                        && finalPlanStats > continuePlanning
-                        && finalPlanReceipt > finalPlanStats
-                        && liveObserve.contains(
-                        "boolean authoritativeSourceUnavailable = false;")
-                        && liveObserve.contains(
-                        "boolean authoritativePlanAvailable = hasAnyAuthoritativePlan();")
-                        && liveObserve.indexOf(
-                        "authoritativeSourceUnavailable = true;", planCascade
-                ) > planCascade
-                        && liveObserve.indexOf(
-                        "authoritativePlanAvailable = true;", planCascade
-                ) > planCascade
-                        && unavailableReturn > finalPlanReceipt
-                        && liveObserve.contains(
-                        "shouldContinueAuthoritativePlanning(\n"
-                                + "                this.scheduler.pendingCount(), "
-                                + "this.nextCascadeToEnqueue")
-                        && liveObserve.indexOf(
-                        "return unavailableAuthoritativeSourceStatus(", unavailableReturn
-                ) > unavailableReturn
-                        && liveObserve.contains(
-                        "allCascadesHaveSampleableReceiverHistory(stats.receiverVisibleMask())"),
-                "G6 zero-required cascade planning can starve far or miss final near readiness");
+        String planning = slice(liveObserve,
+                "int firstUnplanned = GiLiveLayout.CASCADE_COUNT;",
+                "// Authoritative plan refinement");
+        require(planning.contains("cascade < GiLiveLayout.CASCADE_COUNT")
+                        && planning.contains("if (this.authoritativeMask[cascade]) continue;")
+                        && planning.contains("int planStatus = prepareCascadePlan(")
+                        && planning.contains("if (!this.preserveExact) break;")
+                        && planning.contains("enqueueCascade(cascade);"),
+                "each compatible cascade must be planned when its own direct source is available");
+        String planningReceipt = slice(liveObserve,
+                "// Authoritative plan refinement", "int count = this.scheduler.drainTo(");
+        int readyReceipt = planningReceipt.indexOf("observeCompletion(stats, submitIndex);");
+        require(readyReceipt >= 0
+                        && readyReceipt < planningReceipt.indexOf("return unavailableAuthoritativeSourceStatus(")
+                        && planningReceipt.contains("hasAnyAuthoritativePlan(), stats.receiverVisibleMask()")
+                        && liveObserve.contains("hasSampleableReceiverHistory(stats.receiverVisibleMask())"),
+                "G6 must publish final readiness and keep proven history across a missing source");
         int immediateRemap = liveObserve.indexOf(
                 "this.resources.encodeScrollRemap("
         );
@@ -681,18 +1037,11 @@ public final class GiLiveReceiverSourceChainTests {
                 "public int encodeScrollRemap(",
                 "/** Binds the atlas and exact per-slot receiver packet"
         );
-        require(immediateRemap >= 0 && immediateRemap < firstSourceQuery
-                        && liveObserve.contains("shouldEncodeProvisionalNearScrollRemap(")
-                        && liveObserve.indexOf(
-                        "shouldDeferAuthoritativeScrollHandoffUntilNearSource(",
-                        firstSourceQuery
-                ) > firstSourceQuery
-                        && liveObserve.indexOf(
-                        "installAuthoritativeEpoch(", firstSourceQuery
-                ) > liveObserve.indexOf(
-                        "shouldDeferAuthoritativeScrollHandoffUntilNearSource(",
-                        firstSourceQuery
-                )
+        require(firstSourceQuery >= 0 && immediateRemap > firstSourceQuery
+                        && liveObserve.contains("if (!compatibleSource && shouldEncodeProvisionalNearScrollRemap(")
+                        && liveObserve.indexOf("installAuthoritativeEpoch(", firstSourceQuery)
+                                > firstSourceQuery
+                        && liveCoordinator.contains("canReuseCompletedScrollRemapBasis(")
                         && count(liveObserve, "provisionalReceiverHistoryCanBind(") == 2
                         && liveObserve.contains("this.completion.admit(\n                    0, 0, true, 0L")
                         && liveObserve.contains("advanceReceiverOrigin(epoch, 0);")
@@ -707,18 +1056,20 @@ public final class GiLiveReceiverSourceChainTests {
                         && liveCoordinator.contains("EpochTransition.AUTHORITATIVE_REBASE")
                         && liveCoordinator.contains(
                         "this.handoffRetainedMasks[cascade] = this.exactMasks[cascade];")
-                        && remapAdmission.contains("field.copyCascade(cascade, cellPacket)")
+                        && !remapAdmission.contains("field.copyCascade(")
+                        && !remapAdmission.contains("countCells(")
+                        && remapAdmission.contains("packetState.beginScrollRemap(epoch.version());")
                         && remapAdmission.contains("flags, 0, 0L, requiredMask")
                         && !remapAdmission.contains("LiveSource")
                         && !remapAdmission.contains("awaitReady(")
                         && !remapAdmission.contains("Arena.allocate"),
-                "G6 waits for G3 before remapping compatible near coverage or rebases it unsafely");
+                "G6 must reuse a proven source immediately and remap near history when it is unavailable");
         String completionPublication = slice(
                 liveCoordinator,
                 "private void observeCompletion(",
                 "private void publishFinalTelemetry("
         );
-        String nativeSource = workspaceSource("src/main/native/MetallumNative.swift");
+        String nativeSource = workspaceSource("src/main/native/gi/GiLive.swift");
         String nativeWriteParams = slice(
                 nativeSource, "private func writeParams(", "func bindVertex("
         );
@@ -745,7 +1096,7 @@ public final class GiLiveReceiverSourceChainTests {
                         && liveCoordinator.contains(
                         "METALLUM_BENCHMARK EVENT=GI_G6_LATENCY_SAMPLE")
                         && nativeWriteParams.contains(
-                        "let sampleable = carrierSafe ? receiverBrickMasks[cascade] : 0")
+                        "carrierSafe ? receiverBrickMasks[cascade] & ~suppressed[cascade] : 0")
                         && nativeWriteParams.contains(
                         "if sampleable != 0 { visibleMask |= UInt32(1) << UInt32(cascade) }")
                         && nativeLiveEncode.contains(
@@ -762,6 +1113,9 @@ public final class GiLiveReceiverSourceChainTests {
                         "params.requiredMask & (1ul << destinationBrick)")
                         && nativeLiveEncode.contains(
                         "let remapOnly = preparing && preserving && scrolling")
+                        && nativeLiveEncode.contains(
+                        "let stageSemanticCells = !remapOnly && (preparing")
+                        && nativeLiveEncode.contains("if preparing && !remapOnly {")
                         && nativeLiveEncode.contains(
                         "let source = remapOnly ? nil : direct.liveTransportSnapshot(")
                         && nativeLiveEncode.contains("if let source {")
@@ -790,7 +1144,9 @@ public final class GiLiveReceiverSourceChainTests {
         require(metalDevice.contains("GiLiveCoordinator.STATUS_RETAINED_HISTORY")
                         && metalDevice.contains(
                         "this.giLiveFrameCompatible = liveStatus\n"
-                                + "                                        != GiLiveCoordinator.STATUS_INPUT_NOT_READY;"),
+                                + "                                        != GiLiveCoordinator.STATUS_INPUT_NOT_READY\n"
+                                + "                                        && liveStatus\n"
+                                + "                                        != GiLiveCoordinator.STATUS_RECOVERY_COOLDOWN;"),
                 "G6 did not distinguish retained history from structurally unsafe input");
         String g6Admission = slice(
                 metalDevice,
@@ -831,6 +1187,20 @@ public final class GiLiveReceiverSourceChainTests {
     }
 
     private static void testTerminalFailClosedPublicationGuards() throws IOException {
+        String layout = workspaceSource(
+                "src/main/java/com/metallum/client/gi/live/GiLiveLayout.java"
+        );
+        String nativeSource = workspaceSource("src/main/native/gi/GiLive.swift");
+        require(layout.contains("ABI_VERSION = " + GiLiveLayout.ABI_VERSION)
+                        && layout.contains("STATS_BYTES = 232")
+                        && nativeSource.contains("metallumGiLiveAbiVersionV1: Int32 = "
+                        + GiLiveLayout.ABI_VERSION)
+                        && nativeSource.contains("metallumGiLiveStatsBytesV1 = 232")
+                        && nativeSource.contains("MTLCommandBufferError.Code.timeout.rawValue")
+                        && nativeSource.contains("MTLCommandBufferError.Code.outOfMemory.rawValue")
+                        && nativeSource.contains("error.domain, error.code, completed.status.rawValue")
+                        && nativeSource.contains("lastFailureRecoveryKind"),
+                "G6 native completion error ABI no longer preserves typed Metal failure evidence");
         String completionTracker = workspaceSource(
                 "src/main/java/com/metallum/client/gi/live/GiLiveCompletionTracker.java"
         );
@@ -854,9 +1224,10 @@ public final class GiLiveReceiverSourceChainTests {
                 coordinator, "private int retirePendingBatch(",
                 "private void failClosedPreparedBatch("
         );
-        int retirementCall = observe.indexOf("int retirementStatus = retirePendingBatch(stats);");
+        int retirementCall = observe.indexOf(
+                "int retirementStatus = retirePendingBatch(stats, submitIndex);");
         int terminalReturn = observe.indexOf("return retirementStatus;", retirementCall);
-        int observation = observe.indexOf("boolean changed = observationChanged(");
+        int observation = observe.indexOf("boolean changed = reductionPending || observationChanged(");
         int exactCompletion = retirement.indexOf(
                 "this.exactMasks[cascade] |= this.completion.batchMask();");
         int cumulativeAck = retirement.indexOf(
@@ -864,6 +1235,9 @@ public final class GiLiveReceiverSourceChainTests {
         int acceptedClear = retirement.indexOf(
                 "this.completion.clearAccepted();", cumulativeAck);
         require(coordinator.contains("STATUS_ASYNC_COMPLETION_FAILED = -11")
+                        && coordinator.contains("STATUS_RECOVERY_COOLDOWN = -12")
+                        && coordinator.contains("this.recoveryPolicy.schedule(submitIndex)")
+                        && coordinator.contains("ERROR_RECOVERY_NONE")
                         && retirementCall >= 0 && terminalReturn > retirementCall
                         && observe.substring(retirementCall, terminalReturn).contains(
                         "publishFinalTelemetry(this.resources.stats());")
@@ -877,13 +1251,15 @@ public final class GiLiveReceiverSourceChainTests {
                         && retirement.contains("this.scheduler.retryBatch(")
                         && retirement.contains("retryWouldRepeatScrollRemap")
                         && retirement.contains("retryWouldRepeatNonIdempotentScroll(")
+                        && retirement.contains("this.recoveryPolicy.observeFailedBatch()")
+                        && retirement.contains("this.recoveryPolicy.observeSuccessfulBatch()")
                         && retirement.contains("this.completion.recordFailure()")
                         && retirement.contains("STATUS_ASYNC_COMPLETION_FAILED")
                         && exactCompletion >= 0 && cumulativeAck > exactCompletion
                         && acceptedClear > cumulativeAck
                         && !retirement.contains("awaitReady(")
                         && !retirement.contains("Arena.allocate"),
-                "G6 accepted completion does not retry twice then propagate terminal -11");
+                "G6 completion lost typed transient recovery or terminal receipt checks");
 
         String cumulativeAckBody = slice(
                 coordinator,
@@ -956,9 +1332,11 @@ public final class GiLiveReceiverSourceChainTests {
         require(liveStatusPath.contains(
                         "GiLiveRuntime.reportInvalid(\n"
                                 + "                                        \"native G6 status \" + liveStatus")
-                        && !liveStatusPath.contains(
-                        "liveStatus == GiLiveCoordinator.STATUS_ASYNC_COMPLETION_FAILED"),
-                "G6 terminal completion status no longer reaches the existing INVALID path");
+                        && liveStatusPath.contains(
+                        "liveStatus == GiLiveCoordinator.STATUS_RECOVERY_COOLDOWN")
+                        && liveStatusPath.contains(
+                        "!= GiLiveCoordinator.STATUS_RECOVERY_COOLDOWN"),
+                "G6 typed transient failures must cool down and keep terminal errors fail-closed");
         String directSourcePath = slice(
                 metalDevice,
                 "// G4 latches one frozen G3 generation.",
@@ -1062,11 +1440,15 @@ public final class GiLiveReceiverSourceChainTests {
                 validateGeneratedMsl(
                         specialization + "/" + variant.getKey(), vertexMsl, fragmentMsl
                 );
+                exportExistingMsl("terrain-gameplay-" + specialization + "-" + variant.getKey(),
+                        "vertex", vertexMsl);
+                exportExistingMsl("terrain-gameplay-" + specialization + "-" + variant.getKey(),
+                        "fragment", fragmentMsl);
                 if (!negativeValidatorChecked) {
                     String missingRead = replaceFirstExactly(
                             vertexMsl,
-                            GiReceiverBindingAbi.SH_RED_SAMPLER + ".sample(",
-                            GiReceiverBindingAbi.SH_RED_SAMPLER + ".removedSample("
+                            GiReceiverBindingAbi.SH_RED_SAMPLER + ".read(",
+                            GiReceiverBindingAbi.SH_RED_SAMPLER + ".removedRead("
                     );
                     expectIllegalState(() -> GiReceiverBindingAbi.validateMsl(
                             missingRead, fragmentMsl, true, 3
@@ -1122,6 +1504,8 @@ public final class GiLiveReceiverSourceChainTests {
         validateGeneratedMsl(
                 "FULL/reflection-solid", reflectionVertexMsl, reflectionFragmentMsl
         );
+        exportExistingMsl("terrain-gameplay-FULL-reflection-coexistence-solid", "vertex", reflectionVertexMsl);
+        exportExistingMsl("terrain-gameplay-FULL-reflection-coexistence-solid", "fragment", reflectionFragmentMsl);
         require(reflectionVertexMsl.contains("metallumReflectionRadiance")
                         && !reflectionFragmentMsl.contains(
                         "texture3d<float> " + GiReceiverBindingAbi.SH_RED_SAMPLER),
@@ -1140,7 +1524,7 @@ public final class GiLiveReceiverSourceChainTests {
         int[] slots = GiReceiverBindingAbi.textureSlots();
         for (int index = 0; index < slots.length; index++) {
             String sampler = GiReceiverBindingAbi.samplerNames().get(index);
-            require(count(vertexMsl, sampler + ".sample(") == 3
+            require(count(vertexMsl, sampler + ".read(") == 3
                             && count(vertexMsl,
                             "[[texture(" + slots[index] + ")]]") == 1
                             && count(vertexMsl,
@@ -1148,7 +1532,8 @@ public final class GiLiveReceiverSourceChainTests {
                     flavor + " generated MSL lost three vertex reads/bindings for " + sampler);
             require(!fragmentMsl.contains("texture3d<float> " + sampler)
                             && !fragmentMsl.contains("sampler " + sampler + "Smplr")
-                            && !fragmentMsl.contains(sampler + ".sample("),
+                            && !fragmentMsl.contains(sampler + ".sample(")
+                            && !fragmentMsl.contains(sampler + ".read("),
                     flavor + " generated fragment MSL retained receiver " + sampler);
         }
         require(!fragmentMsl.contains("texture3d<")
@@ -1218,6 +1603,23 @@ public final class GiLiveReceiverSourceChainTests {
                     return albedo * diffuse * 0.31830988618;
                 }
                 """;
+    }
+
+    /** Opt-in test-only export of the exact already-compiled, validated MSL strings. */
+    private static void exportExistingMsl(final String label, final String stage,
+                                          final String msl) throws Exception {
+        if (!"1".equals(System.getenv("METALLUM_GI_LIVE_MSL_EXPORT"))) return;
+        require(label.matches("[A-Za-z0-9_-]+")
+                        && (stage.equals("vertex") || stage.equals("fragment")),
+                "invalid test MSL export label");
+        Path directory = Path.of("build/gi-live-receiver-smoke");
+        Files.createDirectories(directory);
+        String stem = label + "." + stage;
+        Files.writeString(directory.resolve(stem + ".metal"), msl, StandardCharsets.UTF_8);
+        String receipt = "{\"status\":\"EXISTING_COMPILED_MSL_EXPORTED_NOT_METAL_VALIDATED\","
+                + "\"label\":\"" + label + "\",\"stage\":\"" + stage
+                + "\",\"gi_enabled\":true,\"sha256\":\"" + sha256(msl) + "\"}\n";
+        Files.writeString(directory.resolve(stem + ".json"), receipt, StandardCharsets.UTF_8);
     }
 
     private static String compileToMsl(

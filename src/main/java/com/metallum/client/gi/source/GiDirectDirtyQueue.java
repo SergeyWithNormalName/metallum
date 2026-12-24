@@ -192,15 +192,24 @@ public final class GiDirectDirtyQueue {
 
     /** Writes the deterministic next batch into caller-owned storage and returns its actual count. */
     public int drainTo(final GiDirectSourceEpoch expected, final long tick, final int[] destination) {
+        return drainTo(expected, tick, destination, false);
+    }
+
+    int drainTo(final GiDirectSourceEpoch expected, final long tick, final int[] destination,
+                final boolean nearReplayPending) {
         Objects.requireNonNull(destination, "destination");
         advanceTick(tick);
         if (this.epoch == null || !this.epoch.equals(expected)) {
             return 0;
         }
         int limit = Math.min(GiDirectSourceLayout.MAX_DRAIN_PER_FRAME, destination.length);
+        // Keep the first quarter in normal age order. During live near-field
+        // recovery an aged outer backlog must not monopolize entire batches.
+        // Unused near slots still drain the oldest queued work.
+        int unrestricted = nearReplayPending ? Math.ceilDiv(limit, 4) : limit;
         int count = 0;
         for (; count < limit; count++) {
-            int selected = selectNext(tick);
+            int selected = selectNext(tick, count >= unrestricted);
             if (selected < 0) {
                 break;
             }
@@ -292,11 +301,29 @@ public final class GiDirectDirtyQueue {
     int pendingCount() { return this.pendingCount; }
     int inFlightCount() { return this.inFlightCount; }
     int ownedCount() { return Math.addExact(this.pendingCount, this.inFlightCount); }
+
+    /** Number of queued or accepted bricks in one cascade, for sequencing a full replay. */
+    int outstandingInCascade(final int cascade) {
+        if (cascade < 0 || cascade >= GiDirectSourceLayout.CASCADE_COUNT) {
+            throw new IllegalArgumentException("G3 cascade is outside the fixed field");
+        }
+        int start = cascade * GiDirectSourceLayout.BRICKS_PER_CASCADE;
+        int end = start + GiDirectSourceLayout.BRICKS_PER_CASCADE;
+        int count = 0;
+        for (int brick = start; brick < end; brick++) {
+            Pending entry = this.pending[brick];
+            if (entry.queued || entry.inFlight) count++;
+        }
+        return count;
+    }
     long fullVolumeRebuildCount() { return this.fullVolumeRebuilds; }
 
-    private int selectNext(final long tick) {
+    private int selectNext(final long tick, final boolean preferNear) {
         int selected = -1;
         for (int brick = 0; brick < this.pending.length; brick++) {
+            if (preferNear && brick == GiDirectSourceLayout.BRICKS_PER_CASCADE && selected >= 0) {
+                break;
+            }
             Pending candidate = this.pending[brick];
             if (!candidate.queued) {
                 continue;
@@ -334,7 +361,7 @@ public final class GiDirectDirtyQueue {
         }
         // A newly changed C0 brick is the only source for block-scale field correctness.
         // Do not let an older C1/C2 catch-up backlog leave it sampling the initial UNKNOWN field;
-        // once an outer brick reaches STARVATION_TICKS the age rule below wins unchanged.
+        // in unrestricted slots the age rule below wins once a brick reaches STARVATION_TICKS.
         if (!leftStarved) {
             int leftCascade = GiDirectSourceLayout.cascadeForBrickId(leftBrick);
             int rightCascade = GiDirectSourceLayout.cascadeForBrickId(rightBrick);

@@ -17,8 +17,8 @@ public final class GiSemanticDirectFieldView implements GiSemanticFieldIdentityV
     public static final int BRICKS_PER_CASCADE = BRICKS_PER_AXIS * BRICKS_PER_AXIS * BRICKS_PER_AXIS;
     public static final int BRICK_COUNT = GiFieldLayout.CASCADE_COUNT * BRICKS_PER_CASCADE;
     public static final int CELLS_PER_BRICK = BRICK_EDGE * BRICK_EDGE * BRICK_EDGE;
-    /** half4 emission RGB/intensity, one G2 validity byte, seven reserved zero bytes. */
-    public static final int CELL_BYTES = 16;
+    /** G3 ABI 4: half4 emission RGB/intensity, validity, six accepted face weights, emission escape mask, and sixteen fine occupancy words. */
+    public static final int CELL_BYTES = 80;
     static final ValueLayout.OfShort LE_SHORT = ValueLayout.JAVA_SHORT.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private final GiSemanticFieldAssembler assembler;
@@ -34,6 +34,20 @@ public final class GiSemanticDirectFieldView implements GiSemanticFieldIdentityV
     public int originComponent(final int index) { return this.assembler.originComponent(index); }
     public long brickContentStamp(final int brickId) {
         return this.assembler.directBrickContentStamp(brickId);
+    }
+    /** Geometry/occlusion inputs only; excludes albedo, emission and accepted face-weight edits. */
+    public long brickGeometryStamp(final int brickId) {
+        return this.assembler.directBrickGeometryStamp(brickId);
+    }
+
+    @Override
+    public long geometryMutationGeneration(final int cascade) {
+        return this.assembler.geometryMutationGeneration(cascade);
+    }
+
+    public void copyFineSourceCell(final int cascade, final int worldX, final int worldY, final int worldZ,
+                                   final MemorySegment destination, final long offset) {
+        this.assembler.copyFineSourceCell(cascade, worldX, worldY, worldZ, destination, offset);
     }
 
     public long copyBrick(

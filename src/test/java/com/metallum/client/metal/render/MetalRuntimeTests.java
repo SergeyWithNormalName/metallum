@@ -1,5 +1,7 @@
 package com.metallum.client.metal.render;
 
+import com.metallum.client.compat.sodium.SodiumIndexedIndirectBatcher;
+
 import com.metallum.client.renderer.DisplayOutputMode;
 import com.metallum.client.renderer.RenderContractMode;
 import com.metallum.client.renderer.RendererGenerationPlanner;
@@ -12,6 +14,8 @@ import com.metallum.client.hdr.SceneLinearClearColor;
 import com.metallum.client.lighting.AdvancedLightingRuntime;
 import com.metallum.client.lighting.AdvancedLight;
 import com.metallum.client.lighting.LightSourceKind;
+import com.metallum.client.lighting.MinecraftLightPolicy;
+import com.metallum.client.lighting.SurfaceMaterialPolicy;
 import com.metallum.client.lighting.ShadowEmitterFootprint;
 import com.metallum.client.renderer.AdvancedLightingLayout;
 import com.metallum.client.renderer.LightingModel;
@@ -62,7 +66,107 @@ public final class MetalRuntimeTests {
     private MetalRuntimeTests() {
     }
 
+    private static void testLavaLightResponse() {
+        AdvancedLight fluid = new AdvancedLight(1, 1, LightSourceKind.BLOCK,
+                0, 32, 0, 18, 1, 0.08f, 0.004f, 100, 240, true);
+        AdvancedLight fire = new AdvancedLight(2, 1, LightSourceKind.BLOCK,
+                0, 32, 0, 12.75f, 1, 0.08f, 0.004f, 3.15f, 240);
+        AdvancedLight custom = new AdvancedLight(3, 1, LightSourceKind.BLOCK,
+                0, 32, 0, 18, 1, 1, 1, 100, 240, true);
+        require(MinecraftLightPolicy.isLavaEmitter(fluid)
+                        && !MinecraftLightPolicy.isLavaEmitter(fire)
+                        && !MinecraftLightPolicy.isLavaEmitter(custom),
+                "Only lava should receive the fluid light curve");
+        require(AdvancedLightingGpuResources.directRadius(18, true, true) == 14
+                        && AdvancedLightingGpuResources.directRadius(12, true, true) == 12
+                        && AdvancedLightingGpuResources.directRadius(18, true, false) == 18
+                        && AdvancedLightingGpuResources.directRadius(18, false, true) == 18,
+                "Only oversized Nether lava sources should lose range");
+        for (boolean nether : new boolean[]{false, true}) {
+            require(AdvancedLightingGpuResources.lavaIntensity(3.15f, nether) == 3.15f,
+                    "A single lava cell must retain its intensity");
+            float previous = 0;
+            for (int i = 1; i <= 512; i++) {
+                float value = AdvancedLightingGpuResources.lavaIntensity(i, nether);
+                require(value > previous && value <= i && value < 28, "Invalid dense lava roll-off");
+                previous = value;
+            }
+        }
+        require(AdvancedLightingGpuResources.lavaIntensity(100, false)
+                        > AdvancedLightingGpuResources.lavaIntensity(100, true),
+                "Ordinary caves should retain stronger localized lava light");
+    }
+
+    private static void testHalfDiffuseDynamicLightTail() {
+        int stride = LocalVoxelShadowLayout.PROXY_SLOT_BYTES;
+        int base = LocalVoxelShadowLayout.PROXY_PACKET_BYTES;
+        int tailBytes = LocalVoxelShadowLayout.HALF_DIFFUSE_PROXY_BYTES;
+        int max = LocalVoxelShadowLayout.HALF_DIFFUSE_PROXY_MAX_LIGHTS;
+        long frame = 0x123456778899aabbL;
+        ByteBuffer ring = ByteBuffer.allocate(stride * 3).order(ByteOrder.nativeOrder());
+        int following = 0xfedcba98;
+        ring.putInt(stride * 2, following);
+        ByteBuffer tail = ring.slice(stride + base, tailBytes).order(ByteOrder.nativeOrder());
+        FrameState.CameraPosition camera = new FrameState.CameraPosition(12.0, 64.0, -16.0);
+        require(HalfDiffuseDynamicLights.pack(tail, frame, List.of(), camera) == 0
+                        && tail.getInt(0) == LocalVoxelShadowLayout.HALF_DIFFUSE_PROXY_MAGIC
+                        && tail.getInt(4) == 0 && tail.getInt(8) == 0
+                        && tail.getInt(12) == (int) frame && tail.getInt(16) == (int) (frame >>> 32),
+                "empty half diffuse record and frame stamp");
+
+        List<AdvancedLight> mixed = List.of(
+                new AdvancedLight(1, 1, LightSourceKind.BLOCK, 12, 64, -16, 4, 1, 1, 1, 1, 1),
+                new AdvancedLight(2, 1, LightSourceKind.ENTITY, 41, 64, -16, 4, 1, 1, 1, 1, 1),
+                new AdvancedLight(3, 1, LightSourceKind.ENTITY, 40.5, 64, -16, 4, 1, 1, 1, 1, 1),
+                new AdvancedLight(4, 1, LightSourceKind.ENTITY, 13, 64, -16, 4, 1, 1, 1, 1, 1));
+        require(HalfDiffuseDynamicLights.pack(tail, frame + 1, mixed, camera) == 2
+                        && tail.getInt(4) == mixed.size() && tail.getInt(8) == 2
+                        && tail.getInt(20) == 2 && tail.getInt(24) == 3,
+                "half diffuse record keeps sorted in-range upload indices");
+
+        List<AdvancedLight> overflow = new ArrayList<>();
+        for (int i = 0; i <= max; i++) {
+            overflow.add(new AdvancedLight(i + 1L, 1, LightSourceKind.ENTITY,
+                    12, 64, -16, 4, 1, 1, 1, 1, 1));
+        }
+        int end = (LocalVoxelShadowLayout.HALF_DIFFUSE_PROXY_HEADER_WORDS + max) * Integer.BYTES;
+        tail.putInt(end, following);
+        require(HalfDiffuseDynamicLights.pack(tail, frame + 2, overflow, camera) == max + 1
+                        && tail.getInt(8) == max + 1 && tail.getInt(end - 4) == max - 1
+                        && tail.getInt(end) == following && ring.getInt(stride * 2) == following,
+                "half diffuse overflow neither wraps the count nor overwrites another slot");
+    }
+
+    private static void testPreflightArchiveRetention() {
+        try {
+            var dir = java.nio.file.Files.createTempDirectory("macluma-pso-");
+            var archives = new ArrayList<java.nio.file.Path>();
+            for (int i = 0; i < 10; i++) {
+                var file = dir.resolve("pso-v2-arm64-Test-" + "%064x".formatted(i) + "-AppleM1Pro-123-27.2.0.metallib");
+                java.nio.file.Files.createFile(file);
+                java.nio.file.Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(1000L * i));
+                archives.add(file);
+            }
+            var foreign = java.nio.file.Files.createFile(dir.resolve("pso-v2-arm64-unrelated.metallib"));
+            SodiumNativePreflight.trimArchives(dir, "f".repeat(64));
+            require(archives.stream().allMatch(java.nio.file.Files::exists), "missing active archive removed backups");
+            SodiumNativePreflight.trimArchives(dir, "0".repeat(64));
+            for (int i = 0; i < archives.size(); i++) {
+                require(java.nio.file.Files.exists(archives.get(i)) == (i == 0 || i >= 3), "wrong rollback archive retained");
+                java.nio.file.Files.deleteIfExists(archives.get(i));
+            }
+            java.nio.file.Files.delete(foreign);
+            java.nio.file.Files.delete(dir);
+        } catch (java.io.IOException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
     public static void main(final String[] args) {
+        testPreflightArchiveRetention();
+        SourcePresentationAdmissionTests.main(args);
+        DistantHorizonsLightingTests.run();
+        testLavaLightResponse();
         testDestructionQueueDefersReentrantAdds();
         testDestructionQueueToleratesReentrantRotation();
         testDestructionQueueSpreadsBurst();
@@ -79,7 +183,10 @@ public final class MetalRuntimeTests {
         testEdrRefreshThrottle();
         testWaterMaterialClockIsMonotonic();
         testGpuTimingDetailGate();
+        testDynamicShadowShapeTableStaging();
+        testLocalShadowLightReuse();
         testLocalShadowResidentAtlasContracts();
+        testHalfDiffuseDynamicLightTail();
         testJavaWorkloadTelemetryGateAndReset();
         testJavaWorkloadTelemetryDoesNotInferMappedWrites();
         testGpuTimingStageAbi();
@@ -101,6 +208,7 @@ public final class MetalRuntimeTests {
         testVoxelDebugChecksumScheduling();
         testAdvancedLightingPerSubmitLatch();
         testMojangLogoFp16BlendCompatibility();
+        testSignedMetalLinesCoverageContract();
         testHdrSceneColorRouting();
         testL2GenerationResourceRouting();
         testL2AtomicMaterialFallback();
@@ -131,6 +239,65 @@ public final class MetalRuntimeTests {
                         == (MetalCompiledRenderPipeline.STAGE_FRAGMENT
                         | MetalCompiledRenderPipeline.STAGE_VERTEX),
                 "vertex field consumers must bind current camera params to both stages");
+    }
+
+    private static void testDynamicShadowShapeTableStaging() {
+        var staging = new DynamicVoxelShadowGpuResources.ShapeTableStaging();
+        int limit = com.metallum.client.voxel.VoxelShapeRegistry.MAX_GPU_PAYLOAD_BYTES;
+        try (Arena arena = Arena.ofConfined()) {
+            long first = staging.stage(arena, new byte[24]).address();
+            require(first % Long.BYTES == 0, "shape upload must be aligned");
+            require(staging.stage(arena, new byte[1024]).address() == first, "initial staging reuse");
+            long grown = staging.stage(arena, new byte[1032]).address();
+            byte[] payload = new byte[1040];
+            payload[1039] = 77;
+            MemorySegment actual = staging.stage(arena, payload);
+            require(grown != first && actual.address() == grown && actual.byteSize() == payload.length
+                            && actual.mismatch(MemorySegment.ofArray(payload)) == -1L,
+                    "growing shape tables should reuse storage and expose only the valid bytes");
+            MemorySegment largest = staging.stage(arena, new byte[limit]);
+            require(largest.byteSize() == limit && largest.address() % Long.BYTES == 0,
+                    "maximum shape table must fit the upload");
+            require(staging.stage(arena, new byte[24]).byteSize() == 24, "discard previous upload tail");
+            expectIllegalArgument(() -> staging.stage(arena, new byte[16]));
+            expectIllegalArgument(() -> staging.stage(arena, new byte[25]));
+            expectIllegalArgument(() -> staging.stage(arena, new byte[limit + 8]));
+        }
+    }
+
+    private static void testLocalShadowLightReuse() {
+        var cells = List.of(new ShadowEmitterFootprint.Block(3, 64, 0), new ShadowEmitterFootprint.Block(4, 64, 0));
+        var light = new AdvancedLight(8L, 1L, LightSourceKind.BLOCK, 4.0, 64.0, 0.0,
+                12.0f, 1.0f, 0.8f, 0.5f, 1.0f, 10, true, ShadowEmitterFootprint.of(cells));
+        var key = LocalVoxelShadowGpuResources.CacheLightKey.of(light);
+        for (int mask = 0; mask < 64; mask++) {
+            var candidate = new AdvancedLight((mask & 1) == 0 ? 8L : 9L, 2L, LightSourceKind.BLOCK,
+                    (mask & 2) == 0 ? 4.0 : Math.nextUp(4.0),
+                    (mask & 4) == 0 ? 64.0 : Math.nextDown(64.0),
+                    (mask & 8) == 0 ? 0.0 : -0.0,
+                    (mask & 16) == 0 ? 12.0f : Math.nextUp(12.0f),
+                    0.2f, 0.4f, 0.7f, 0.5f, 11, true,
+                    (mask & 32) == 0 ? ShadowEmitterFootprint.of(cells) : ShadowEmitterFootprint.empty());
+            require(key.matches(candidate) == key.equals(LocalVoxelShadowGpuResources.CacheLightKey.of(candidate))
+                            && key.matches(candidate) == (mask == 0),
+                    "reused shadow key changed the exact source identity");
+        }
+        var clipmap = new VoxelClipmapSnapshot(new VoxelWorldToken(1L, "minecraft:overworld"),
+                1L, List.of(new VoxelClipmapSnapshot.Level(0, 1, 32, 0L, 0L, 0L, 1)));
+        var base = new LocalVoxelShadowGpuResources.FrameLight(7, light, key, 16, 12.5,
+                96, 0, true, clipmap, true, DynamicShadowAdmission.Phase.STATIC, -1, false, true);
+        for (var phase : DynamicShadowAdmission.Phase.values()) {
+            for (boolean allowed : new boolean[]{false, true}) {
+                for (int slot = -1; slot < 4; slot++) {
+                    var actual = base.withAdmission(allowed, phase, slot);
+                    var expected = new LocalVoxelShadowGpuResources.FrameLight(7, light, key, 16, 12.5,
+                            96, 0, true, clipmap, allowed, phase, slot, false, true);
+                    require(actual.equals(expected) && (actual == base) == expected.equals(base)
+                                    && actual.withAdmission(allowed, phase, slot) == actual,
+                            "L6 admission changed frame data or allocated an identical record");
+                }
+            }
+        }
     }
 
     private static void testLocalShadowResidentAtlasContracts() {
@@ -577,6 +744,31 @@ public final class MetalRuntimeTests {
                 maskLights, proxySnapshot2, 2, frame.currentCameraPosition()
         ));
 
+        EntityShadowProxy distantProxy = new EntityShadowProxy(
+                104L, 100.0, 1.0, 0.0, 0.5f, 1.0f, 0.5f);
+        EntityShadowProxySnapshot distantSnapshot = new EntityShadowProxySnapshot(
+                EntityShadowProxySnapshot.CURRENT_VERSION, tokenA, 2L, List.of(distantProxy), 1);
+        LocalVoxelShadowGpuResources.packProxyMasks(
+                proxies, List.of(maskLights.getFirst()), distantSnapshot, 1,
+                frame.currentCameraPosition());
+        require(proxies.getInt(maskOffset) == 0,
+                "A new pack must use this snapshot's bounds, not retained scratch");
+
+        EntityShadowProxy invalidProxy = new EntityShadowProxy(
+                105L, Double.MAX_VALUE, 1.0, 0.0, 0.5f, 1.0f, 0.5f);
+        EntityShadowProxySnapshot invalidSnapshot = new EntityShadowProxySnapshot(
+                EntityShadowProxySnapshot.CURRENT_VERSION, tokenA, 3L, List.of(invalidProxy), 1);
+        AdvancedLight ownInvalidLight = new AdvancedLight(
+                105L, 1L, LightSourceKind.ENTITY, Double.MAX_VALUE, 1.0, 0.0, 4.0f,
+                1.0f, 1.0f, 1.0f, 1.0f, 1);
+        proxies.putInt(maskOffset, -1);
+        proxies.putInt(maskOffset + 4, -1);
+        expectIllegalArgument(() -> LocalVoxelShadowGpuResources.packProxyMasks(
+                proxies, List.of(ownInvalidLight, maskLights.getFirst()), invalidSnapshot, 1,
+                frame.currentCameraPosition()));
+        require(proxies.getInt(maskOffset) == 0 && proxies.getInt(maskOffset + 4) == -1,
+                "Owner exclusion must precede bounds validation and retain prior mask writes");
+
         VoxelWorldToken voxelWorldA = new VoxelWorldToken(1L, "minecraft:overworld");
         VoxelClipmapSnapshot.Level level0 = new VoxelClipmapSnapshot.Level(0, 1, 32, 0L, 0L, 0L, 1);
         VoxelClipmapSnapshot voxelSnapshot = new VoxelClipmapSnapshot(
@@ -795,9 +987,9 @@ public final class MetalRuntimeTests {
 
     private static void testAdvancedLightingAdmissionLimits() {
         require(MetalDevice.advancedLightingAdmissionLimit(LightingPreset.PERFORMANCE)
-                        == 1_024
+                        == AdvancedLightingLayout.MAX_GPU_CANDIDATE_LIGHTS
                         && MetalDevice.advancedLightingAdmissionLimit(LightingPreset.BALANCED)
-                        == 2_048
+                        == AdvancedLightingLayout.MAX_GPU_CANDIDATE_LIGHTS
                         && MetalDevice.advancedLightingAdmissionLimit(LightingPreset.ULTRA)
                         == AdvancedLightingLayout.MAX_GPU_CANDIDATE_LIGHTS,
                 "Java retained candidate pool drifted from the preset/ABI contract");
@@ -859,7 +1051,7 @@ public final class MetalRuntimeTests {
                         && localShadowed.dispatchCount() == shadowed.dispatchCount() + 1
                         && localShadowed.uploadBytes() == shadowed.uploadBytes()
                         + com.metallum.client.renderer.LocalVoxelShadowLayout.PARAMS_BYTES
-                        + com.metallum.client.renderer.LocalVoxelShadowLayout.PROXY_PACKET_BYTES
+                        + com.metallum.client.renderer.LocalVoxelShadowLayout.PROXY_SLOT_BYTES
                         + localBudget.shadowReferenceRingBytes()
                         / LocalVoxelShadowAtlasLayout.DESCRIPTOR_RING_SLOTS,
                 "L6 local-shadow packet/proxy/reference work is not explicitly bounded");
@@ -1103,6 +1295,27 @@ public final class MetalRuntimeTests {
         ));
     }
 
+    private static void testPreparedWaterBatch(GpuBufferSlice snapshot) {
+        com.metallum.client.compat.sodium.SodiumIndexedIndirectBatchAccess batch =
+                new com.metallum.client.compat.sodium.mixin.PreparedWaterBatchFixture();
+        require(!batch.metallum$isPreparedWaterOnly(12, 7), "missing batch accepted as water");
+        batch.metallum$setPreparedSnapshot(12, 7, 0, snapshot);
+        batch.metallum$setPreparedWaterOnly(true);
+        require(batch.metallum$isPreparedWaterOnly(12, 7), "water proof missing for current batch");
+        require(!batch.metallum$isPreparedWaterOnly(11, 7)
+                        && !batch.metallum$isPreparedWaterOnly(12, 6),
+                "stale water batch accepted");
+        require(batch.metallum$takePreparedSnapshot(12, 6) == null
+                        && batch.metallum$isPreparedWaterOnly(12, 7),
+                "other invocation consumed current water proof");
+        batch.metallum$setPreparedSnapshot(12, 8, 0, snapshot);
+        require(!batch.metallum$isPreparedWaterOnly(12, 8), "replacement reused old water proof");
+        batch.metallum$setPreparedWaterOnly(true);
+        require(batch.metallum$takePreparedSnapshot(12, 8) == snapshot
+                        && !batch.metallum$isPreparedWaterOnly(12, 8),
+                "consumed water proof remained live");
+    }
+
     private static void testTexelViewCacheReuseAndInvalidation() {
         List<String> released = new ArrayList<>();
         MetalGpuBuffer.TexelViewCache<String> cache = new MetalGpuBuffer.TexelViewCache<>(2, released::add);
@@ -1256,7 +1469,16 @@ public final class MetalRuntimeTests {
                 MetalGpuTimingStage.TEMPORAL_ENTITY_REPLAY,
                 MetalGpuTimingStage.FRAME_INTERPOLATION,
                 MetalGpuTimingStage.GI_INJECT,
-                MetalGpuTimingStage.GI_TRANSPORT
+                MetalGpuTimingStage.GI_TRANSPORT,
+                MetalGpuTimingStage.WATER_REFLECTION_CAPTURE,
+                MetalGpuTimingStage.WATER_REFLECTION_CLASSIFY,
+                MetalGpuTimingStage.WATER_REFLECTION_HI_Z,
+                MetalGpuTimingStage.WATER_REFLECTION_TRACE,
+                MetalGpuTimingStage.REFLECTION_COMPACTION,
+                MetalGpuTimingStage.REFLECTION_WORLD_FALLBACK,
+                MetalGpuTimingStage.REFLECTION_OPAQUE_RESOLVE,
+                MetalGpuTimingStage.WORLD_CUTOUT,
+                MetalGpuTimingStage.GOD_RAY_LOCAL
         };
         require(stages.length == MetalGpuTimingStage.PROFILED_STAGE_COUNT,
                 "GPU timing stage count does not match the append-only Java contract");
@@ -1478,6 +1700,7 @@ public final class MetalRuntimeTests {
                 throw new UnsupportedOperationException();
             }
         };
+        testPreparedWaterBatch(new GpuBufferSlice(foreignBuffer, 0L, 20L));
         require(SodiumLightLegacyPatchBatch.encode(List.of(
                         new SodiumLightLegacyPatchBatch.Patch(foreignBuffer, foreignBuffer, 0L, 1L)
                 )) == SodiumLightLegacyPatchBatch.Status.INVALID_BUFFER_TYPE,
@@ -1727,6 +1950,37 @@ public final class MetalRuntimeTests {
                         BlendFunction.LIGHTNING
                 ).equals(BlendFunction.LIGHTNING),
                 "unrelated FP16 additive pipeline was rewritten");
+    }
+
+    private static void testSignedMetalLinesCoverageContract() {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+        var lines=RenderPipelines.LINES;
+        require(lines.getLocation().toString().equals("minecraft:pipeline/lines"),
+                "only the exact vanilla world lines pipeline is preseeded");
+        require(lines.getColorTargetState().blendFunction().isPresent(),
+                "vanilla lines must remain recognized as a blended writer");
+        require(SurfaceMaterialPolicy.forBlock(
+                        net.minecraft.world.level.block.Blocks.IRON_BLOCK.defaultBlockState()).kind()
+                        ==SurfaceMaterialPolicy.Kind.METAL,
+                "controlled receiver block must remain a neutral intrinsic metal");
+        require(SignedMetalLabOutputs.requiresZeroOnly(lines),
+                "blended vanilla lines must use the conservative zero-only producer");
+        java.util.Set<com.mojang.blaze3d.pipeline.RenderPipeline> seeded=new java.util.LinkedHashSet<>();
+        require(SignedMetalLabGameProbe.seedKnownCoverage(seeded)
+                        &&seeded.size()==1&&seeded.contains(lines),
+                "preflight inventory must add only the exact lines pipeline");
+        String source="layout(location=0) out vec4 fragColor;\nvoid main() { fragColor=vec4(0.2,0.4,0.8,0.5); }\n";
+        String covered=SignedMetalLabShader.coveringZero(source);
+        int wrapper=covered.lastIndexOf("void main() {");
+        require(wrapper>=0&&covered.contains("metallumMetalDelta=vec4(0.0)")
+                        &&covered.contains("metallumMetalGuide="+SignedMetalLabOutputs.UNKNOWN_GUIDE+"u;")
+                        &&covered.contains("metallumMetalOriginalMain() { fragColor=vec4(0.2,0.4,0.8,0.5); }")
+                        &&wrapper<covered.indexOf("metallumMetalOriginalMain();",wrapper),
+                "zero-only wrapper must mark the pixel unknown before calling the unchanged color main");
+        require(SignedMetalLabOutputs.guideIsUnknown(6)&&SignedMetalLabOutputs.guideIsUnknown(7)
+                        &&!SignedMetalLabOutputs.guideIsUnknown(0)&&!SignedMetalLabOutputs.guideIsUnknown(5),
+                "unknown guide sentinel must match the filter/consumer's low-three-bit rule");
     }
 
     private static void testL2GenerationResourceRouting() {

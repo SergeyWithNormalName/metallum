@@ -4,7 +4,20 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ "${METALLUM_BENCHMARK_LOCK_HELD:-0}" = 1 ]; then
+    unset METALLUM_BENCHMARK_LOCK_HELD
+else
+    command -v python3 >/dev/null 2>&1 || {
+        echo "ERROR: python3 is required to acquire the benchmark process lock" >&2
+        exit 2
+    }
+    exec python3 "$ROOT/tools/metal_benchmark_lock.py" \
+        "$ROOT/scripts/run_metal_benchmark.sh" "$@"
+fi
+
 ANALYZER="$ROOT/tools/metal_benchmark_report.py"
+GI_QUALITY_ANALYZER="$ROOT/tools/gi_quality_acceptance.py"
+. "$ROOT/tools/metal_benchmark_failure_lifecycle.sh"
 FIXTURE_HELPER="$ROOT/tools/metal_benchmark_fixture.py"
 GI_RELEASE_GUARD="$ROOT/tools/gi_release_contract_guard.sh"
 RUN_DIR="$ROOT/run"
@@ -13,6 +26,8 @@ REFERENCE_OUTPUT_DIR=${METALLUM_L2_REFERENCE_OUTPUT_DIR:-"$RUN_DIR/lighting-refe
 DEFAULT_ROUTE_SPEC="benchmark/routes/hdrtest-static-v1.json"
 DEFAULT_SETTINGS_SPEC="benchmark/settings/native-hdr-fancy-v1.json"
 FI_SETTINGS_SPEC="benchmark/settings/fi-hdr-temporal-ultra-performance-v1.json"
+SPATIAL_FI_SETTINGS_SPEC="benchmark/settings/fi-hdr-spatial-balanced-120-v1.json"
+SPATIAL_FI_ROUTE_SPEC="benchmark/routes/hdrtest-spatial-fi-motion-v1.json"
 GI_LIVE_ROUTE_SPEC="benchmark/routes/hdrtest-torch-toggle-v1.json"
 GI_LIVE_SETTINGS_SPEC="benchmark/settings/native-hdr-fancy-gi-live-v1.json"
 GI_VISUAL_PROBE_ROUTE_SPEC="benchmark/routes/hdrtest-gi-visual-probe-v1.json"
@@ -39,12 +54,30 @@ LIGHTING_PRESET="balanced"
 LABEL="baseline"
 PREFLIGHT_ONLY=0
 CAPTURE_REFERENCE=0
+CAPTURE_REFERENCE_OVERRIDE=""
 FI_VALIDATION=0
+SPATIAL_FI_VALIDATION=0
+SPATIAL_UPSCALE_CONTROL=0
+SPATIAL_PRODUCTION_SMOKE=0
+SPATIAL_PRODUCTION_SMOKE_FI=""
+SPATIAL_SOURCE_CAP_FPS=""
+SPATIAL_SOURCE_CAP_SEQUENCE=""
+SPATIAL_SOURCE_CAP_SEQUENCE_PHASE_FRAMES=300
+THIN_SSS_MODE=""
+CUSTOM_SETTINGS_SPEC_TMP=""
+NIGHT_STABILITY_ENV=0
+NIGHT_STABILITY_PROFILE=${METALLUM_L2_NIGHT_STABILITY_PROFILE:-light}
 TEMPORARY_SETTINGS=0
 SETTINGS_SPEC_EXPLICIT=0
 ROUTE_SPEC_EXPLICIT=0
 METALFX_MODE_EXPLICIT=0
 GI_LIVE=0
+GI_QUALITY=0
+GI_QUALITY_ARM=""
+GI_QUALITY_TIER=""
+GI_QUALITY_PROFILE="native"
+GI_QUALITY_PENDING=0
+GI_QUALITY_CONFIG_BEFORE=""
 GI_VISUAL_PROBE=0
 GI_VISUAL_PROBE_ARM=""
 # The G6 atlas probe is benchmark-only evidence. The launcher owns the gate so
@@ -72,6 +105,9 @@ FI_TEMPORAL_MODE=unchanged
 FI_OVERLAY=false
 FI_MINIMUM_GENERATED_PERCENT=0
 FI_MINIMUM_GENERATED_FRAMES=0
+FI_METHOD="temporal"
+FI_TARGET_HZ=0
+FI_CADENCE_DIAGNOSTIC_ONLY=0
 FI_RENDERER_IMPROVED_LIGHTING=unchanged
 FI_RENDERER_LIGHTING_PRESET=unchanged
 EXPECTED_VSYNC=false
@@ -97,7 +133,7 @@ Options:
                      TEMPORAL_ULTRA_PERFORMANCE
                      (default: OFF)
   --lighting-preset PRESET
-                     performance, balanced, or ultra (default: balanced)
+                     performance, balanced, high, or ultra (default: balanced)
   --label LABEL      short artifact label (default: baseline)
   --vertex-reflection-experiment
                      opt in to the quarantined frozen vertex-reflection
@@ -110,9 +146,14 @@ Options:
   --preflight-only   validate route/config/release settings contract/immutable fixture
                      without cloning
   --capture-reference capture one ignored screenshot; this run is not attested
+  --no-capture-reference
+                     disable screenshots, including the Spatial FI default
   --gi-live          validate production G6 live GI using the persistent
                      globalIllumination=dynamic renderer setting; defaults to
                      the tracked torch-toggle route and GI-live settings profile
+  --gi-quality ARM   select the isolated static G7 profile; ARM is on or off.
+  --gi-quality-profile native|balanced-1920
+                     select the G7 target size (default: native).
   --gi-visual-probe ARM
                      create the tracked disposable red-reflector visual rig and
                      capture four scheduled motion frames; ARM is on or off.
@@ -121,6 +162,26 @@ Options:
                      validation profile; temporarily applies and then restores
                      options, HDR, renderer, MetalFX, and Temporal settings
                      byte-for-byte
+  --spatial-fi-validation
+                     run clone-only Spatial FI with the tracked L6 route by default;
+                     accepts the tracked static route for a controlled correctness pass
+                     and byte-restores temporary settings
+  --spatial-upscale-control
+                     run the same fixed 50% Spatial upscale with interpolation disabled;
+                     clone-only control for matched Spatial FI comparisons
+  --spatial-fi-production-smoke on|off
+                     launch the ordinary client with fixed 50% Spatial upscale and
+                     Frame Interpolation on/off in a disposable fixture clone; camera
+                     movement is manual and benchmark/Night Stability instrumentation is off
+  --spatial-source-cap-fps FPS
+                     Spatial diagnostic: FI accepts 40, 50, 60, 80, 120; fixed no-FI
+                     control accepts 36, 40, 50, 60; changes only maxFps
+  --spatial-source-cap-sequence FPS[,FPS...]
+                     Spatial FI or fixed no-FI control diagnostic: change source cap
+                     every 300 successfully presented measurement frames; 30..120 FPS
+  --thin-sss on|off   temporary SSS visual fixture profile; only with
+                     --spatial-fi-validation and explicit --capture-reference;
+                     reports cadence without gating this non-attested capture
   -h, --help         show this help
 
 L2 diagnostic environment:
@@ -128,8 +189,11 @@ L2 diagnostic environment:
       override the exact fullscreen video mode (default: 3024x1964@120)
   METALLUM_L2_WARMUP_FRAMES / METALLUM_L2_MEASURE_FRAMES
       override the 300-frame-aligned run lengths
+  METALLUM_L2_NIGHT_STABILITY_PROFILE=static|light|heavy
+      choose a frozen static-world control or live light/heavy diagnostic
+      (Spatial FI validation defaults to light; static preserves route motion)
   METALLUM_L2_TIMING_DETAIL=1
-      include per-stage timing for zero-work validation
+      include per-stage timing for zero-work validation (automatic for live light/heavy runs)
   METALLUM_L2_METAL_VALIDATION=1
       retain caller-provided Metal API/shader validation variables
   METALLUM_L2_REFERENCE_OUTPUT_DIR=DIR
@@ -149,9 +213,28 @@ EOF
 }
 
 die() {
+    FAILURE_REASON="$*"
     echo "ERROR: $*" >&2
     exit 2
 }
+
+cleanup_custom_settings_spec() {
+    if [ -n "${CUSTOM_SETTINGS_SPEC_TMP:-}" ]; then
+        rm -f "$CUSTOM_SETTINGS_SPEC_TMP"
+        CUSTOM_SETTINGS_SPEC_TMP=""
+    fi
+}
+
+initial_cleanup() {
+    local original_status=$1
+    cleanup_custom_settings_spec
+    metallum_early_cleanup "$original_status"
+}
+
+trap 'initial_cleanup $?' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 finish_transcript() {
     local transcript_status=0
@@ -175,13 +258,7 @@ finish_transcript() {
 
 transcript_only_cleanup() {
     local original_status=$1
-    trap - EXIT HUP INT TERM
-    set +e
-    finish_transcript
-    if [ "$?" -ne 0 ] && [ "$original_status" -eq 0 ]; then
-        original_status=2
-    fi
-    exit "$original_status"
+    metallum_transcript_only_cleanup "$original_status"
 }
 
 [ -f "$GI_RELEASE_GUARD" ] || die "GI release-contract guard is missing: $GI_RELEASE_GUARD"
@@ -237,11 +314,28 @@ while [ "$#" -gt 0 ]; do
             ;;
         --capture-reference)
             CAPTURE_REFERENCE=1
+            CAPTURE_REFERENCE_OVERRIDE=1
+            shift
+            ;;
+        --no-capture-reference)
+            CAPTURE_REFERENCE=0
+            CAPTURE_REFERENCE_OVERRIDE=0
             shift
             ;;
         --gi-live)
             GI_LIVE=1
             shift
+            ;;
+        --gi-quality-profile)
+            need_value "$@"
+            GI_QUALITY_PROFILE=$2
+            shift 2
+            ;;
+        --gi-quality)
+            need_value "$@"
+            GI_QUALITY=1
+            GI_QUALITY_ARM=$2
+            shift 2
             ;;
         --gi-visual-probe)
             need_value "$@"
@@ -253,6 +347,39 @@ while [ "$#" -gt 0 ]; do
             FI_VALIDATION=1
             shift
             ;;
+        --spatial-fi-validation)
+            FI_VALIDATION=1
+            SPATIAL_FI_VALIDATION=1
+            shift
+            ;;
+        --spatial-upscale-control)
+            SPATIAL_UPSCALE_CONTROL=1
+            shift
+            ;;
+        --spatial-fi-production-smoke)
+            need_value "$@"
+            case "$2" in on|off) SPATIAL_PRODUCTION_SMOKE_FI=$2 ;; *) die "--spatial-fi-production-smoke must be on or off" ;; esac
+            SPATIAL_PRODUCTION_SMOKE=1
+            shift 2
+            ;;
+        --spatial-source-cap-fps)
+            need_value "$@"
+            SPATIAL_SOURCE_CAP_FPS=$2
+            shift 2
+            ;;
+        --spatial-source-cap-sequence)
+            need_value "$@"
+            SPATIAL_SOURCE_CAP_SEQUENCE=$2
+            shift 2
+            ;;
+        --thin-sss)
+            need_value "$@"
+            case "$2" in
+                on|off) THIN_SSS_MODE=$2 ;;
+                *) die "--thin-sss must be on or off" ;;
+            esac
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -262,6 +389,50 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+case "$GI_QUALITY_PROFILE" in native|balanced-1920) ;; *) die "unknown --gi-quality-profile" ;; esac
+[ "$GI_QUALITY" -eq 1 ] || [ "$GI_QUALITY_PROFILE" = native ] || die "--gi-quality-profile requires --gi-quality"
+if [ "$GI_QUALITY" -eq 1 ]; then
+    [ "${METALLUM_GI_LIVE_COVERAGE_TRACE:-0}" = "0" ] && [ "${METALLUM_GI_VISUAL_VIDEO:-0}" = "0" ] \
+        || die "--gi-quality rejects GI coverage/video diagnostics"
+    [ "$GI_LIVE" -eq 0 ] && [ "$GI_VISUAL_PROBE" -eq 0 ] \
+        && [ "$FI_VALIDATION" -eq 0 ] && [ "$VERTEX_REFLECTION_EXPERIMENT" -eq 0 ] \
+        && [ "$CAPTURE_REFERENCE" -eq 0 ] \
+        && [ "$SPATIAL_UPSCALE_CONTROL" -eq 0 ] && [ "$SPATIAL_PRODUCTION_SMOKE" -eq 0 ] \
+        || die "--gi-quality cannot combine with live/visual/FI/reflection/capture modes"
+    case "$GI_QUALITY_ARM" in on|off) ;; *) die "--gi-quality ARM must be on or off" ;; esac
+    [ "$SETTINGS_SPEC_EXPLICIT" -eq 0 ] \
+        || die "--gi-quality selects its exact ON/OFF profile; do not use --settings"
+    [ "$METALFX_MODE" = "OFF" ] && [ "$LIGHTING_PRESET" = "balanced" ] \
+        || die "--gi-quality requires native MetalFX OFF and Balanced lighting"
+    if [ "$ROUTE_SPEC_EXPLICIT" -eq 0 ]; then
+        ROUTE_SPEC_ARGUMENT=benchmark/routes/gi-quality-overworld-v1.json
+    fi
+    if [ "$GI_QUALITY_ARM" = "on" ]; then
+        SETTINGS_SPEC_ARGUMENT=$GI_LIVE_SETTINGS_SPEC
+    else
+        SETTINGS_SPEC_ARGUMENT=$DEFAULT_SETTINGS_SPEC
+    fi
+    if [ "$GI_QUALITY_PROFILE" = balanced-1920 ]; then
+        if [ "$GI_QUALITY_ARM" = on ]; then SETTINGS_SPEC_ARGUMENT=benchmark/settings/balanced-1920-hdr-12ch-gi-live-v2.json
+        else SETTINGS_SPEC_ARGUMENT=benchmark/settings/balanced-1920-hdr-12ch-v2.json; fi
+        if [ "${METALLUM_L2_WIDTH+x}" != x ]; then WIDTH=1920; fi
+        if [ "${METALLUM_L2_HEIGHT+x}" != x ]; then HEIGHT=1200; fi
+    fi
+    if [ "$WARMUP_FRAMES" -eq 1800 ] && [ "$MEASURE_FRAMES" -eq 3000 ] \
+        && [ "$TIMING_DETAIL" -eq 0 ] && [ "$METAL_VALIDATION" -eq 0 ]; then
+        GI_QUALITY_TIER=C
+    elif { { [ "$WARMUP_FRAMES" -eq 600 ] \
+        && { [ "$MEASURE_FRAMES" -eq 600 ] || [ "$MEASURE_FRAMES" -eq 900 ]; }; } \
+        || { [ "$WARMUP_FRAMES" -eq 1800 ] \
+        && { [ "$MEASURE_FRAMES" -eq 600 ] || [ "$MEASURE_FRAMES" -eq 900 ] || [ "$MEASURE_FRAMES" -eq 3000 ]; }; }; } \
+        && [ "$TIMING_DETAIL" -eq 1 ] && [ "$METAL_VALIDATION" -eq 0 ]; then
+        GI_QUALITY_TIER=B
+    else
+        die "--gi-quality requires Tier C 1800+3000/basic or Tier B 600+600/900 or 1800+600/900/3000/detail=1"
+    fi
+fi
+
 
 if [ "$GI_LIVE" -eq 1 ]; then
     [ "$FI_VALIDATION" -eq 0 ] || die "--gi-live cannot be combined with --fi-validation"
@@ -297,21 +468,253 @@ if [ "$GI_VISUAL_PROBE" -eq 1 ]; then
 fi
 
 if [ "$FI_VALIDATION" -eq 1 ]; then
-    [ "$SETTINGS_SPEC_EXPLICIT" -eq 0 ] \
-        || die "--fi-validation selects its own settings profile; do not combine it with --settings"
-    [ "$METALFX_MODE_EXPLICIT" -eq 0 ] \
-        || die "--fi-validation selects TEMPORAL_ULTRA_PERFORMANCE; do not combine it with --metalfx"
-    SETTINGS_SPEC_ARGUMENT=$FI_SETTINGS_SPEC
+    if [ "$SPATIAL_FI_VALIDATION" -eq 1 ]; then
+        [ "$METALFX_MODE_EXPLICIT" -eq 0 ] \
+            || die "--spatial-fi-validation selects its own Spatial FI mode; do not combine it with --metalfx"
+        if [ -n "$SPATIAL_SOURCE_CAP_SEQUENCE" ]; then
+            [ -z "$SPATIAL_SOURCE_CAP_FPS" ] \
+                || die "--spatial-source-cap-sequence cannot be combined with --spatial-source-cap-fps"
+            [ "$SETTINGS_SPEC_EXPLICIT" -eq 0 ] \
+                || die "--spatial-source-cap-sequence cannot be combined with --settings"
+            SPATIAL_SOURCE_CAP_SEQUENCE=$(python3 - "$SPATIAL_SOURCE_CAP_SEQUENCE" <<'PYCAPS'
+import sys
+values = sys.argv[1].split(',')
+if not 2 <= len(values) <= 8:
+    raise SystemExit("sequence must contain 2..8 caps")
+caps = []
+for value in values:
+    if not value.isascii() or not value.isdecimal():
+        raise SystemExit("caps must be decimal integers")
+    cap = int(value)
+    if not 30 <= cap <= 120:
+        raise SystemExit("caps must be between 30 and 120 FPS")
+    caps.append(cap)
+if caps[0] not in (40, 50, 60, 80, 120):
+    raise SystemExit("the initial cap must be 40, 50, 60, 80, or 120 FPS")
+print(','.join(map(str, caps)))
+PYCAPS
+            ) || die "invalid --spatial-source-cap-sequence"
+            CAP_SEQUENCE_COUNT=$(awk -F, '{print NF}' <<<"$SPATIAL_SOURCE_CAP_SEQUENCE")
+            CAP_SEQUENCE_MEASURE_FRAMES=$((CAP_SEQUENCE_COUNT * SPATIAL_SOURCE_CAP_SEQUENCE_PHASE_FRAMES))
+            if [ "$MEASURE_FRAMES_EXPLICIT" -eq 1 ] \
+                && [ "$MEASURE_FRAMES" -ne "$CAP_SEQUENCE_MEASURE_FRAMES" ]; then
+                die "cap sequence requires METALLUM_L2_MEASURE_FRAMES=$CAP_SEQUENCE_MEASURE_FRAMES (300 source frames per cap)"
+            fi
+            MEASURE_FRAMES=$CAP_SEQUENCE_MEASURE_FRAMES
+            SPATIAL_SOURCE_CAP_FPS=${SPATIAL_SOURCE_CAP_SEQUENCE%%,*}
+        fi
+        if [ -n "$SPATIAL_SOURCE_CAP_FPS" ]; then
+            [ "$SETTINGS_SPEC_EXPLICIT" -eq 0 ] \
+                || die "--spatial-source-cap-fps cannot be combined with --settings"
+            case "$SPATIAL_SOURCE_CAP_FPS" in
+                40|50|60|80|120) ;;
+                *) die "--spatial-source-cap-fps must be 40, 50, 60, 80, or 120" ;;
+            esac
+            SPATIAL_SOURCE_PROFILE="$ROOT/$SPATIAL_FI_SETTINGS_SPEC"
+            CUSTOM_SETTINGS_SPEC_TMP=$(mktemp "${TMPDIR:-/tmp}/metallum-spatial-fi-source-cap.XXXXXX") \
+                || die "failed to create temporary Spatial FI source-cap profile"
+            python3 - "$SPATIAL_SOURCE_PROFILE" "$CUSTOM_SETTINGS_SPEC_TMP" "$SPATIAL_SOURCE_CAP_FPS" <<'PYPROFILE' \
+                || die "failed to create temporary Spatial FI source-cap profile"
+import json, sys
+source, destination, fps = sys.argv[1:]
+with open(source, encoding="utf-8") as stream:
+    profile = json.load(stream)
+profile["id"] = f"fi-hdr-spatial-balanced-120-source-cap-{fps}-v1"
+profile["options"]["maxFps"] = int(fps)
+with open(destination, "w", encoding="utf-8") as stream:
+    json.dump(profile, stream, indent=2)
+    stream.write("\n")
+PYPROFILE
+            SETTINGS_SPEC_ARGUMENT=$CUSTOM_SETTINGS_SPEC_TMP
+            SETTINGS_SPEC_EXPLICIT=1
+        elif [ "$SETTINGS_SPEC_EXPLICIT" -eq 0 ]; then
+            SETTINGS_SPEC_ARGUMENT=$SPATIAL_FI_SETTINGS_SPEC
+        fi
+        if [ "$ROUTE_SPEC_EXPLICIT" -eq 0 ]; then
+            ROUTE_SPEC_ARGUMENT=$SPATIAL_FI_ROUTE_SPEC
+        fi
+        METALFX_MODE="SPATIAL_FI"
+        CAPTURE_REFERENCE=1
+        NIGHT_STABILITY_ENV=1
+    else
+        SETTINGS_SPEC_ARGUMENT=$FI_SETTINGS_SPEC
+    fi
     EXPECTED_VSYNC=true
 fi
 
+if [ "$SPATIAL_UPSCALE_CONTROL" -eq 1 ] \
+    && [ -n "$SPATIAL_SOURCE_CAP_SEQUENCE" ]; then
+    [ -z "$SPATIAL_SOURCE_CAP_FPS" ] \
+        || die "--spatial-source-cap-sequence cannot be combined with --spatial-source-cap-fps"
+    [ "$SETTINGS_SPEC_EXPLICIT" -eq 0 ] \
+        || die "--spatial-source-cap-sequence cannot be combined with --settings"
+    SPATIAL_SOURCE_CAP_SEQUENCE=$(python3 - "$SPATIAL_SOURCE_CAP_SEQUENCE" <<'PYCAPS'
+import sys
+values = sys.argv[1].split(',')
+if not 2 <= len(values) <= 8:
+    raise SystemExit("sequence must contain 2..8 caps")
+caps = []
+for value in values:
+    if not value.isascii() or not value.isdecimal():
+        raise SystemExit("caps must be decimal integers")
+    cap = int(value)
+    if not 30 <= cap <= 120:
+        raise SystemExit("caps must be between 30 and 120 FPS")
+    caps.append(cap)
+if caps[0] not in (36, 40, 50, 60):
+    raise SystemExit("the initial control cap must be 36, 40, 50, or 60 FPS")
+print(','.join(map(str, caps)))
+PYCAPS
+    ) || die "invalid --spatial-source-cap-sequence"
+    CAP_SEQUENCE_COUNT=$(awk -F, '{print NF}' <<<"$SPATIAL_SOURCE_CAP_SEQUENCE")
+    CAP_SEQUENCE_MEASURE_FRAMES=$((CAP_SEQUENCE_COUNT * SPATIAL_SOURCE_CAP_SEQUENCE_PHASE_FRAMES))
+    if [ "$MEASURE_FRAMES_EXPLICIT" -eq 1 ] \
+        && [ "$MEASURE_FRAMES" -ne "$CAP_SEQUENCE_MEASURE_FRAMES" ]; then
+        die "cap sequence requires METALLUM_L2_MEASURE_FRAMES=$CAP_SEQUENCE_MEASURE_FRAMES (300 source frames per cap)"
+    fi
+    MEASURE_FRAMES=$CAP_SEQUENCE_MEASURE_FRAMES
+    SPATIAL_SOURCE_CAP_FPS=${SPATIAL_SOURCE_CAP_SEQUENCE%%,*}
+fi
+
+if [ "$SPATIAL_UPSCALE_CONTROL" -eq 1 ]; then
+    [ "$FI_VALIDATION" -eq 0 ] \
+        || die "--spatial-upscale-control cannot be combined with FI validation"
+    [ "$SPATIAL_FI_VALIDATION" -eq 0 ] \
+        || die "--spatial-upscale-control cannot be combined with --spatial-fi-validation"
+    [ "$METALFX_MODE_EXPLICIT" -eq 0 ] \
+        || die "--spatial-upscale-control selects its own fixed Spatial 50% mode"
+    [ "$SETTINGS_SPEC_EXPLICIT" -eq 0 ] \
+        || die "--spatial-upscale-control selects a clone-only control profile"
+    [ "$GI_LIVE" -eq 0 ] && [ "$GI_VISUAL_PROBE" -eq 0 ] \
+        || die "--spatial-upscale-control cannot be combined with GI diagnostics"
+    if [ -n "$SPATIAL_SOURCE_CAP_FPS" ]; then
+        case "$SPATIAL_SOURCE_CAP_FPS" in
+            36|40|50|60) ;;
+            *) die "--spatial-source-cap-fps must be 36, 40, 50, or 60 for fixed Spatial control" ;;
+        esac
+    fi
+    SPATIAL_SOURCE_PROFILE="$ROOT/$SPATIAL_FI_SETTINGS_SPEC"
+    CUSTOM_SETTINGS_SPEC_TMP=$(mktemp "${TMPDIR:-/tmp}/metallum-spatial-control.XXXXXX") \
+        || die "failed to create temporary Spatial upscale control profile"
+    python3 - "$SPATIAL_SOURCE_PROFILE" "$CUSTOM_SETTINGS_SPEC_TMP" "$SPATIAL_SOURCE_CAP_FPS" <<'PYPROFILE' \
+        || die "failed to create temporary Spatial upscale control profile"
+import json, sys
+source, destination, fps = sys.argv[1:]
+with open(source, encoding="utf-8") as stream:
+    profile = json.load(stream)
+suffix = f"-cap-{fps}" if fps else ""
+profile["id"] = f"fi-hdr-spatial-fixed-half-no-fi{suffix}-v1"
+if fps:
+    profile["options"]["maxFps"] = int(fps)
+profile["frame_interpolation"]["enabled"] = False
+with open(destination, "w", encoding="utf-8") as stream:
+    json.dump(profile, stream, indent=2)
+    stream.write("\n")
+PYPROFILE
+    SETTINGS_SPEC_ARGUMENT=$CUSTOM_SETTINGS_SPEC_TMP
+    SETTINGS_SPEC_EXPLICIT=1
+    if [ "$ROUTE_SPEC_EXPLICIT" -eq 0 ]; then
+        ROUTE_SPEC_ARGUMENT=$SPATIAL_FI_ROUTE_SPEC
+    fi
+    METALFX_MODE="PERFORMANCE"
+    FI_METHOD="off"
+    FI_TARGET_HZ=0
+    EXPECTED_VSYNC=true
+    NIGHT_STABILITY_ENV=1
+    CAPTURE_REFERENCE=0
+    TEMPORARY_SETTINGS=1
+fi
+
+if [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    [ "$FI_VALIDATION" -eq 0 ] \
+        && [ "$SPATIAL_UPSCALE_CONTROL" -eq 0 ] \
+        && [ "$SPATIAL_FI_VALIDATION" -eq 0 ] \
+        || die "--spatial-fi-production-smoke cannot be combined with benchmark FI modes"
+    [ "$METALFX_MODE_EXPLICIT" -eq 0 ] && [ "$SETTINGS_SPEC_EXPLICIT" -eq 0 ] \
+        || die "--spatial-fi-production-smoke selects its own temporary Spatial profile"
+    [ "$GI_LIVE" -eq 0 ] && [ "$GI_VISUAL_PROBE" -eq 0 ] \
+        || die "--spatial-fi-production-smoke cannot be combined with GI diagnostics"
+    [ -n "$SPATIAL_SOURCE_CAP_FPS" ] \
+        || die "--spatial-fi-production-smoke requires --spatial-source-cap-fps 50 or 60"
+    case "$SPATIAL_SOURCE_CAP_FPS" in
+        50|60) ;;
+        *) die "production smoke source cap must be 50 or 60" ;;
+    esac
+    SPATIAL_SOURCE_PROFILE="$ROOT/$SPATIAL_FI_SETTINGS_SPEC"
+    CUSTOM_SETTINGS_SPEC_TMP=$(mktemp "${TMPDIR:-/tmp}/metallum-spatial-production-smoke.XXXXXX") \
+        || die "failed to create temporary Spatial production-smoke profile"
+    python3 - "$SPATIAL_SOURCE_PROFILE" "$CUSTOM_SETTINGS_SPEC_TMP" \
+        "$SPATIAL_SOURCE_CAP_FPS" "$SPATIAL_PRODUCTION_SMOKE_FI" <<'PYPROFILE' \
+        || die "failed to create temporary Spatial production-smoke profile"
+import json, sys
+source, destination, fps, fi_mode = sys.argv[1:]
+with open(source, encoding="utf-8") as stream:
+    profile = json.load(stream)
+profile["id"] = f"fi-hdr-spatial-production-smoke-{fi_mode}-cap-{fps}-v1"
+profile["options"]["maxFps"] = int(fps)
+profile["frame_interpolation"]["enabled"] = fi_mode == "on"
+with open(destination, "w", encoding="utf-8") as stream:
+    json.dump(profile, stream, indent=2)
+    stream.write("\n")
+PYPROFILE
+    SETTINGS_SPEC_ARGUMENT=$CUSTOM_SETTINGS_SPEC_TMP
+    SETTINGS_SPEC_EXPLICIT=1
+    if [ "$ROUTE_SPEC_EXPLICIT" -eq 0 ]; then
+        ROUTE_SPEC_ARGUMENT=$SPATIAL_FI_ROUTE_SPEC
+    fi
+    METALFX_MODE="SPATIAL_FI"
+    FI_METHOD="spatial"
+    FI_TARGET_HZ=120
+    EXPECTED_VSYNC=true
+    CAPTURE_REFERENCE=0
+    NIGHT_STABILITY_ENV=0
+    TEMPORARY_SETTINGS=1
+fi
+
+if [ -n "$SPATIAL_SOURCE_CAP_FPS" ] \
+    && [ "$SPATIAL_FI_VALIDATION" -ne 1 ] \
+    && [ "$SPATIAL_UPSCALE_CONTROL" -ne 1 ] \
+    && [ "$SPATIAL_PRODUCTION_SMOKE" -ne 1 ]; then
+    die "--spatial-source-cap-fps requires a Spatial FI validation, control, or production-smoke mode"
+fi
+if [ -n "$SPATIAL_SOURCE_CAP_SEQUENCE" ] \
+    && [ "$SPATIAL_FI_VALIDATION" -ne 1 ] \
+    && [ "$SPATIAL_UPSCALE_CONTROL" -ne 1 ]; then
+    die "--spatial-source-cap-sequence requires --spatial-fi-validation or --spatial-upscale-control"
+fi
+# Keep launch and NightStabilityWorkload.fromEnvironment in agreement. A live
+# simulation is diagnostic only. Never silently promote it to release timing.
+if [ "$NIGHT_STABILITY_ENV" -eq 1 ]; then
+    case "$NIGHT_STABILITY_PROFILE" in
+        static) ;;
+        light|heavy)
+            TIMING_DETAIL=${METALLUM_L2_TIMING_DETAIL:-1}
+            [ "$TIMING_DETAIL" = 1 ] || die "live stability requires METALLUM_L2_TIMING_DETAIL=1 or a static stability profile"
+            ;;
+        *) die "METALLUM_L2_NIGHT_STABILITY_PROFILE must be static, light or heavy" ;;
+    esac
+fi
+if [ -n "$CAPTURE_REFERENCE_OVERRIDE" ]; then
+    CAPTURE_REFERENCE=$CAPTURE_REFERENCE_OVERRIDE
+fi
+
+if [ -n "$THIN_SSS_MODE" ]; then
+    [ "$SPATIAL_FI_VALIDATION" -eq 1 ] \
+        || die "--thin-sss requires --spatial-fi-validation"
+    [ "$CAPTURE_REFERENCE_OVERRIDE" = "1" ] \
+        || die "--thin-sss requires explicit --capture-reference"
+    [ -z "$SPATIAL_SOURCE_CAP_SEQUENCE" ] \
+        || die "--thin-sss cannot be combined with --spatial-source-cap-sequence"
+    FI_CADENCE_DIAGNOSTIC_ONLY=1
+fi
+
 case "$METALFX_MODE" in
-    OFF|QUALITY|PERFORMANCE|TEMPORAL|TEMPORAL_QUALITY|TEMPORAL_PERFORMANCE|TEMPORAL_ULTRA_PERFORMANCE) ;;
-    *) die "--metalfx must be OFF, QUALITY, PERFORMANCE, TEMPORAL, TEMPORAL_QUALITY, TEMPORAL_PERFORMANCE, or TEMPORAL_ULTRA_PERFORMANCE" ;;
+    OFF|QUALITY|PERFORMANCE|TEMPORAL|TEMPORAL_QUALITY|TEMPORAL_PERFORMANCE|TEMPORAL_ULTRA_PERFORMANCE|SPATIAL_FI) ;;
+    *) die "--metalfx must be OFF, QUALITY, PERFORMANCE, TEMPORAL, TEMPORAL_QUALITY, TEMPORAL_PERFORMANCE, TEMPORAL_ULTRA_PERFORMANCE, or SPATIAL_FI" ;;
 esac
 case "$LIGHTING_PRESET" in
-    performance|balanced|ultra) ;;
-    *) die "--lighting-preset must be performance, balanced, or ultra" ;;
+    performance|balanced|high|ultra) ;;
+    *) die "--lighting-preset must be performance, balanced, high, or ultra" ;;
 esac
 case "$WATER_REFLECTION_QUALITY" in
     refined)
@@ -357,13 +760,19 @@ case "$REFRESH_HZ" in ''|*[!0-9]*) die "METALLUM_L2_REFRESH_HZ must be a positiv
     || die "METALLUM_L2_MEASURE_FRAMES must be a multiple of 300 and at least 300"
 case "$TIMING_DETAIL" in 0|1) ;; *) die "METALLUM_L2_TIMING_DETAIL must be 0 or 1" ;; esac
 case "$METAL_VALIDATION" in 0|1) ;; *) die "METALLUM_L2_METAL_VALIDATION must be 0 or 1" ;; esac
+if [ "$SPATIAL_FI_VALIDATION" -eq 1 ] && [ "$METAL_VALIDATION" -eq 1 ]; then
+    [ "${MTL_SHADER_VALIDATION:-}" = "1" ] \
+        || die "Spatial FI correctness requires MTL_SHADER_VALIDATION=1"
+fi
 
 command -v python3 >/dev/null 2>&1 || die "python3 is required for report validation"
 command -v pgrep >/dev/null 2>&1 || die "pgrep is required for process isolation"
 command -v mktemp >/dev/null 2>&1 || die "mktemp is required for isolated benchmark worlds"
 command -v mkfifo >/dev/null 2>&1 || die "mkfifo is required for benchmark transcripts"
 command -v uuidgen >/dev/null 2>&1 || die "uuidgen is required for isolated benchmark worlds"
-if [ "$FI_VALIDATION" -eq 1 ] || [ "$GI_VISUAL_PROBE" -eq 1 ]; then
+if [ "$FI_VALIDATION" -eq 1 ] || [ "$GI_VISUAL_PROBE" -eq 1 ] || [ "$GI_QUALITY" -eq 1 ] \
+    || [ "$SPATIAL_UPSCALE_CONTROL" -eq 1 ] \
+    || [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
     command -v cmp >/dev/null 2>&1 \
         || die "cmp is required to verify temporary runtime-settings restoration"
 fi
@@ -377,8 +786,9 @@ case "$(uname -m)" in
 esac
 
 PROCESS_PATTERN='[n]et\.minecraft\.client\.main\.Main|[n]et\.fabricmc\.devlaunchinjector|[K]notClient|[G]radleWrapperMain.*runClient'
-running_processes=$(pgrep -fl "$PROCESS_PATTERN" || true)
-[ -z "$running_processes" ] || die "another Minecraft/runClient process is active:\n$running_processes"
+if ! metallum_process_isolation_error "$PROCESS_PATTERN"; then
+    die "$PROCESS_ISOLATION_ERROR"
+fi
 
 require_value() {
     local actual=$1
@@ -398,7 +808,9 @@ discard_fi_settings_backup() {
         "$FI_SETTINGS_BACKUP_DIR/metallum-hdr.properties" \
         "$FI_SETTINGS_BACKUP_DIR/metallum-renderer.properties" \
         "$FI_SETTINGS_BACKUP_DIR/metallum-metalfx.properties" \
-        "$FI_SETTINGS_BACKUP_DIR/metallum-metalfx-temporal.properties"
+        "$FI_SETTINGS_BACKUP_DIR/metallum-metalfx-temporal.properties" \
+        "$FI_SETTINGS_BACKUP_DIR/metallum-thin-sss.properties" \
+        "$FI_SETTINGS_BACKUP_DIR/metallum-thin-sss.properties.absent"
     rmdir "$FI_SETTINGS_BACKUP_DIR" 2>/dev/null || return 1
     FI_SETTINGS_BACKUP_DIR=""
 }
@@ -423,6 +835,18 @@ restore_fi_runtime_settings() {
         "$METALFX_CONFIG" || restore_status=1
     cp "$FI_SETTINGS_BACKUP_DIR/metallum-metalfx-temporal.properties" \
         "$TEMPORAL_CONFIG" || restore_status=1
+    if [ -f "$FI_SETTINGS_BACKUP_DIR/metallum-thin-sss.properties" ]; then
+        cp "$FI_SETTINGS_BACKUP_DIR/metallum-thin-sss.properties" \
+            "$THIN_SSS_CONFIG" || restore_status=1
+        cmp -s "$FI_SETTINGS_BACKUP_DIR/metallum-thin-sss.properties" \
+            "$THIN_SSS_CONFIG" || restore_status=1
+    elif [ -f "$FI_SETTINGS_BACKUP_DIR/metallum-thin-sss.properties.absent" ]; then
+        rm -f "$THIN_SSS_CONFIG" || restore_status=1
+        [ ! -e "$THIN_SSS_CONFIG" ] || restore_status=1
+    else
+        echo "ERROR: Thin SSS runtime-settings backup marker is unavailable" >&2
+        restore_status=1
+    fi
 
     cmp -s "$FI_SETTINGS_BACKUP_DIR/options.txt" "$OPTIONS_FILE" \
         || restore_status=1
@@ -454,21 +878,8 @@ restore_fi_runtime_settings() {
 
 early_cleanup() {
     local original_status=$1
-    local cleanup_status=0
-
-    trap - EXIT HUP INT TERM
-    set +e
-    restore_fi_runtime_settings || cleanup_status=2
-    if [ -n "${OPTIONS_FILE_BACKUP:-}" ]; then
-        rm -f "$OPTIONS_FILE_BACKUP" || cleanup_status=2
-    fi
-    if [ "$original_status" -eq 0 ] && [ "$cleanup_status" -ne 0 ]; then
-        original_status=$cleanup_status
-    fi
-    if ! finish_transcript && [ "$original_status" -eq 0 ]; then
-        original_status=2
-    fi
-    exit "$original_status"
+    cleanup_custom_settings_spec
+    metallum_early_cleanup "$original_status"
 }
 
 case "$ROUTE_SPEC_ARGUMENT" in
@@ -824,6 +1235,7 @@ HDR_CONFIG="$RUN_DIR/config/metallum-hdr.properties"
 RENDERER_CONFIG="$RUN_DIR/config/metallum-renderer.properties"
 METALFX_CONFIG="$RUN_DIR/config/metallum-metalfx.properties"
 TEMPORAL_CONFIG="$RUN_DIR/config/metallum-metalfx-temporal.properties"
+THIN_SSS_CONFIG="$RUN_DIR/config/metallum-thin-sss.properties"
 SODIUM_OPTIONS="$RUN_DIR/config/sodium-options.json"
 SODIUM_MIXINS="$RUN_DIR/config/sodium-mixins.properties"
 RESOURCEPACKS_DIR="$RUN_DIR/resourcepacks"
@@ -838,7 +1250,9 @@ FABRIC_DEFAULT_PACKS="$RUN_DIR/data/fabric_default_resource_packs.json"
 [ -f "$FABRIC_DEFAULT_PACKS" ] || die "missing Fabric default resource-pack config"
 [ -d "$RUN_DIR/saves" ] || die "missing Minecraft saves directory: run/saves"
 
-if [ "$FI_VALIDATION" -eq 1 ] || [ "$GI_VISUAL_PROBE" -eq 1 ]; then
+if [ "$FI_VALIDATION" -eq 1 ] || [ "$GI_VISUAL_PROBE" -eq 1 ] || [ "$GI_QUALITY" -eq 1 ] \
+    || [ "$SPATIAL_UPSCALE_CONTROL" -eq 1 ] \
+    || [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
     TEMPORARY_SETTINGS=1
     [ -f "$TEMPORAL_CONFIG" ] || die "missing MetalFX temporal config"
     FI_SETTINGS_BACKUP_DIR=$(mktemp -d \
@@ -857,6 +1271,26 @@ if [ "$FI_VALIDATION" -eq 1 ] || [ "$GI_VISUAL_PROBE" -eq 1 ]; then
         die "failed to back up temporary runtime settings"
     fi
 
+    if [ -f "$THIN_SSS_CONFIG" ]; then
+        if ! cp "$THIN_SSS_CONFIG" \
+            "$FI_SETTINGS_BACKUP_DIR/metallum-thin-sss.properties"; then
+            discard_fi_settings_backup || true
+            die "failed to back up Thin SSS runtime setting"
+        fi
+    else
+        : > "$FI_SETTINGS_BACKUP_DIR/metallum-thin-sss.properties.absent" \
+            || {
+                discard_fi_settings_backup || true
+                die "failed to record the absent Thin SSS runtime setting"
+            }
+    fi
+
+    if [ "$GI_QUALITY" -eq 1 ]; then
+        GI_QUALITY_CONFIG_BEFORE=$(python3 "$GI_QUALITY_ANALYZER" config-digest \
+            "$OPTIONS_FILE" "$HDR_CONFIG" "$RENDERER_CONFIG" "$METALFX_CONFIG" "$TEMPORAL_CONFIG") \
+            || die "failed to fingerprint original G7 runtime settings"
+    fi
+
     # Install restoration before the first mutation so preflight failures and
     # HUP/INT/TERM all put the user's ignored runtime files back exactly.
     trap 'early_cleanup $?' EXIT
@@ -867,6 +1301,17 @@ if [ "$FI_VALIDATION" -eq 1 ] || [ "$GI_VISUAL_PROBE" -eq 1 ]; then
         "$SETTINGS_SPEC" "$OPTIONS_FILE" "$HDR_CONFIG" \
         "$METALFX_CONFIG" "$RENDERER_CONFIG" "$TEMPORAL_CONFIG" \
         || die "failed to apply temporary benchmark runtime settings"
+    if [ -n "$THIN_SSS_MODE" ]; then
+        mkdir -p "$(dirname "$THIN_SSS_CONFIG")" \
+            || die "failed to prepare Thin SSS runtime config directory"
+        if [ "$THIN_SSS_MODE" = on ]; then
+            THIN_SSS_SETTING=ALL
+        else
+            THIN_SSS_SETTING=OFF
+        fi
+        printf 'mode=%s\n' "$THIN_SSS_SETTING" > "$THIN_SSS_CONFIG" \
+            || die "failed to apply temporary Thin SSS runtime setting"
+    fi
 fi
 
 settings_values=$(python3 "$FIXTURE_HELPER" settings-values \
@@ -920,6 +1365,23 @@ case "$settings_field_count" in
             FI_MINIMUM_GENERATED_PERCENT FI_RENDERER_IMPROVED_LIGHTING \
             FI_RENDERER_LIGHTING_PRESET <<< "$settings_values"
         ;;
+    35)
+        { [ "$SPATIAL_FI_VALIDATION" -eq 1 ] || [ "$SPATIAL_UPSCALE_CONTROL" -eq 1 ] \
+            || [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; } \
+            || die "schema-v4 Spatial settings require a Spatial FI or upscale-control mode"
+        IFS=$'\t' read -r \
+            SETTINGS_ID SETTINGS_SPEC_SHA256 SETTINGS_SHA256 \
+            RENDER_DISTANCE SIMULATION_DISTANCE GRAPHICS_PRESET \
+            ENTITY_DISTANCE_SCALING PARTICLE_SETTING MIPMAP_LEVELS \
+            BIOME_BLEND_RADIUS MAX_FPS AO_ENABLED CLOUDS_MODE CLOUD_RANGE \
+            TEXTURE_FILTERING MAX_ANISOTROPY_BIT IMPROVED_TRANSPARENCY \
+            CONFIGURED_GUI_SCALE RESOURCE_PACKS_SHA256 SODIUM_SETTINGS_SHA256 \
+            ACTIVE_RESOURCE_PACK_IDS SODIUM_WORKER_THREADS HDR_MODE HDR_SOURCE_ENCODING \
+            HDR_BLOOM_STRENGTH HDR_STRENGTH PERSISTENT_METALFX_MODE \
+            FI_ENABLED FI_TEMPORAL_MODE FI_OVERLAY FI_MINIMUM_GENERATED_PERCENT \
+            FI_RENDERER_IMPROVED_LIGHTING FI_RENDERER_LIGHTING_PRESET \
+            FI_METHOD FI_TARGET_HZ <<< "$settings_values"
+        ;;
     34)
         [ "$FI_VALIDATION" -eq 0 ] \
             || die "schema-v3 GI_OFF settings cannot be used for FI validation"
@@ -937,7 +1399,7 @@ case "$settings_field_count" in
             BENCHMARK_RENDERER_LIGHTING_PRESET BENCHMARK_RENDERER_GI_MODE <<< "$settings_values"
         ;;
     *)
-        die "settings helper returned $settings_field_count fields instead of 27, 31, 33, or 34"
+        die "settings helper returned $settings_field_count fields instead of 27, 31, 33, 34, or 35"
         ;;
 esac
 SETTINGS_VALUES_BEFORE=$settings_values
@@ -947,12 +1409,19 @@ case "$HDR_MODE" in
     *) die "HDR mode must be off or scene for the L2 matrix (found ${HDR_MODE:-<missing>})" ;;
 esac
 require_value "$HDR_SOURCE_ENCODING" "srgb" "HDR sourceEncoding"
-require_value "$PERSISTENT_METALFX_MODE" "off" "persistent MetalFX mode"
-if [ "$TIMING_DETAIL" -eq 0 ] \
+if [ "$SPATIAL_FI_VALIDATION" -eq 1 ] || [ "$SPATIAL_UPSCALE_CONTROL" -eq 1 ] \
+    || [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    require_value "$PERSISTENT_METALFX_MODE" "spatial" "temporary Spatial FI profile mode"
+else
+    require_value "$PERSISTENT_METALFX_MODE" "off" "persistent MetalFX mode"
+fi
+if [ "$SPATIAL_UPSCALE_CONTROL" -eq 0 ] \
+    && [ "$SPATIAL_PRODUCTION_SMOKE" -eq 0 ] \
+    && [ "$TIMING_DETAIL" -eq 0 ] \
     && [ "$METAL_VALIDATION" -eq 0 ] \
     && [ "$CAPTURE_REFERENCE" -eq 0 ] \
     && [ "$FI_VALIDATION" -eq 0 ] \
-    && [ "$GI_LIVE" -eq 0 ]; then
+    && [ "$GI_LIVE" -eq 0 ] && [ "$GI_QUALITY" -eq 0 ]; then
     python3 "$ANALYZER" release-settings-contract "$SETTINGS_ID" \
         --hdr-mode "$HDR_MODE" \
         --configured-source-encoding "$HDR_SOURCE_ENCODING" \
@@ -962,22 +1431,60 @@ case "$MAX_FPS" in
     ''|*[!0-9]*) die "maxFps must be an integer (found ${MAX_FPS:-<missing>})" ;;
 esac
 if [ "$FI_VALIDATION" -eq 1 ]; then
-    require_value "$MAX_FPS" "30" "FI validation maxFps"
-    require_value "$FI_ENABLED" "true" "FI validation frame-interpolation setting"
-    require_value "$FI_TEMPORAL_MODE" "ultra_performance" "FI validation temporal mode"
-    case "$FI_TEMPORAL_MODE" in
-        quality) METALFX_MODE=TEMPORAL_QUALITY ;;
-        performance) METALFX_MODE=TEMPORAL_PERFORMANCE ;;
-        ultra_performance) METALFX_MODE=TEMPORAL_ULTRA_PERFORMANCE ;;
-        *) die "unsupported FI validation temporal mode: $FI_TEMPORAL_MODE" ;;
-    esac
-    require_value "$FI_OVERLAY" "true" "FI validation overlay setting"
-    require_value "$FI_RENDERER_IMPROVED_LIGHTING" "false" \
-        "FI validation renderer improvedLighting"
-    require_value "$FI_RENDERER_LIGHTING_PRESET" "balanced" \
-        "FI validation renderer lightingPreset"
-    require_value "$LIGHTING_PRESET" "$FI_RENDERER_LIGHTING_PRESET" \
-        "FI validation lighting preset argument"
+    if [ "$SPATIAL_FI_VALIDATION" -eq 1 ]; then
+        case "$MAX_FPS" in
+            40|50|60|80|120) ;;
+            *) die "Spatial FI source maxFps must be 40, 50, 60, 80, or 120 (found $MAX_FPS)" ;;
+        esac
+        require_value "$FI_ENABLED" "true" "Spatial FI frame-interpolation setting"
+        require_value "$FI_METHOD" "spatial" "Spatial FI profile method"
+        require_value "$FI_TEMPORAL_MODE" "off" "temporary Temporal mode disable for Spatial FI"
+        require_value "$FI_TARGET_HZ" "120" "Spatial FI output target"
+        require_value "$METALFX_MODE" "SPATIAL_FI" "Spatial FI benchmark sequence"
+        require_value "$FI_OVERLAY" "false" "Spatial FI overlay setting"
+        require_value "$FI_RENDERER_IMPROVED_LIGHTING" "true" \
+            "Spatial FI renderer improvedLighting"
+        require_value "$FI_RENDERER_LIGHTING_PRESET" "balanced" \
+            "Spatial FI renderer lightingPreset"
+        require_value "$FI_MINIMUM_GENERATED_PERCENT" "1" \
+            "Spatial FI minimum generated percent"
+        case "$ROUTE_ID:$ROUTE_KIND" in
+            hdrtest-static-v1:STATIC)
+                ;;
+            hdrtest-foliage-sss-daylight-v1:STATIC|hdrtest-foliage-sss-backlight-v1:STATIC)
+                [ -n "$THIN_SSS_MODE" ] \
+                    || die "the foliage SSS routes are reserved for Thin SSS visual captures"
+                ;;
+            hdrtest-sss-isolated-probe-v1:STATIC)
+                [ -n "$THIN_SSS_MODE" ] \
+                    || die "the isolated SSS route requires an explicit --thin-sss on or off mode"
+                ;;
+            hdrtest-spatial-fi-motion-v1:L6_DYNAMIC_SHADOW)
+                ;;
+            *)
+                die "Spatial FI validation supports only the tracked static or L6 motion route"
+                ;;
+        esac
+        FI_METHOD="spatial"
+    else
+        require_value "$MAX_FPS" "30" "FI validation maxFps"
+        require_value "$FI_ENABLED" "true" "FI validation frame-interpolation setting"
+        require_value "$FI_TEMPORAL_MODE" "ultra_performance" "FI validation temporal mode"
+        case "$FI_TEMPORAL_MODE" in
+            quality) METALFX_MODE=TEMPORAL_QUALITY ;;
+            performance) METALFX_MODE=TEMPORAL_PERFORMANCE ;;
+            ultra_performance) METALFX_MODE=TEMPORAL_ULTRA_PERFORMANCE ;;
+            *) die "unsupported FI validation temporal mode: $FI_TEMPORAL_MODE" ;;
+        esac
+        FI_METHOD="temporal"
+        require_value "$FI_OVERLAY" "true" "FI validation overlay setting"
+        require_value "$FI_RENDERER_IMPROVED_LIGHTING" "false" \
+            "FI validation renderer improvedLighting"
+        require_value "$FI_RENDERER_LIGHTING_PRESET" "balanced" \
+            "FI validation renderer lightingPreset"
+        require_value "$LIGHTING_PRESET" "$FI_RENDERER_LIGHTING_PRESET" \
+            "FI validation lighting preset argument"
+    fi
     case "$FI_MINIMUM_GENERATED_PERCENT" in
         ''|*[!0-9]*|0) die "FI minimum generated percent must be an integer from 1 to 100" ;;
     esac
@@ -988,6 +1495,33 @@ if [ "$FI_VALIDATION" -eq 1 ]; then
     ))
     actual_vsync=$(awk -F: '$1 == "enableVsync" { print $2 }' "$OPTIONS_FILE")
     require_value "$actual_vsync" "true" "FI validation VSync"
+elif [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    case "$MAX_FPS" in
+        50|60) ;;
+        *) die "Spatial production-smoke source maxFps must be 50 or 60 (found $MAX_FPS)" ;;
+    esac
+    require_value "$METALFX_MODE" "SPATIAL_FI" "Spatial production-smoke profile mode"
+    require_value "$PERSISTENT_METALFX_MODE" "spatial" "Spatial production-smoke profile mode"
+    if [ "$SPATIAL_PRODUCTION_SMOKE_FI" = "on" ]; then
+        require_value "$FI_ENABLED" "true" "Spatial production-smoke Frame Interpolation setting"
+    else
+        require_value "$FI_ENABLED" "false" "Spatial production-smoke Frame Interpolation setting"
+    fi
+    require_value "$FI_TEMPORAL_MODE" "off" "Spatial production-smoke Temporal mode"
+    require_value "$FI_METHOD" "spatial" "Spatial production-smoke Frame Interpolation method"
+    require_value "$FI_TARGET_HZ" "120" "Spatial production-smoke output target"
+    actual_vsync=$(awk -F: '$1 == "enableVsync" { print $2 }' "$OPTIONS_FILE")
+    require_value "$actual_vsync" "true" "Spatial production-smoke VSync"
+elif [ "$SPATIAL_UPSCALE_CONTROL" -eq 1 ]; then
+    case "$MAX_FPS" in
+        36|40|50|60) ;;
+        *) die "Spatial upscale control source maxFps must be 36, 40, 50, or 60 (found $MAX_FPS)" ;;
+    esac
+    require_value "$METALFX_MODE" "PERFORMANCE" "fixed Spatial 50% control mode"
+    require_value "$FI_ENABLED" "false" "Spatial upscale control frame-interpolation setting"
+    require_value "$PERSISTENT_METALFX_MODE" "spatial" "Spatial upscale control profile mode"
+    actual_vsync=$(awk -F: '$1 == "enableVsync" { print $2 }' "$OPTIONS_FILE")
+    require_value "$actual_vsync" "true" "Spatial upscale control VSync"
 else
     [ "$MAX_FPS" -ge "$MIN_MAX_FPS" ] \
         || die "maxFps must be an integer >= $MIN_MAX_FPS (found $MAX_FPS)"
@@ -1005,16 +1539,32 @@ RENDERER_INTERPOLATION=$(renderer_value frameInterpolation)
 RENDERER_VOXEL_DEBUG=$(renderer_value voxelDebugChecksum)
 RENDERER_GI_MODE=$(renderer_value globalIllumination)
 [ -n "$RENDERER_VOXEL_DEBUG" ] || RENDERER_VOXEL_DEBUG=false
-require_value "$RENDERER_SCHEMA" "5" "renderer schemaVersion"
+case "$RENDERER_SCHEMA" in
+    5|6) ;; # Schema 5 is migrated by RendererConfig; 6 is current.
+    *) die "renderer schemaVersion must be 5 or 6 (found ${RENDERER_SCHEMA:-<missing>})" ;;
+esac
 case "$RENDERER_LIGHTING" in true|false) ;; *) die "renderer improvedLighting must be true or false" ;; esac
 require_value "$RENDERER_PRESET" "$LIGHTING_PRESET" "renderer lightingPreset"
 if [ "$FI_VALIDATION" -eq 1 ]; then
-    EXPECTED_LIGHTING_MODEL=vanilla
+    if [ "$SPATIAL_FI_VALIDATION" -eq 1 ]; then
+        EXPECTED_LIGHTING_MODEL=advanced
+    else
+        EXPECTED_LIGHTING_MODEL=vanilla
+    fi
     require_value "$RENDERER_LIGHTING" "$FI_RENDERER_IMPROVED_LIGHTING" \
         "FI validation renderer improvedLighting"
     require_value "$RENDERER_PRESET" "$FI_RENDERER_LIGHTING_PRESET" \
         "FI validation renderer lightingPreset"
     require_value "$RENDERER_INTERPOLATION" "true" "renderer frameInterpolation"
+elif [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    EXPECTED_LIGHTING_MODEL=advanced
+    require_value "$RENDERER_LIGHTING" "true" "Spatial production-smoke renderer improvedLighting"
+    require_value "$RENDERER_PRESET" "balanced" "Spatial production-smoke renderer lightingPreset"
+    if [ "$SPATIAL_PRODUCTION_SMOKE_FI" = "on" ]; then
+        require_value "$RENDERER_INTERPOLATION" "true" "Spatial production-smoke renderer frameInterpolation"
+    else
+        require_value "$RENDERER_INTERPOLATION" "false" "Spatial production-smoke renderer frameInterpolation"
+    fi
 else
     EXPECTED_LIGHTING_MODEL=advanced
     require_value "$RENDERER_LIGHTING" "true" \
@@ -1022,7 +1572,8 @@ else
     require_value "$RENDERER_INTERPOLATION" "false" "renderer frameInterpolation"
 fi
 require_value "$RENDERER_VOXEL_DEBUG" "false" "renderer voxelDebugChecksum"
-if [ "$GI_LIVE" -eq 1 ] || { [ "$GI_VISUAL_PROBE" -eq 1 ] && [ "$GI_VISUAL_PROBE_ARM" = "on" ]; }; then
+if [ "$GI_LIVE" -eq 1 ] || { [ "$GI_VISUAL_PROBE" -eq 1 ] && [ "$GI_VISUAL_PROBE_ARM" = "on" ]; } \
+        || { [ "$GI_QUALITY" -eq 1 ] && [ "$GI_QUALITY_ARM" = "on" ]; }; then
     require_value "$RENDERER_GI_MODE" "dynamic" "G6 renderer globalIllumination"
 else
     require_value "$RENDERER_GI_MODE" "off" "renderer globalIllumination"
@@ -1080,7 +1631,28 @@ elif [ -n "${METALLUM_GI_G5_RECEIVER_ARM:-}" ]; then
     die "METALLUM_GI_G5_RECEIVER_ARM requires METALLUM_GI_G5_RECEIVER=1"
 fi
 RUNTIME_GI_MODE="$RENDERER_GI_MODE"
-if [ "$GI_VISUAL_PROBE" -eq 1 ]; then
+if [ "$GI_QUALITY" -eq 1 ]; then
+    [ "$GI_G2_CAPTURE_ENV" -eq 0 ] && [ "$GI_G3_INJECT_ENV" -eq 0 ] \
+        && [ "$GI_G4_TRANSPORT_ENV" -eq 0 ] && [ "$GI_G5_RECEIVER_ENV" -eq 0 ] \
+        || die "G7 quality mode rejects every private GI diagnostic flag"
+    require_value "$ROUTE_KIND" "STATIC" "G7 quality route workload"
+    python3 "$GI_QUALITY_ANALYZER" preflight --root "$ROOT" --route "$ROUTE_ID" \
+        --route-sha256 "$ROUTE_SHA256" --arm "$GI_QUALITY_ARM" --profile "$GI_QUALITY_PROFILE" \
+        --settings-id "$SETTINGS_ID" --settings-spec-sha256 "$SETTINGS_SPEC_SHA256" \
+        || die "G7 quality route/profile differs from its tracked contract"
+    if [ "$GI_QUALITY_PROFILE" = balanced-1920 ]; then
+        require_value "$WIDTH" "1920" "G7 target render width"
+        require_value "$HEIGHT" "1200" "G7 target render height"
+    else
+        require_value "$WIDTH" "3024" "G7 render width"
+        require_value "$HEIGHT" "1964" "G7 render height"
+    fi
+    require_value "$REFRESH_HZ" "120" "G7 display refresh"
+    if [ "$GI_QUALITY_PROFILE" = balanced-1920 ]; then require_value "$GRAPHICS_PRESET" "custom" "G7 target graphics preset"
+    else require_value "$GRAPHICS_PRESET" "fancy" "G7 graphics preset"; fi
+    require_value "$HDR_MODE" "scene" "G7 HDR output"
+    if [ "$GI_QUALITY_ARM" = "on" ]; then RUNTIME_GI_MODE=g6_live; else RUNTIME_GI_MODE=off; fi
+elif [ "$GI_VISUAL_PROBE" -eq 1 ]; then
     [ "$GI_G2_CAPTURE_ENV" -eq 0 ] \
         && [ "$GI_G3_INJECT_ENV" -eq 0 ] \
         && [ "$GI_G4_TRANSPORT_ENV" -eq 0 ] \
@@ -1232,7 +1804,7 @@ if [ "$TIMING_DETAIL" -eq 0 ] \
     && [ "$FI_VALIDATION" -eq 0 ] \
     && [ "$WARMUP_FRAMES" -eq 1800 ] \
     && [ "$MEASURE_FRAMES" -eq 3000 ] \
-    && [ "$GI_LIVE" -eq 0 ]; then
+    && [ "$GI_LIVE" -eq 0 ] && [ "$GI_QUALITY" -eq 0 ]; then
     RELEASE_PROFILE_CANDIDATE=1
 fi
 metallum_require_release_gi_off \
@@ -1306,22 +1878,32 @@ TRANSCRIPT_TEE_PID=$!
 exec > "$TRANSCRIPT_PIPE" 2>&1
 rm -f "$TRANSCRIPT_PIPE"
 TRANSCRIPT_ACTIVE=1
-if [ "$FI_VALIDATION" -eq 0 ] && [ "$GI_VISUAL_PROBE" -eq 0 ]; then
+if [ "$FI_VALIDATION" -eq 0 ] && [ "$GI_VISUAL_PROBE" -eq 0 ] && [ "$GI_QUALITY" -eq 0 ] \
+    && [ "$SPATIAL_UPSCALE_CONTROL" -eq 0 ] \
+    && [ "$SPATIAL_PRODUCTION_SMOKE" -eq 0 ]; then
     trap 'transcript_only_cleanup $?' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
 fi
 
-echo "Metallum benchmark preflight passed"
-echo "  display: $MONITOR_NAME, ${WIDTH}x${HEIGHT}@${REFRESH_HZ}, exclusive fullscreen"
-if [ "$FI_VALIDATION" -eq 1 ]; then
+if [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    echo "Metallum ordinary-client Spatial FI smoke preflight passed"
+    echo "  display: interactive client, expected scaler output ${WIDTH}x${HEIGHT}"
+else
+    echo "Metallum benchmark preflight passed"
+    echo "  display: $MONITOR_NAME, ${WIDTH}x${HEIGHT}@${REFRESH_HZ}, exclusive fullscreen"
+fi
+if [ "$FI_VALIDATION" -eq 1 ] || [ "$SPATIAL_UPSCALE_CONTROL" -eq 1 ] \
+    || [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
     echo "  pacing: VSync on, maxFps=$MAX_FPS"
 else
     echo "  pacing: VSync off, maxFps=$MAX_FPS"
 fi
 echo "  scene: output=$HDR_MODE, source=sRGB, lighting=$EXPECTED_LIGHTING_MODEL ($RENDERER_LIGHTING/$LIGHTING_PRESET), renderer-schema=$RENDERER_SCHEMA, bloom=$HDR_BLOOM_STRENGTH, strength=$HDR_STRENGTH"
-if [ "$GI_VISUAL_PROBE" -eq 1 ]; then
+if [ "$GI_QUALITY" -eq 1 ]; then
+    echo "GI_QUALITY_REQUEST arm=$GI_QUALITY_ARM runtime=$RUNTIME_GI_MODE tier=$GI_QUALITY_TIER route=$ROUTE_ID status=REQUESTED"
+elif [ "$GI_VISUAL_PROBE" -eq 1 ]; then
     echo "GI_VISUAL_PROBE_REQUEST arm=$GI_VISUAL_PROBE_ARM runtime=$RUNTIME_GI_MODE clone_only=true non_attested=true route=$ROUTE_ID status=REQUESTED"
 elif [ "$RUNTIME_GI_MODE" = "g6_live" ]; then
     echo "GI_G6_REQUEST mode=g6_live persistent=true dynamic=true receiver=true diagnostic_flags=false route=$ROUTE_ID status=REQUESTED"
@@ -1337,12 +1919,47 @@ fi
 echo "  settings: $SETTINGS_ID ($SETTINGS_SHA256; spec $SETTINGS_SPEC_SHA256)"
 echo "  workload: preset=$GRAPHICS_PRESET, render/simulation=${RENDER_DISTANCE}/${SIMULATION_DISTANCE}, entities=$ENTITY_DISTANCE_SCALING, particles=$PARTICLE_SETTING, mipmaps=$MIPMAP_LEVELS"
 echo "  runtime contract: GUI scale=auto, Sodium workers=$SODIUM_WORKER_THREADS, packs=$ACTIVE_RESOURCE_PACK_IDS"
-echo "  MetalFX: $METALFX_MODE (persistent config remains off)"
+if [ "$SPATIAL_FI_VALIDATION" -eq 1 ]; then
+    echo "  MetalFX: Spatial FI validation route=$ROUTE_ID (temporary runtime settings restored byte-for-byte)"
+    if [ -n "$THIN_SSS_MODE" ]; then
+        echo "  Thin Material SSS: $THIN_SSS_MODE (temporary; byte restore enabled)"
+        echo "  FI cadence: diagnostic only for this non-attested visual capture; transport checks remain active"
+    fi
+    if [ -n "$SPATIAL_SOURCE_CAP_FPS" ]; then
+        echo "  source-cap diagnostic: maxFps=$SPATIAL_SOURCE_CAP_FPS (only temporary profile/options differ)"
+    fi
+    if [ -n "$SPATIAL_SOURCE_CAP_SEQUENCE" ]; then
+        echo "  source-cap sequence diagnostic: $SPATIAL_SOURCE_CAP_SEQUENCE FPS, $SPATIAL_SOURCE_CAP_SEQUENCE_PHASE_FRAMES successfully presented sources per phase; measurement=$MEASURE_FRAMES frames"
+    fi
+elif [ "$SPATIAL_UPSCALE_CONTROL" -eq 1 ]; then
+    echo "  MetalFX: fixed Spatial 50% upscale control; frame interpolation disabled (temporary settings restored byte-for-byte)"
+    if [ -n "$SPATIAL_SOURCE_CAP_FPS" ]; then
+        echo "  source-cap diagnostic: maxFps=$SPATIAL_SOURCE_CAP_FPS (only temporary profile/options differ)"
+    fi
+    if [ -n "$SPATIAL_SOURCE_CAP_SEQUENCE" ]; then
+        echo "  source-cap sequence diagnostic: $SPATIAL_SOURCE_CAP_SEQUENCE FPS, $SPATIAL_SOURCE_CAP_SEQUENCE_PHASE_FRAMES successfully presented sources per phase; measurement=$MEASURE_FRAMES frames"
+    fi
+elif [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    echo "  MetalFX: fixed Spatial 50% production smoke, FI=$SPATIAL_PRODUCTION_SMOKE_FI (temporary settings restored byte-for-byte)"
+    echo "  launch: ordinary client, no benchmark controller, Night Stability workload, or GPU timing; use manual camera motion and quit normally"
+else
+    echo "  MetalFX: $METALFX_MODE (persistent config remains off)"
+fi
+if [ "$METAL_VALIDATION" -eq 1 ]; then
+    echo "  Metal Shader Validation: enabled (MTL_SHADER_VALIDATION=${MTL_SHADER_VALIDATION:-unset})"
+else
+    echo "  Metal API/Shader Validation: disabled (runner clears validation variables)"
+fi
+if [ "$NIGHT_STABILITY_ENV" -eq 1 ]; then
+    echo "  route stability: profile=$NIGHT_STABILITY_PROFILE, runner-owned clone only, non-attested"
+fi
 if [ "$VERTEX_REFLECTION_EXPERIMENT" -eq 1 ]; then
     echo "  water reflection: $WATER_REFLECTION_QUALITY (face=$WATER_REFLECTION_FACE_AWARE, first-surface=$WATER_REFLECTION_FIRST_SURFACE, confidence=$WATER_REFLECTION_CONFIDENCE)"
 fi
 if [ "$FI_VALIDATION" -eq 1 ]; then
-    echo "  Frame Interpolation: required, overlay=$FI_OVERLAY, minimum generated=$FI_MINIMUM_GENERATED_FRAMES/$MEASURE_FRAMES ($FI_MINIMUM_GENERATED_PERCENT%)"
+    echo "  Frame Interpolation: required method=$FI_METHOD target=${FI_TARGET_HZ}Hz overlay=$FI_OVERLAY, minimum generated=$FI_MINIMUM_GENERATED_FRAMES/$MEASURE_FRAMES ($FI_MINIMUM_GENERATED_PERCENT%)"
+elif [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    echo "  Frame Interpolation: requested=$SPATIAL_PRODUCTION_SMOKE_FI method=spatial target=120Hz"
 fi
 echo "  route: $ROUTE_ID ($ROUTE_SHA256)"
 case "$ROUTE_KIND" in
@@ -1363,13 +1980,19 @@ echo "  fixture: $FIXTURE_ID ($FIXTURE_SHA256, read-only)"
 echo "  player: $PLAYER_NAME / $PLAYER_UUID"
 echo "  pose: $DIMENSION [$POSITION_X, $POSITION_Y, $POSITION_Z] yaw=$YAW pitch=$PITCH"
 echo "  clock/weather/simulation: tick=$CLOCK_TICKS paused, clear=$CLEAR_WEATHER_TICKS ticks, frozen"
-echo "  frames: $WARMUP_FRAMES warmup + $MEASURE_FRAMES measurement"
+if [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    echo "  run: ordinary interactive client, ends when closed normally"
+else
+    echo "  frames: $WARMUP_FRAMES warmup + $MEASURE_FRAMES measurement"
+fi
 echo "  commit: $commit ($worktree_state worktree state)"
 echo "  source: $SOURCE_SHA256"
 echo "  raw report: $RAW_REPORT"
 echo "  transcript: $TRANSCRIPT_LOG"
 if [ "$CAPTURE_REFERENCE" -eq 1 ]; then
     echo "  reference capture: enabled (performance result will not be attested)"
+elif [ "$SPATIAL_FI_VALIDATION" -eq 1 ]; then
+    echo "  reference capture: disabled"
 fi
 
 if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
@@ -1546,9 +2169,25 @@ cleanup() {
             restore_fi_runtime_settings 1 || cleanup_status=2
         fi
     fi
+    cleanup_custom_settings_spec
 
     if [ "$original_status" -eq 0 ] && [ "$cleanup_status" -ne 0 ]; then
         original_status=$cleanup_status
+    fi
+    if [ "$original_status" -ne 0 ]; then
+        failure_stage=early
+        if [ "$cleanup_status" -ne 0 ]; then
+            failure_stage=teardown
+        elif [ -n "${MINECRAFT_LOG:-}" ] && [ -f "$MINECRAFT_LOG" ] \
+            && grep -Fq "METALLUM_BENCHMARK EVENT=FAIL" "$MINECRAFT_LOG"; then
+            failure_stage=measurement
+        fi
+        FAILURE_REASON=${FAILURE_REASON:-"benchmark exited with status $original_status"}
+        if ! metallum_write_failure_report "$original_status" "$failure_stage"; then
+            echo "ERROR: failed to persist benchmark failure report: $SUMMARY_JSON" >&2
+        else
+            echo "Benchmark diagnostic report saved with acceptance_status=FAIL: $SUMMARY_JSON"
+        fi
     fi
     if [ "$original_status" -eq 0 ] \
         && [ "$cleanup_status" -eq 0 ] \
@@ -1561,9 +2200,29 @@ cleanup() {
             original_status=2
         fi
     fi
+    if [ "${GI_QUALITY:-0}" -eq 1 ] && [ "$original_status" -eq 0 ]; then
+        local quality_config_after=""
+        quality_config_after=$(python3 "$GI_QUALITY_ANALYZER" config-digest \
+            "$OPTIONS_FILE" "$HDR_CONFIG" "$RENDERER_CONFIG" "$METALFX_CONFIG" "$TEMPORAL_CONFIG")
+        if [ "$?" -ne 0 ] || [ "$quality_config_after" != "$GI_QUALITY_CONFIG_BEFORE" ]; then
+            echo "ERROR: G7 original runtime settings were not restored byte-for-byte" >&2
+            original_status=2
+        else
+            echo "GI_QUALITY_TEARDOWN arm=$GI_QUALITY_ARM tier=$GI_QUALITY_TIER source_sha256=$SOURCE_SHA256 artifact_sha256=$ARTIFACT_SHA256 fixture_sha256=$fixture_after config_before=$GI_QUALITY_CONFIG_BEFORE config_after=$quality_config_after process_quiescent=true temporary_world_removed=true status=PASS"
+        fi
+    fi
     [ -z "${OPTIONS_FILE_BACKUP:-}" ] || rm -f "$OPTIONS_FILE_BACKUP"
     if ! finish_transcript && [ "$original_status" -eq 0 ]; then
         original_status=2
+    fi
+    if [ "${GI_QUALITY_PENDING:-0}" -eq 1 ] && [ "$original_status" -eq 0 ]; then
+        if ! python3 "$GI_QUALITY_ANALYZER" receipt --root "$ROOT" \
+            --raw "$RAW_REPORT" --log "$MINECRAFT_LOG" --transcript "$TRANSCRIPT_LOG" \
+            --console "$CONSOLE_LOG" --arm "$GI_QUALITY_ARM" --tier "$GI_QUALITY_TIER" \
+            --output "$OUTPUT_DIR/$stem.gi-quality.json"; then
+            echo "ERROR: failed to seal the G7 quality-cost receipt" >&2
+            original_status=2
+        fi
     fi
     exit "$original_status"
 }
@@ -1604,16 +2263,20 @@ if [ "$METAL_VALIDATION" -eq 0 ]; then
     unset MTL_SHADER_VALIDATION
     unset MTL_SHADER_VALIDATION_REPORT_TO_STDERR
 fi
-case "${METALLUM_GPU_CAPTURE:-0}" in
-    0) unset MTL_CAPTURE_ENABLED MTL_CAPTURE_WAIT_FOR_SIGNAL ;;
-    1)
-        # Explicit diagnostic-only escape hatch for gpucapture. It is never part of a
-        # timing/attestation run: wait at MTLDevice creation until the capture client attaches.
-        export MTL_CAPTURE_ENABLED=1
-        export MTL_CAPTURE_WAIT_FOR_SIGNAL=1
-        ;;
-    *) die "METALLUM_GPU_CAPTURE must be 0 or 1" ;;
-esac
+if [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    unset METALLUM_GPU_CAPTURE MTL_CAPTURE_ENABLED MTL_CAPTURE_WAIT_FOR_SIGNAL
+else
+    case "${METALLUM_GPU_CAPTURE:-0}" in
+        0) unset MTL_CAPTURE_ENABLED MTL_CAPTURE_WAIT_FOR_SIGNAL ;;
+        1)
+            # Explicit diagnostic-only escape hatch for gpucapture. It is never part of a
+            # timing/attestation run: wait at MTLDevice creation until the capture client attaches.
+            export MTL_CAPTURE_ENABLED=1
+            export MTL_CAPTURE_WAIT_FOR_SIGNAL=1
+            ;;
+        *) die "METALLUM_GPU_CAPTURE must be 0 or 1" ;;
+    esac
+fi
 unset MTL_HUD_ENABLED
 unset MTL_HUD_LOG_ENABLED
 unset METAL_DEVICE_WRAPPER_TYPE
@@ -1644,7 +2307,41 @@ if [ "$GI_G5_RECEIVER_ENV" -eq 1 ]; then
     # toggles dormant for the rest of this diagnostic process.
     VERTEX_REFLECTION_JAVA_TOOL_OPTIONS="${VERTEX_REFLECTION_JAVA_TOOL_OPTIONS} -Dmetallum.planar_reflections=false"
 fi
+launch_minecraft_client() {
+    local client_args="--username $PLAYER_NAME --uuid $PLAYER_UUID --quickPlaySingleplayer $RUN_WORLD_NAME"
+    if [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+        local smoke_env_name
+        for smoke_env_name in ${!METALLUM_BENCHMARK@}; do
+            unset "$smoke_env_name"
+        done
+        unset METALLUM_NIGHT_STABILITY METALLUM_NIGHT_STABILITY_PROFILE \
+            METALLUM_NIGHT_WORLD_PATH METALLUM_NIGHT_WORLD_TOKEN \
+            METALLUM_GPU_TIMING METALLUM_GPU_TIMING_DETAIL METALLUM_GPU_TIMING_REPORT \
+            METALLUM_L2_WIDTH METALLUM_L2_HEIGHT METALLUM_L2_REFRESH_HZ \
+            METALLUM_L2_WARMUP_FRAMES METALLUM_L2_MEASURE_FRAMES \
+            METALLUM_L2_TIMING_DETAIL METALLUM_L2_METAL_VALIDATION \
+            METALLUM_L2_REFERENCE_OUTPUT_DIR METALLUM_GPU_CAPTURE \
+            MTL_CAPTURE_ENABLED MTL_CAPTURE_WAIT_FOR_SIGNAL \
+            METALLUM_GI_G2_CAPTURE METALLUM_GI_G3_INJECT METALLUM_GI_G4_TRANSPORT \
+            METALLUM_GI_G5_RECEIVER METALLUM_GI_G5_RECEIVER_ARM METALLUM_GI_G6_DEBUG_PROBE \
+            METALLUM_FI_IMAGE_PROBE_FULL_FRAME METALLUM_FI_IMAGE_PROBE_MAX_TICKETS \
+            METALLUM_FI_IMAGE_PROBE_DIR METALLUM_FI_IMAGE_PROBE_MIN_FRAME_ID
+    else
+        # All timed routes use the game display. Interactive smoke keeps normal window handling.
+        client_args="--fullscreen $client_args"
+    fi
+    local fi_diagnostics=false
+    if [ "$FI_VALIDATION" -eq 1 ] || [ "$SPATIAL_PRODUCTION_SMOKE_FI" = "on" ]; then
+        fi_diagnostics=true
+    fi
+    exec ./gradlew --no-daemon "-Dmetallum.frameInterpolation.experimental=$fi_diagnostics" runClient --console=plain \
+        "--args=$client_args"
+}
 set +e
+METALLUM_NIGHT_STABILITY="$NIGHT_STABILITY_ENV" \
+METALLUM_NIGHT_STABILITY_PROFILE="$NIGHT_STABILITY_PROFILE" \
+METALLUM_NIGHT_WORLD_PATH="$RUN_WORLD_PATH" \
+METALLUM_NIGHT_WORLD_TOKEN="$RUN_WORLD_TOKEN" \
 METALLUM_GI_G2_CAPTURE="$GI_G2_CAPTURE_ENV" \
 METALLUM_GI_G3_INJECT="$GI_G3_INJECT_ENV" \
 METALLUM_GI_G4_TRANSPORT="$GI_G4_TRANSPORT_ENV" \
@@ -1653,6 +2350,8 @@ METALLUM_GI_G5_RECEIVER_ARM="$GI_G5_RECEIVER_ARM" \
 METALLUM_BENCHMARK_FI_REQUIRED="$FI_REQUIRED_ENV" \
 METALLUM_BENCHMARK_FI_OVERLAY="$FI_OVERLAY_ENV" \
 METALLUM_BENCHMARK_FI_MIN_GENERATED="$FI_MINIMUM_GENERATED_FRAMES" \
+METALLUM_BENCHMARK_FI_METHOD="$FI_METHOD" \
+METALLUM_BENCHMARK_FI_TARGET_HZ="$FI_TARGET_HZ" \
 METALLUM_BENCHMARK=1 \
 METALLUM_BENCHMARK_MONITOR="$MONITOR_NAME" \
 METALLUM_BENCHMARK_WIDTH="$WIDTH" \
@@ -1660,8 +2359,9 @@ METALLUM_BENCHMARK_HEIGHT="$HEIGHT" \
 METALLUM_BENCHMARK_REFRESH_HZ="$REFRESH_HZ" \
 METALLUM_BENCHMARK_WARMUP_FRAMES="$WARMUP_FRAMES" \
 METALLUM_BENCHMARK_MEASURE_FRAMES="$MEASURE_FRAMES" \
+METALLUM_BENCHMARK_SOURCE_CAP_SEQUENCE="$SPATIAL_SOURCE_CAP_SEQUENCE" \
+METALLUM_BENCHMARK_SOURCE_CAP_PHASE_FRAMES="$SPATIAL_SOURCE_CAP_SEQUENCE_PHASE_FRAMES" \
 METALLUM_BENCHMARK_SEQUENCE="$METALFX_MODE" \
-METALLUM_BENCHMARK_CURRENT_WINDOW=0 \
 METALLUM_BENCHMARK_EXPECTED_LIGHTING_MODEL="$EXPECTED_LIGHTING_MODEL" \
 METALLUM_BENCHMARK_GI_MODE="$RUNTIME_GI_MODE" \
 METALLUM_VERTEX_REFLECTION_EXPERIMENT="$VERTEX_REFLECTION_EXPERIMENT" \
@@ -1670,6 +2370,7 @@ METALLUM_BENCHMARK_WATER_REFLECTION_FIRST_SURFACE="$WATER_REFLECTION_FIRST_SURFA
 METALLUM_BENCHMARK_WATER_REFLECTION_CONFIDENCE="$WATER_REFLECTION_CONFIDENCE" \
 JAVA_TOOL_OPTIONS="$VERTEX_REFLECTION_JAVA_TOOL_OPTIONS" \
 METALLUM_BENCHMARK_SCREENSHOTS="$CAPTURE_REFERENCE" \
+METALLUM_BENCHMARK_FI_CADENCE_DIAGNOSTIC_ONLY="$FI_CADENCE_DIAGNOSTIC_ONLY" \
 METALLUM_BENCHMARK_COMMIT="$commit" \
 METALLUM_BENCHMARK_DIRTY="$dirty_flag" \
 METALLUM_BENCHMARK_SOURCE_SHA256="$SOURCE_SHA256" \
@@ -1812,8 +2513,7 @@ METALLUM_GI_G6_DEBUG_PROBE="$GI_G6_DEBUG_PROBE" \
 METALLUM_GPU_TIMING="$GPU_TIMING_ENV" \
 METALLUM_GPU_TIMING_DETAIL="$TIMING_DETAIL" \
 METALLUM_GPU_TIMING_REPORT="$RAW_REPORT" \
-    ./gradlew --no-daemon runClient --console=plain \
-        "--args=--username $PLAYER_NAME --uuid $PLAYER_UUID --quickPlaySingleplayer $RUN_WORLD_NAME" \
+    launch_minecraft_client \
         2>&1 | tee "$CONSOLE_LOG"
 pipeline_status=("${PIPESTATUS[@]}")
 gradle_status=${pipeline_status[0]}
@@ -1830,6 +2530,17 @@ fi
     || die "failed to preserve Gradle output in console/transcript artifacts"
 [ -s "$MINECRAFT_LOG" ] || die "Minecraft did not produce a fresh log"
 [ "$latest_mtime" -ge "$start_epoch" ] || die "Minecraft log predates this benchmark run"
+
+if [ "$SPATIAL_PRODUCTION_SMOKE" -eq 1 ]; then
+    grep -Fq "MetalFX spatial scaler ready: 960x600 -> ${WIDTH}x${HEIGHT}" "$CONSOLE_LOG" \
+        || die "ordinary-client smoke did not initialize the fixed 50% Spatial scaler"
+    if grep -Eq 'METALLUM_BENCHMARK EVENT=|METALLUM_NIGHT_STABILITY EVENT=|GPU timing \(measure segment' \
+        "$MINECRAFT_LOG" "$CONSOLE_LOG"; then
+        die "ordinary-client smoke unexpectedly activated benchmark, Night Stability, or GPU timing instrumentation"
+    fi
+    echo "Spatial FI production smoke exited normally; disposable clone and temporary settings will be restored by guarded teardown"
+    exit 0
+fi
 
 if grep -Fq "METALLUM_BENCHMARK EVENT=FAIL" "$MINECRAFT_LOG"; then
     grep -F "METALLUM_BENCHMARK EVENT=FAIL" "$MINECRAFT_LOG" >&2 || true
@@ -2009,7 +2720,7 @@ if [ "$GI_VISUAL_PROBE" -eq 1 ]; then
         || die "GI visual probe did not capture four distinct rendered camera poses"
 fi
 
-if [ "$RUNTIME_GI_MODE" = "g6_live" ] && [ "$GI_VISUAL_PROBE" -eq 0 ]; then
+if [ "$RUNTIME_GI_MODE" = "g6_live" ] && [ "$GI_VISUAL_PROBE" -eq 0 ] && [ "$GI_QUALITY" -eq 0 ]; then
     g6_admission_prefix="METALLUM_BENCHMARK EVENT=GI_G6_ADMISSION "
     g6_admission_count=$(grep -Fc "$g6_admission_prefix" "$MINECRAFT_LOG" || true)
     [ "$g6_admission_count" -eq 1 ] \
@@ -2273,7 +2984,7 @@ if [ "$ROUTE_KIND" = "L6_DYNAMIC_SHADOW" ]; then
             expected_coverage_budget="candidates_min=5 candidates_max=5 selected_min=1 selected_max=1 dropped_min=4 dropped_max=4 rays_min=1536 rays_max=1536 ready_min=1 ready_max=1"
             expected_coverage_pages="pages_bytes_min=49152 pages_bytes_max=49152"
             ;;
-        balanced)
+        balanced|high)
             expected_dynamic="candidates=5 selected=2 dropped=3 held=true dispatches=1 rays=12288 ready=2 fallback=0 coverage_miss=0"
             expected_dynamic_pages="failures=0 pages_bytes=393216"
             expected_coverage_budget="candidates_min=5 candidates_max=5 selected_min=2 selected_max=2 dropped_min=3 dropped_max=3 rays_min=12288 rays_max=12288 ready_min=2 ready_max=2"
@@ -2646,7 +3357,7 @@ esac
 complete="METALLUM_BENCHMARK EVENT=COMPLETE segments=1 measured_frames=$MEASURE_FRAMES framebuffer=${WIDTH}x${HEIGHT}"
 complete_count=$(grep -Fc "$complete" "$MINECRAFT_LOG" || true)
 [ "$complete_count" -eq 1 ] || die "expected exactly one matching COMPLETE marker (found $complete_count)"
-if [ "$RUNTIME_GI_MODE" = "g6_live" ] && [ "$GI_VISUAL_PROBE" -eq 0 ]; then
+if [ "$RUNTIME_GI_MODE" = "g6_live" ] && [ "$GI_VISUAL_PROBE" -eq 0 ] && [ "$GI_QUALITY" -eq 0 ]; then
     complete_line=$(grep -nF "$complete" "$MINECRAFT_LOG" | cut -d: -f1)
     [ "$g6_final_line" -lt "$complete_line" ] \
         || die "G6 final census must precede COMPLETE"
@@ -2723,12 +3434,21 @@ if [ "$FI_VALIDATION" -eq 1 ]; then
         echo "FI reference capture validated: $reference_screenshot"
         echo "  sha256: $(shasum -a 256 "$reference_screenshot" | awk '{print $1}')"
     fi
-    echo "FI validation passed: $fi_generated_delta generated frames reached the display"
+    if [ -n "$THIN_SSS_MODE" ]; then
+        echo "FI visual diagnostic completed: $fi_generated_delta generated frames reached the display; cadence remains diagnostic"
+    else
+        echo "FI validation passed: $fi_generated_delta generated frames reached the display"
+    fi
     echo "  evidence: exact CAMetalDrawable presented-handler counter in $MINECRAFT_LOG"
     echo "  console log: $CONSOLE_LOG"
     echo "  transcript: $TRANSCRIPT_LOG"
     ATTEST_PENDING=0
     exit 0
+fi
+if [ "$GI_QUALITY" -eq 1 ]; then
+    python3 "$GI_QUALITY_ANALYZER" check-log --log "$MINECRAFT_LOG" \
+        --arm "$GI_QUALITY_ARM" --route "$ROUTE_ID" --profile "$GI_QUALITY_PROFILE" --warmup "$WARMUP_FRAMES" \
+        --frames "$MEASURE_FRAMES" || die "G7 static admission/stable/final proof failed"
 fi
 [ -s "$RAW_REPORT" ] || die "GPU timing JSONL report is missing or empty"
 
@@ -2833,4 +3553,9 @@ if [ -n "$RELEASE_ARG" ]; then
     ATTEST_PENDING=1
 else
     ATTEST_PENDING=0
+fi
+
+if [ "$GI_QUALITY" -eq 1 ]; then
+    ATTEST_PENDING=0
+    GI_QUALITY_PENDING=1
 fi

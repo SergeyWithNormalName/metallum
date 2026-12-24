@@ -43,7 +43,7 @@ public enum GiSemanticMaterial {
             case STONE -> STONE;
             case WOOD -> WOOD;
             case POROUS -> POROUS;
-            case SMOOTH_DIELECTRIC -> SMOOTH_DIELECTRIC;
+            case SMOOTH_DIELECTRIC, ICE, PACKED_ICE -> SMOOTH_DIELECTRIC;
             case METAL -> METAL;
             case GLASS -> GLASS;
             case WATER -> WATER;

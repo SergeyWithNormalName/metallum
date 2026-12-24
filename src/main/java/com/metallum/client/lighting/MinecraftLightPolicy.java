@@ -7,12 +7,28 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.BaseTorchBlock;
+import net.minecraft.world.level.block.LanternBlock;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import com.metallum.client.lighting.LightTemplate.EmitterShape;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 
 /** Deterministic L3 point-light defaults expressed directly in scene-linear RGB. */
 public final class MinecraftLightPolicy {
+    private static final float MOLTEN_GREEN = 0.08f;
+    private static final float MOLTEN_BLUE = 0.004f;
+
+    // Extraction and compaction preserve the vanilla emitter palette. Only an
+    // emissive fluid can set denseCellEligible. Unknown fluids are neutral.
+    public static boolean isLavaEmitter(AdvancedLight light) {
+        return light.denseCellEligible() && light.kind() == LightSourceKind.BLOCK
+                && light.red() == 1.0f && light.green() == MOLTEN_GREEN && light.blue() == MOLTEN_BLUE;
+    }
+
     private MinecraftLightPolicy() {
     }
 
@@ -30,7 +46,15 @@ public final class MinecraftLightPolicy {
         if (emission <= 0) {
             return null;
         }
-        float[] color = linearEmissionColor(cell.colorState());
+        // Direct radiance can exceed one. Keep the GI seed palette in [0,1].
+        float[] color;
+        if (cell.colorState().is(Blocks.GLOWSTONE)) {
+            color = new float[]{1.55F, 1.02F, 0.30F};
+        } else if (cell.colorState().is(Blocks.SHROOMLIGHT)) {
+            color = new float[]{1.14F, 0.30F, 0.06F};
+        } else {
+            color = linearEmissionColor(cell.colorState());
+        }
         float normalized = emission / 15.0F;
         float radius = 1.5F + 0.75F * emission;
         float intensity = 0.15F + 3.0F * normalized * (float) Math.sqrt(normalized);
@@ -45,8 +69,23 @@ public final class MinecraftLightPolicy {
                 color[2],
                 intensity,
                 priorityForEmission(emission),
-                cell.denseCellEligible()
+                cell.denseCellEligible(),
+                emitterShape(state)
         );
+    }
+
+    private static EmitterShape emitterShape(BlockState state) {
+        if (state.isSolidRender()) return EmitterShape.CUBE;
+        if (state.getBlock() instanceof LanternBlock) return EmitterShape.LANTERN;
+        if (!(state.getBlock() instanceof BaseTorchBlock)) return EmitterShape.NONE;
+        if (!state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) return EmitterShape.TORCH;
+        return switch (state.getValue(BlockStateProperties.HORIZONTAL_FACING)) {
+            case EAST -> EmitterShape.EAST;
+            case WEST -> EmitterShape.WEST;
+            case SOUTH -> EmitterShape.SOUTH;
+            case NORTH -> EmitterShape.NORTH;
+            default -> EmitterShape.TORCH;
+        };
     }
 
     public static AdvancedLight entity(
@@ -141,8 +180,14 @@ public final class MinecraftLightPolicy {
                 held.profile.priority,
                 false,
                 ShadowEmitterFootprint.empty(),
-                LocalShadowSourceClass.CAMERA_HELD
+                LocalShadowSourceClass.CAMERA_HELD,
+                heldEmitterShape(player.getItemInHand(held.hand).getItem())
         );
+    }
+
+    static EmitterShape heldEmitterShape(Item held) {
+        return held instanceof BlockItem item
+                ? emitterShape(item.getBlock().defaultBlockState()) : EmitterShape.NONE;
     }
 
     /** Main hand wins exact ties, matching the ordinary carried-light policy. */
@@ -173,6 +218,15 @@ public final class MinecraftLightPolicy {
         return emissiveCell(state).emission();
     }
 
+    /** True when a committed edit removes or changes some of the previous source's light. */
+    public static boolean reducesBlockEmission(final BlockState oldState, final BlockState newState) {
+        EmissiveCell previous = emissiveCell(oldState);
+        EmissiveCell next = emissiveCell(newState);
+        return previous.emission() > 0
+                && (previous.emission() > next.emission()
+                || previous.colorState().getBlock() != next.colorState().getBlock());
+    }
+
     /**
      * Returns whether a committed state transition leaves the static L3 light profile unchanged.
      * This deliberately accepts only identical non-zero emissive cells, so removals, dimming and
@@ -190,7 +244,8 @@ public final class MinecraftLightPolicy {
         return oldCell.emission() > 0
                 && oldCell.emission() == newCell.emission()
                 && oldCell.colorState().getBlock() == newCell.colorState().getBlock()
-                && oldCell.denseCellEligible() == newCell.denseCellEligible();
+                && oldCell.denseCellEligible() == newCell.denseCellEligible()
+                && oldState.isSolidRender() == newState.isSolidRender();
     }
 
     static int priorityForEmission(final int emission) {
@@ -221,6 +276,9 @@ public final class MinecraftLightPolicy {
             return new float[]{1.0F, 1.0F, 1.0F};
         }
         String path = id.getPath();
+        if (path.equals("ice_crystal")) {
+            return new float[]{0.10F, 0.39F, 1.0F};
+        }
         if (path.contains("soul_")) {
             return new float[]{0.035F, 0.34F, 1.0F};
         }
@@ -282,7 +340,7 @@ public final class MinecraftLightPolicy {
             return new float[]{0.78F, 0.64F, 1.0F};
         }
         if (path.contains("lava") || path.contains("magma") || path.endsWith("fire")) {
-            return new float[]{1.0F, 0.08F, 0.004F};
+            return new float[]{1.0F, MOLTEN_GREEN, MOLTEN_BLUE};
         }
         if (path.contains("glow_lichen")) {
             return new float[]{0.22F, 0.79F, 0.36F};

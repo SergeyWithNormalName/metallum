@@ -12,6 +12,13 @@ public record GiEnvironmentSource(
         float skyRed, float skyGreen, float skyBlue
 ) {
     private static final float QUANTUM = 1.0F / 4096.0F;
+    /** Placed-local-source GI by default; the renderer's direct/ambient L4 descriptor is unchanged. */
+    private static final boolean LOCAL_EMITTERS_ONLY =
+            Boolean.parseBoolean(System.getProperty("metallum.gi.local_emitters_only", "true"));
+
+    public static boolean localEmittersOnlyRequested() {
+        return LOCAL_EMITTERS_ONLY;
+    }
 
     public GiEnvironmentSource {
         if (epoch <= 0L) {
@@ -49,9 +56,18 @@ public record GiEnvironmentSource(
 
     /** Allocation-free digest for observing whether a latched G4 source became stale. */
     public static long quantizedDigest(final EnvironmentDescriptor descriptor) {
+        return quantizedDigest(descriptor, LOCAL_EMITTERS_ONLY);
+    }
+
+    static long quantizedDigest(
+            final EnvironmentDescriptor descriptor, final boolean localEmittersOnly
+    ) {
         Objects.requireNonNull(descriptor, "descriptor");
         if (descriptor.medium() != EnvironmentDescriptor.Medium.AIR) {
             throw new IllegalArgumentException("G3 environment must be extracted for AIR");
+        }
+        if (localEmittersOnly) {
+            return quantizedDigest(0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F);
         }
         float x = descriptor.toLightX();
         float y = descriptor.toLightY();
@@ -111,9 +127,22 @@ public record GiEnvironmentSource(
             final long epoch,
             final EnvironmentDescriptor descriptor
     ) {
+        return fromDescriptor(epoch, descriptor, LOCAL_EMITTERS_ONLY);
+    }
+
+    static GiEnvironmentSource fromDescriptor(
+            final long epoch, final EnvironmentDescriptor descriptor,
+            final boolean localEmittersOnly
+    ) {
         Objects.requireNonNull(descriptor, "descriptor");
         if (descriptor.medium() != EnvironmentDescriptor.Medium.AIR) {
             throw new IllegalArgumentException("G3 environment must be extracted for AIR");
+        }
+        if (localEmittersOnly) {
+            // Restrict only this GI injection packet, not the renderer's immutable L4 descriptor.
+            // Direction must also be zero: invisible celestial motion cannot rotate GI identity.
+            return new GiEnvironmentSource(epoch,
+                    0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F);
         }
         return new GiEnvironmentSource(
                 epoch,

@@ -146,7 +146,7 @@ def verify_source(root: Path) -> None:
     registry = source(root, "src/main/java/com/metallum/client/lighting/AdvancedLightRegistry.java")
     frame_graph = source(root, "src/main/java/com/metallum/client/metal/render/framegraph/GiDirectSourceFrameGraph.java")
     command_encoder = source(root, "src/main/java/com/metallum/client/metal/render/MetalCommandEncoder.java")
-    native = source(root, "src/main/native/MetallumNative.swift")
+    native = source(root, "src/main/native/gi/GiDirectSource.swift")
     metal = source(root, "src/main/metal/MetallumGiField.metal")
 
     for token in (
@@ -192,7 +192,7 @@ def verify_source(root: Path) -> None:
     for token in (
             ".rgba16Float", ".r8Uint", "descriptor.storageMode = .private",
             "MetallumGiDirectSourceContextV1", "maxDirtyBricks = 16",
-            "memoryBarrier(scope: .textures)",
+            "memoryBarrier(scope: [.textures, .buffers])",
             "metallum_gi_direct_source_publish_scheduler_v1",
     ):
         if token not in native:

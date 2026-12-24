@@ -17,20 +17,20 @@ import java.util.function.Consumer;
 
 /** Render-thread owner of the private, field-only G3 direct-irradiance resources. */
 public final class GiDirectSourceGpuResources implements AutoCloseable {
-    public static final int ABI_VERSION = 1;
+    public static final int ABI_VERSION = 4;
     public static final int LAYOUT_BYTES = 160;
     public static final int HEADER_BYTES = 160;
     public static final int BRICK_BYTES = 32;
-    public static final int CELL_BYTES = 16;
-    public static final int SOURCE_BYTES = 32;
+    public static final int CELL_BYTES = GiSemanticDirectFieldView.CELL_BYTES;
+    public static final int SOURCE_BYTES = 112;
     public static final int STATS_BYTES = 168;
-    public static final int CAPTURE_DIRECT_BYTES = 8_192;
+    public static final int CAPTURE_DIRECT_BYTES = 49_152;
     public static final int CAPTURE_GEOMETRY_BYTES = 1_024;
     /** Benchmark-only, asynchronous C0 texel probe. It is native-disabled unless explicitly armed. */
-    public static final int DEBUG_PROBE_ABI_VERSION = 1;
+    public static final int DEBUG_PROBE_ABI_VERSION = 2;
     public static final int DEBUG_PROBE_LAYOUT_BYTES = 64;
     public static final int DEBUG_PROBE_REQUEST_BYTES = 120;
-    public static final int DEBUG_PROBE_RESULT_BYTES = 512;
+    public static final int DEBUG_PROBE_RESULT_BYTES = 896;
     public static final int DEBUG_PROBE_MAX_SAMPLES = 7;
     public static final long JAVA_PERSISTENT_PACKET_BYTES = HEADER_BYTES
             + (long) GiDirectSourceLayout.MAX_DRAIN_PER_FRAME * BRICK_BYTES
@@ -91,6 +91,32 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
                 throw new IllegalArgumentException("Invalid G3 direct-source batch slices");
             }
         }
+
+        /**
+         * Batch-local proof from the exact CPU packet consumed by direct_inject_v1.
+         * Non-content cells exit after clearing their faces. Emission uses only the
+         * cell payload, so a brick without lights or sky cannot trace any rays.
+         */
+        int geometryIndependentMask() {
+            boolean environment = header.get(LE_FLOAT, 108L) != 0.0f
+                    || header.get(LE_FLOAT, 140L) != 0.0f;
+            int mask = 0;
+            for (int i = 0; i < dirtyBrickCount; i++) {
+                if ((!environment && bricks.get(LE_INT, (long) i * BRICK_BYTES + 20L) == 0)
+                        || !hasContent(i)) {
+                    mask |= 1 << i;
+                }
+            }
+            return mask;
+        }
+
+        private boolean hasContent(final int batchIndex) {
+            long base = (long) batchIndex * GiSemanticDirectFieldView.CELLS_PER_BRICK * CELL_BYTES;
+            for (int cell = 0; cell < GiSemanticDirectFieldView.CELLS_PER_BRICK; cell++) {
+                if (cells.get(BYTE, base + (long) cell * CELL_BYTES + 8L) == GEOMETRY_CONTENT) return true;
+            }
+            return false;
+        }
     }
 
     public record Stats(
@@ -123,6 +149,7 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
         }
     }
 
+    /** Six consecutive direct-RGB atlas planes ordered -X,+X,-Y,+Y,-Z,+Z; alpha is unused. */
     public record Capture(short[] directRgbaFloat16, byte[] geometryState) {
         public Capture {
             directRgbaFloat16 = directRgbaFloat16.clone();
@@ -137,13 +164,65 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
             int localX,
             int localY,
             int localZ,
-            float directRed,
-            float directGreen,
-            float directBlue,
-            float directAlpha,
+            float[] directFaceRgb,
             int geometryState,
             int flags
-    ) { }
+    ) {
+        public DebugProbeSample {
+            directFaceRgb = directFaceRgb.clone();
+            if (directFaceRgb.length != 18) {
+                throw new IllegalArgumentException("G3 debug sample must contain six RGB faces");
+            }
+        }
+
+        @Override public float[] directFaceRgb() { return directFaceRgb.clone(); }
+
+        public float[] strongestFaceRgb() {
+            int strongestFace = 0;
+            float strongestEnergy = -1.0F;
+            for (int face = 0; face < 6; face++) {
+                float energy = directFaceRgb[face * 3] + directFaceRgb[face * 3 + 1]
+                        + directFaceRgb[face * 3 + 2];
+                if (energy > strongestEnergy) {
+                    strongestEnergy = energy;
+                    strongestFace = face;
+                }
+            }
+            return new float[] { directFaceRgb[strongestFace * 3],
+                    directFaceRgb[strongestFace * 3 + 1], directFaceRgb[strongestFace * 3 + 2] };
+        }
+
+        public boolean hasRedDominantFace() {
+            for (int face = 0; face < 6; face++) {
+                float red = directFaceRgb[face * 3];
+                if (red > 0.0F && red > directFaceRgb[face * 3 + 1]
+                        && red > directFaceRgb[face * 3 + 2]) return true;
+            }
+            return false;
+        }
+
+        public boolean directFacesAreFinite() {
+            for (float channel : directFaceRgb) if (!Float.isFinite(channel)) return false;
+            return true;
+        }
+
+        public boolean directFacesAreZero() {
+            for (float channel : directFaceRgb) if (channel != 0.0F) return false;
+            return true;
+        }
+
+        public String directFacesSummary() {
+            String[] names = { "-X", "+X", "-Y", "+Y", "-Z", "+Z" };
+            StringBuilder out = new StringBuilder(192).append('[');
+            for (int face = 0; face < names.length; face++) {
+                if (face != 0) out.append(';');
+                out.append(names[face]).append(':').append(directFaceRgb[face * 3]).append(',')
+                        .append(directFaceRgb[face * 3 + 1]).append(',')
+                        .append(directFaceRgb[face * 3 + 2]);
+            }
+            return out.append(']').toString();
+        }
+    }
 
     public record DebugProbeCapture(
             long worldGeneration,
@@ -249,7 +328,7 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
                 DEBUG_PROBE_REQUEST_BYTES, DEBUG_PROBE_RESULT_BYTES,
                 DEBUG_PROBE_MAX_SAMPLES, STATUS_OK, STATUS_INVALID, STATUS_BUSY,
                 STATUS_STALE, STATUS_WRONG_THREAD, STATUS_REJECTED,
-                DEBUG_PROBE_MAX_SAMPLES * 2 * 256
+                DEBUG_PROBE_MAX_SAMPLES * 7 * 256
         };
         try (Arena probe = Arena.ofConfined()) {
             MemorySegment layout = probe.allocate(DEBUG_PROBE_LAYOUT_BYTES, Long.BYTES);
@@ -444,6 +523,8 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
                         source.radius());
                 putFloat4(this.sources, sourceOffset + 16L,
                         source.red(), source.green(), source.blue(), source.intensity());
+                field.copyFineSourceCell(cascade, (int) Math.floor(source.x()),
+                        (int) Math.floor(source.y()), (int) Math.floor(source.z()), this.sources, sourceOffset + 32L);
                 totalSources++;
             }
         }
@@ -843,7 +924,12 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
         }
         DebugProbeSample[] samples = new DebugProbeSample[count];
         for (int index = 0; index < count; index++) {
-            long offset = 128L + (long) index * 48L;
+            long offset = 128L + (long) index * 104L;
+            float[] directFaceRgb = new float[18];
+            for (int channel = 0; channel < directFaceRgb.length; channel++) {
+                directFaceRgb[channel] = this.debugProbeResult.get(LE_FLOAT, offset + 24L
+                        + (long) channel * Float.BYTES);
+            }
             samples[index] = new DebugProbeSample(
                     this.debugProbeResult.get(LE_INT, offset),
                     this.debugProbeResult.get(LE_INT, offset + 4L),
@@ -851,12 +937,9 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
                     this.debugProbeResult.get(LE_INT, offset + 12L),
                     this.debugProbeResult.get(LE_INT, offset + 16L),
                     this.debugProbeResult.get(LE_INT, offset + 20L),
-                    this.debugProbeResult.get(LE_FLOAT, offset + 24L),
-                    this.debugProbeResult.get(LE_FLOAT, offset + 28L),
-                    this.debugProbeResult.get(LE_FLOAT, offset + 32L),
-                    this.debugProbeResult.get(LE_FLOAT, offset + 36L),
-                    Byte.toUnsignedInt(this.debugProbeResult.get(BYTE, offset + 40L)),
-                    this.debugProbeResult.get(LE_INT, offset + 44L)
+                    directFaceRgb,
+                    Byte.toUnsignedInt(this.debugProbeResult.get(BYTE, offset + 96L)),
+                    this.debugProbeResult.get(LE_INT, offset + 100L)
             );
         }
         return new DebugProbeCapture(

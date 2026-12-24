@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "saved-cave-near-glow-berries-v1",
+  "fixture": {
+    "id": "saved-cave-20261126",
+    "sha256": "a525bd6e37b217d784dc28534e7ae5f4c256926987d2ee39ef534ec54118bebd"
+  },
+  "player": {
+    "name": "MetallumBench",
+    "uuid": "b07a402a-d8ea-354f-9398-aaf208a798b9"
+  },
+  "dimension": "minecraft:overworld",
+  "position": [
+    81.5,
+    -3.12,
+    -171.5
+  ],
+  "rotation": {
+    "yaw": -180.0,
+    "pitch": -35.0
+  },
+  "camera": "FIRST_PERSON",
+  "clock": {
+    "total_ticks": 1677305,
+    "paused": true
+  },
+  "weather": {
+    "mode": "clear",
+    "frozen": true,
+    "clear_duration_ticks": 6000
+  },
+  "simulation": {
+    "frozen": true
+  },
+  "readiness": {
+    "stable_frames": 120,
+    "timeout_frames": 6000,
+    "position_epsilon": 0.0001,
+    "angle_epsilon": 0.001
+  }
+}

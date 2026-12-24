@@ -21,15 +21,23 @@ public final class GiTransportLayout {
     public static final int ITERATION_COUNT = 1;
     public static final int MAXIMUM_DISTANCE = 8;
     public static final int SIGNED_DIRECTION_COUNT = 26;
-    public static final int STENCIL_OFFSET_COUNT = SIGNED_DIRECTION_COUNT * MAXIMUM_DISTANCE;
-    public static final int PRIVATE_RESOURCE_COUNT = 5;
-    public static final int COMPUTE_PASS_COUNT = 2;
+    public static final int NEAR_RADIUS = 4;
+    public static final int NEAR_OFFSET_COUNT = 256;
+    public static final int FAR_OFFSET_COUNT = 144;
+    public static final int STENCIL_OFFSET_COUNT = NEAR_OFFSET_COUNT + FAR_OFFSET_COUNT;
+    public static final int CONFIDENCE_OFFSET_COUNT = SIGNED_DIRECTION_COUNT * MAXIMUM_DISTANCE;
+    public static final int SOURCE_SUBPATCH_COUNT = 4;
+    public static final int SEGMENT_CROSSING_LIMIT = 32;
+    public static final float SURFACE_EPSILON = 1.0F / 1024.0F;
+    public static final float SH_DIRECTIONAL_RADIUS = 2.0F;
+    public static final int PRIVATE_RESOURCE_COUNT = 4;
+    public static final int COMPUTE_PASS_COUNT = 1;
     public static final double AXIS_BIN_SOLID_ANGLE = 0.8054316831613232;
     public static final double EDGE_BIN_SOLID_ANGLE = 0.48157053442524556;
     public static final double CORNER_BIN_SOLID_ANGLE = 0.24436676278603597;
     /**
-     * Twice the projected solid-angle quadrature for one unit axis face. The factor two is the
-     * non-negative L1 reconstruction kernel: 0.5 * (1 + dot(n, omega)).
+     * Legacy header scalar retained for ABI/source compatibility. Surface-patch energy no
+     * longer uses a global stencil normalization; confidence has its separate fixed proof.
      */
     public static final double FORM_WEIGHT_NORMALIZATION = 5.463719420620535;
     /** Retains the accepted full-stencil known-path confidence normalization. */

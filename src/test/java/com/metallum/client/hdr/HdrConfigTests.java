@@ -9,6 +9,7 @@ public final class HdrConfigTests {
     }
 
     public static void main(final String[] args) {
+        DistantHorizonsShaderTests.run();
         testConfigurationParsing();
         testCapabilitySanitization();
         testOutputModeResolution();
@@ -33,6 +34,11 @@ public final class HdrConfigTests {
 
         HdrConfig config = HdrConfig.from(properties);
         require(config.mode() == HdrMode.ENHANCED, "mode parsing");
+        require(config.mode().asUserPreference() == HdrMode.AUTO, "saved Enhanced uses automatic HDR");
+        require(HdrMode.parse("edr").asUserPreference() == HdrMode.AUTO, "saved EDR uses automatic HDR");
+        require(HdrMode.parse("scene").asUserPreference() == HdrMode.SCENE,
+                "saved Scene retains its benchmark identity and uses the full HDR path");
+        require(HdrMode.parse("sdr").asUserPreference() == HdrMode.OFF, "saved SDR stays off");
         require(config.sourceEncoding() == HdrSourceEncoding.LINEAR, "source encoding parsing");
         require(config.hdrStrength() == 1.4f, "HDR strength parsing");
         require(config.bloomStrength() == 0.3f, "bloom strength parsing");
@@ -482,6 +488,11 @@ public final class HdrConfigTests {
         require(patchedFragment.contains("layout(location = 1) out vec4 metallumHdrSemantic;"), "Sodium semantic MRT output");
         require(patchedFragment.contains("clamp(fragColor.a, 0.0, 1.0)"), "Sodium translucent emission scales with visible alpha");
         require(patchedFragment.contains("float(metallumHdrSourceEmission) / 15.0"), "Sodium source emission is normalized before coverage encoding");
+        require(patchedFragment.contains("0x3fu) metallumHdrSourceEmission = 15u")
+                && patchedFragment.contains("0x37u) metallumHdrSourceEmission = 10u"),
+                "The legacy emission target must see light levels instead of reserved flame codes");
+        require(patchedFragment.contains("metallumHdrGlassMaterial ? 0u"),
+                "glass subtype codes in the material byte must not create false HDR emission");
         require(patchedFragment.contains("* 127.0"), "Sodium semantic strength uses seven-bit precision");
         require(patchedFragment.contains("metallumHdrExact << 7u"), "Sodium exact flag occupies the semantic high bit");
         require(patchedFragment.contains("gl_FragCoord.z"), "Sodium semantic depth packing");

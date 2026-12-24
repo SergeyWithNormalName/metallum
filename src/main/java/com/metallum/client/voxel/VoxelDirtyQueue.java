@@ -223,7 +223,19 @@ public final class VoxelDirtyQueue {
         return drain(requestedCount, this.capacity);
     }
 
+    /** Lease only inspected entries. A refused source may defer itself, but
+     * unvisited entries keep their FIFO position and never enter telemetry. */
+    void packAvailable(int scanLimit, int freeSlots, java.util.function.Predicate<DirtyBrick> submit) {
+        if (freeSlots <= 0) return;
+        drain(scanLimit, this.capacity, freeSlots, Objects.requireNonNull(submit));
+    }
+
     private Drain drain(final int requestedCount, final int hardLimit) {
+        return drain(requestedCount, hardLimit, Integer.MAX_VALUE, null);
+    }
+
+    private Drain drain(final int requestedCount, final int hardLimit, final int maxAccepted,
+                        final java.util.function.Predicate<DirtyBrick> submit) {
         if (requestedCount < 0) {
             throw new IllegalArgumentException("Requested dirty-brick count must be non-negative");
         }
@@ -235,8 +247,9 @@ public final class VoxelDirtyQueue {
         int limit = Math.min(hardLimit, requestedCount);
         List<DirtyBrick> drained = new ArrayList<>(Math.min(limit, ordered.size()));
         long estimatedTotal = 0L;
+        int accepted = 0;
         for (PendingBrick brick : ordered) {
-            if (drained.size() >= limit) {
+            if (drained.size() >= limit || accepted >= maxAccepted) {
                 break;
             }
             boolean exceedsBudget = this.estimatedTimeBudgetNanos.isPresent()
@@ -248,7 +261,7 @@ public final class VoxelDirtyQueue {
             }
             long age = age(brick);
             boolean starved = age >= this.starvationBoundTicks;
-            drained.add(new DirtyBrick(
+            DirtyBrick leased = new DirtyBrick(
                     brick.key,
                     brick.priority,
                     brick.enqueuedTick,
@@ -257,16 +270,14 @@ public final class VoxelDirtyQueue {
                     brick.enqueueSequence,
                     brick.coalescedUpdates,
                     starved
-            ));
+            );
+            this.pending.remove(brick.key);
+            if (starved) this.starvationPromotions++;
+            this.processed++;
+            drained.add(leased);
             estimatedTotal = saturatingAdd(estimatedTotal, brick.estimatedNanos);
+            if (submit != null && submit.test(leased)) accepted++;
         }
-        for (DirtyBrick brick : drained) {
-            this.pending.remove(brick.key());
-            if (brick.starvationPromoted()) {
-                this.starvationPromotions++;
-            }
-        }
-        this.processed += drained.size();
         return new Drain(drained, drained.size(), estimatedTotal);
     }
 
@@ -330,6 +341,16 @@ public final class VoxelDirtyQueue {
         ));
         this.highWaterMark = Math.max(this.highWaterMark, this.pending.size());
         return new OfferResult(OfferStatus.ENQUEUED, OverflowReason.NONE);
+    }
+
+    /** Removes one exact lifecycle key without scanning unrelated pending work. */
+    public int discard(final BrickKey key) {
+        Objects.requireNonNull(key, "key");
+        if (this.pending.remove(key) == null) {
+            return 0;
+        }
+        this.discardedStale++;
+        return 1;
     }
 
     /** Drops late results only when their explicit lifecycle key no longer belongs to this world. */

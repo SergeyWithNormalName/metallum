@@ -84,6 +84,255 @@ private func makeLibrary(device: MTLDevice) throws -> MTLLibrary {
     """, options: nil)
 }
 
+private func runPoolReuseAndReleaseValidation(
+    device: MTLDevice,
+    queue: MTLCommandQueue
+) throws {
+    let pool = MetallumGpuTimingCapturePool(device: device)
+    var captures: [MetallumGpuTimingCapturePool.Capture] = []
+    for _ in 0..<MetallumGpuTimingCapturePool.slotCount {
+        guard let capture = pool.acquire() else {
+            throw ValidationFailure.failed("production timing pool exhausted before all eight slots")
+        }
+        captures.append(capture)
+    }
+    try require(
+        Set(captures.map(\.slot)).count == MetallumGpuTimingCapturePool.slotCount,
+        "production timing pool leased one slot more than once"
+    )
+    try require(pool.acquire() == nil, "production timing pool exceeded its fixed capacity")
+
+    let first = captures[0]
+    let otherLeases = Array(captures.dropFirst())
+    pool.release(first)
+    guard let reused = pool.acquire() else {
+        throw ValidationFailure.failed("released production timing slot was not reusable")
+    }
+    try require(reused.slot == first.slot, "production timing pool did not reuse the freed slot")
+    pool.release(first)
+    try require(pool.acquire() == nil, "stale completion released a newer production timing lease")
+    pool.release(reused)
+    for capture in otherLeases {
+        pool.release(capture)
+    }
+
+    try validateRendererWaitSubtraction()
+    try validateSampleBufferCanBeResolvedAndReused(pool: pool, device: device, queue: queue)
+    try validateFailedCompletionReleasesSlot(pool: pool)
+    try validateAbandonedEncodingReleasesSlot(pool: pool)
+    try validateCommandBufferCompletionOwnsSlot(pool: pool, device: device, queue: queue)
+    print("PASS production GPU timing pool: capacity, stale-release guard, sample reuse, failed completion, abandoned encoding, completion ownership")
+}
+
+private func validateRendererWaitSubtraction() throws {
+    let corrected = MetallumGpuTimingCapturePool.rendererDurationExcludingReuseWait(
+        rawDurationSeconds: 0.020,
+        reuseWaitNanoseconds: 12_000_000
+    )
+    try require(corrected != nil && abs(corrected! - 0.008) < 0.000_001,
+                "source ring wait was not subtracted from renderer execution")
+    let clamped = MetallumGpuTimingCapturePool.rendererDurationExcludingReuseWait(
+        rawDurationSeconds: 0.002,
+        reuseWaitNanoseconds: 4_000_000
+    )
+    try require(clamped == 0.0, "source wait subtraction did not clamp an overrun to zero")
+    try require(
+        MetallumGpuTimingCapturePool.rendererDurationExcludingReuseWait(
+            rawDurationSeconds: .nan,
+            reuseWaitNanoseconds: 1
+        ) == nil,
+        "invalid source command-buffer time was accepted"
+    )
+    print("PASS production source ring-wait subtraction: 20.000 - 12.000 = 8.000 ms; overrun clamps to zero")
+}
+
+private func validateSampleBufferCanBeResolvedAndReused(
+    pool: MetallumGpuTimingCapturePool,
+    device: MTLDevice,
+    queue: MTLCommandQueue
+) throws {
+    var reusedSlot: Int?
+    for cycle in 0..<2 {
+        guard let capture = pool.acquire(),
+              let commandBuffer = queue.makeCommandBuffer(),
+              let workBuffer = device.makeBuffer(length: 4096, options: .storageModePrivate) else {
+            throw ValidationFailure.failed("failed to allocate production sample-buffer reuse validation resources")
+        }
+        if let reusedSlot {
+            try require(capture.slot == reusedSlot, "sample-buffer reuse moved to an unexpected pool slot")
+        } else {
+            reusedSlot = capture.slot
+        }
+        defer { pool.releaseAfterAbandonedEncoding(capture) }
+        commandBuffer.label = "Metallum production timing pool reuse cycle \(cycle)"
+        try require(pool.encodeMarker(capture, commandBuffer: commandBuffer, sampleIndex: 0, atStart: false),
+                    "failed to encode production start marker")
+        guard let work = commandBuffer.makeBlitCommandEncoder() else {
+            throw ValidationFailure.failed("failed to encode production timing reuse work")
+        }
+        work.fill(buffer: workBuffer, range: 0..<workBuffer.length, value: UInt8(cycle))
+        work.endEncoding()
+        try require(pool.encodeMarker(capture, commandBuffer: commandBuffer, sampleIndex: 1, atStart: true),
+                    "failed to encode production end marker")
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        try require(commandBuffer.status == .completed,
+                    "production sample-buffer reuse command failed: \(String(describing: commandBuffer.error))")
+        guard let resolved = pool.resolve(capture),
+              let executionNanoseconds = resolved.durationNanoseconds(from: 0, to: 1) else {
+            throw ValidationFailure.failed("production sample buffer did not resolve after use")
+        }
+        try require(executionNanoseconds > 0, "resolved production sample-buffer work duration was zero")
+        pool.release(capture)
+        print("PASS production sample-buffer resolve/reuse cycle \(cycle + 1): slot \(capture.slot), \(executionNanoseconds) ns")
+    }
+}
+
+private func validateFailedCompletionReleasesSlot(pool: MetallumGpuTimingCapturePool) throws {
+    guard let capture = pool.acquire() else {
+        throw ValidationFailure.failed("failed to lease timing slot for failed-completion validation")
+    }
+    let slot = capture.slot
+    pool.releaseAfterCommandBufferCompletion(capture, succeeded: false)
+    guard let next = pool.acquire() else {
+        throw ValidationFailure.failed("failed command-buffer completion leaked a timing slot")
+    }
+    try require(next.slot == slot, "failed command-buffer completion did not release its slot")
+    pool.release(next)
+}
+
+private func validateAbandonedEncodingReleasesSlot(pool: MetallumGpuTimingCapturePool) throws {
+    guard let capture = pool.acquire() else {
+        throw ValidationFailure.failed("failed to lease timing slot for abandoned-encoding validation")
+    }
+    let slot = capture.slot
+    pool.releaseAfterAbandonedEncoding(capture)
+    guard let next = pool.acquire() else {
+        throw ValidationFailure.failed("uncommitted encoding failure leaked a timing slot")
+    }
+    try require(next.slot == slot, "abandoned encoding did not release its timing slot")
+    pool.release(next)
+}
+
+private func validateCommandBufferCompletionOwnsSlot(
+    pool: MetallumGpuTimingCapturePool,
+    device: MTLDevice,
+    queue: MTLCommandQueue
+) throws {
+    guard let capture = pool.acquire(),
+          let event = device.makeSharedEvent(),
+          let commandBuffer = queue.makeCommandBuffer() else {
+        throw ValidationFailure.failed("failed to allocate completion-ownership validation resources")
+    }
+    event.signaledValue = 0
+    commandBuffer.encodeWaitForEvent(event, value: 1)
+    pool.releaseWhenCompleted(capture, on: commandBuffer)
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(100)) {
+        event.signaledValue = 1
+    }
+    commandBuffer.commit()
+    var otherLeases: [MetallumGpuTimingCapturePool.Capture] = []
+    for _ in 0..<(MetallumGpuTimingCapturePool.slotCount - 1) {
+        guard let other = pool.acquire() else {
+            throw ValidationFailure.failed("completion-owned timing slot was released before GPU completion")
+        }
+        otherLeases.append(other)
+    }
+    try require(pool.acquire() == nil, "completion-owned timing slot was available while its command buffer waited")
+    commandBuffer.waitUntilCompleted()
+    try require(commandBuffer.status == .completed,
+                "completion ownership command failed: \(String(describing: commandBuffer.error))")
+    guard let released = pool.acquire() else {
+        throw ValidationFailure.failed("GPU completion handler did not release its timing slot")
+    }
+    try require(released.slot == capture.slot, "completion callback released a different timing slot")
+    pool.release(released)
+    for other in otherLeases {
+        pool.releaseAfterAbandonedEncoding(other)
+    }
+}
+
+private func runEventWaitSeparationValidation(
+    device: MTLDevice,
+    queue: MTLCommandQueue,
+    counterSet: MTLCounterSet
+) throws {
+    _ = counterSet
+    let pool = MetallumGpuTimingCapturePool(device: device)
+    guard let capture = pool.acquire(),
+          let workBuffer = device.makeBuffer(length: 4096, options: .storageModePrivate),
+          let readyEvent = device.makeSharedEvent(),
+          let midpointEvent = device.makeSharedEvent(),
+          let commandBuffer = queue.makeCommandBuffer() else {
+        throw ValidationFailure.failed("failed to allocate production presenter timing resources")
+    }
+    defer { pool.releaseAfterAbandonedEncoding(capture) }
+    commandBuffer.label = "Metallum production presenter wait/execution split validation"
+    readyEvent.signaledValue = 0
+    midpointEvent.signaledValue = 0
+
+    try require(pool.encodeMarker(capture, commandBuffer: commandBuffer, sampleIndex: 0, atStart: false),
+                "failed to encode producer-ready wait start marker")
+    commandBuffer.encodeWaitForEvent(readyEvent, value: 1)
+    try require(pool.encodeMarker(capture, commandBuffer: commandBuffer, sampleIndex: 1, atStart: true),
+                "failed to encode producer-ready wait end marker")
+    guard let composite = commandBuffer.makeBlitCommandEncoder() else {
+        throw ValidationFailure.failed("failed to encode presenter composite work")
+    }
+    composite.fill(buffer: workBuffer, range: 0..<workBuffer.length, value: 0x5a)
+    composite.endEncoding()
+    try require(pool.encodeMarker(capture, commandBuffer: commandBuffer, sampleIndex: 2, atStart: true),
+                "failed to encode presenter execution end marker")
+    commandBuffer.encodeWaitForEvent(midpointEvent, value: 1)
+    try require(pool.encodeMarker(capture, commandBuffer: commandBuffer, sampleIndex: 3, atStart: true),
+                "failed to encode midpoint wait end marker")
+    guard let postGate = commandBuffer.makeBlitCommandEncoder() else {
+        throw ValidationFailure.failed("failed to encode post-midpoint presenter work")
+    }
+    postGate.fill(buffer: workBuffer, range: 0..<workBuffer.length, value: 0xa5)
+    postGate.endEncoding()
+
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(35)) {
+        readyEvent.signaledValue = 1
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(35)) {
+            midpointEvent.signaledValue = 1
+        }
+    }
+    let startTimes = device.sampleTimestamps()
+    commandBuffer.commit()
+    commandBuffer.waitUntilCompleted()
+    try require(commandBuffer.status == .completed,
+                "presenter wait-split command failed: \(String(describing: commandBuffer.error))")
+    let finalTimes = device.sampleTimestamps()
+    guard let resolved = pool.resolve(capture),
+          let breakdown = resolved.presenterBreakdown(hasMidpointWait: true) else {
+        throw ValidationFailure.failed("production presenter timing markers could not be resolved")
+    }
+    let cpuSpan = UInt64(finalTimes.cpu) &- UInt64(startTimes.cpu)
+    let gpuSpan = UInt64(finalTimes.gpu) &- UInt64(startTimes.gpu)
+    try require(cpuSpan > 0 && gpuSpan > 0, "presenter timing calibration span is invalid")
+    let scale = Double(cpuSpan) / Double(gpuSpan)
+    let waitMilliseconds = Double(breakdown.readyWaitNanoseconds) / 1_000_000.0
+    let executionMilliseconds = Double(breakdown.executionNanoseconds) / 1_000_000.0
+    let midpointMilliseconds = Double(breakdown.midpointWaitNanoseconds ?? 0) / 1_000_000.0
+    let fullSpanMilliseconds = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1_000.0
+    try require(waitMilliseconds >= 20.0, "production marker did not capture the producer-ready event wait")
+    try require(midpointMilliseconds >= 20.0, "production marker did not capture the midpoint gate wait")
+    try require(executionMilliseconds > 0.0 && executionMilliseconds < 10.0,
+                "production presenter execution sample is outside the expected short range")
+    try require(fullSpanMilliseconds >= 40.0,
+                "full command-buffer duration did not include both delayed event waits")
+    let gpuCounterSpanMilliseconds = Double(gpuSpan) * scale / 1_000_000.0
+    print(String(
+        format: "PASS production presenter split: ready wait %.3f ms, execution %.3f ms, midpoint wait %.3f ms, full span %.3f ms (calibration %.3f ms)",
+        waitMilliseconds,
+        executionMilliseconds,
+        midpointMilliseconds,
+        fullSpanMilliseconds,
+        gpuCounterSpanMilliseconds
+    ))
+}
+
 private func runValidation() throws {
     guard let device = MTLCreateSystemDefaultDevice() else {
         print("SKIP GPU timing validation: no Metal device")
@@ -236,6 +485,8 @@ private func runValidation() throws {
         durations[2] / 1_000_000.0,
         externalDuration / 1_000_000.0
     ))
+    try runPoolReuseAndReleaseValidation(device: device, queue: queue)
+    try runEventWaitSeparationValidation(device: device, queue: queue, counterSet: counterSet)
 }
 
 @main

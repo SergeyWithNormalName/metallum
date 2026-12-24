@@ -31,9 +31,19 @@ public enum MetalGpuTimingStage {
     /** Bounded G3 geometry apply plus direct-source injection for dirty bricks. */
     GI_INJECT(20),
     /** Frozen near-cascade G4 bounce initialization plus one Jacobi transport. */
-    GI_TRANSPORT(21);
+    GI_TRANSPORT(21),
+    /** Half-resolution water receiver capture and reduced Geometry queries. */
+    WATER_REFLECTION_CAPTURE(22),
+    WATER_REFLECTION_CLASSIFY(23),
+    WATER_REFLECTION_HI_Z(24),
+    WATER_REFLECTION_TRACE(25),
+    REFLECTION_COMPACTION(26),
+    REFLECTION_WORLD_FALLBACK(27),
+    REFLECTION_OPAQUE_RESOLVE(28),
+    WORLD_CUTOUT(29),
+    GOD_RAY_LOCAL(30);
 
-    public static final int PROFILED_STAGE_COUNT = 22;
+    public static final int PROFILED_STAGE_COUNT = 31;
 
     private final int nativeId;
 

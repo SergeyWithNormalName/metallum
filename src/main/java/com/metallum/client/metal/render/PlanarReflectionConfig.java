@@ -1,9 +1,13 @@
 package com.metallum.client.metal.render;
 
 import com.metallum.Metallum;
+import com.metallum.client.gi.live.GiLiveRuntime;
 import com.metallum.client.gi.receiver.GiReceiverRuntime;
 import com.metallum.client.lighting.reflection.CloudReflectionConfig;
 import com.metallum.client.lighting.reflection.VertexReflectionExperiment;
+import com.metallum.client.lighting.reflection.WaterReflectionConfig;
+import com.metallum.client.lighting.reflection.WaterReflectionMode;
+import com.metallum.client.lighting.reflection.geometry.GeometryReflectionRuntime;
 import com.metallum.client.renderer.PlanarReflectionLayout;
 import net.fabricmc.loader.api.FabricLoader;
 
@@ -20,10 +24,12 @@ public final class PlanarReflectionConfig {
     public enum CaptureMode {
         DISABLED,
         CLOUDS_ONLY,
-        FULL_PLANAR
+        FULL_PLANAR,
+        GEOMETRY_BASE
     }
 
     public static final String PROPERTY_ENABLED = "metallum.planar_reflections";
+    static final String PROPERTY_GEOMETRY_BASE = "metallum.geometryReflection.planarBase";
     public static final String PROPERTY_RESOLUTION = "metallum.planar_reflection.resolution";
     public static final String PROPERTY_UPDATE_INTERVAL = "metallum.planar_reflection.update_interval";
     private static final String FILE_NAME = "metallum-water-planar-reflections.properties";
@@ -69,12 +75,42 @@ public final class PlanarReflectionConfig {
      * planar target and binding without mixing the two world-reflection architectures.</p>
      */
     public static CaptureMode captureMode() {
-        return captureMode(
-                isEnabled(),
+        String legacyOverride = System.getProperty(PROPERTY_ENABLED);
+        boolean geometryActive = GeometryReflectionRuntime.active();
+        boolean planarEnabled = isEnabled()
+                && (legacyOverride != null || (!geometryActive && !WaterReflectionConfig.isOff()));
+        boolean geometryBaseEnabled = legacyOverride == null && geometryActive
+                && !GeometryReflectionRuntime.pagedTerrainEnabled()
+                && Boolean.getBoolean(PROPERTY_GEOMETRY_BASE)
+                && GeometryReflectionRuntime.profileMode() != GeometryReflectionRuntime.ProfileMode.OFF;
+        CaptureMode selected = captureMode(
+                planarEnabled,
                 VertexReflectionExperiment.isLayoutEnabled(),
                 CloudReflectionConfig.isEnabled(),
-                GiReceiverRuntime.isRequested()
+                GiReceiverRuntime.isRequested(),
+                geometryBaseEnabled,
+                GiLiveRuntime.isRequested()
         );
+        // Screen-space and Geometry water reflections resolve terrain through their own
+        // pipelines. Give them only the same transparent cloud capture used by voxel mode;
+        // never render a second reflected terrain scene for either receiver.
+        return cloudCaptureMode(selected, WaterReflectionConfig.getActiveMode(),
+                CloudReflectionConfig.isEnabled());
+    }
+
+    static CaptureMode cloudCaptureMode(
+            final CaptureMode selected,
+            final WaterReflectionMode waterMode,
+            final boolean cloudReflectionsEnabled
+    ) {
+        if (waterMode == WaterReflectionMode.HYBRID) {
+            return CaptureMode.DISABLED;
+        }
+        if (selected == CaptureMode.DISABLED && cloudReflectionsEnabled
+                && (waterMode.usesScreenSpace() || waterMode == WaterReflectionMode.GEOMETRY)) {
+            return CaptureMode.CLOUDS_ONLY;
+        }
+        return selected;
     }
 
     static CaptureMode captureMode(final boolean planarEnabled, final boolean voxelEnabled) {
@@ -95,12 +131,37 @@ public final class PlanarReflectionConfig {
             final boolean cloudReflectionsEnabled,
             final boolean giReceiverRequested
     ) {
+        return captureMode(planarEnabled, voxelEnabled, cloudReflectionsEnabled,
+                giReceiverRequested, false);
+    }
+
+    static CaptureMode captureMode(
+            final boolean planarEnabled,
+            final boolean voxelEnabled,
+            final boolean cloudReflectionsEnabled,
+            final boolean giReceiverRequested,
+            final boolean geometryBaseEnabled
+    ) {
+        return captureMode(planarEnabled, voxelEnabled, cloudReflectionsEnabled,
+                giReceiverRequested, geometryBaseEnabled, false);
+    }
+
+    static CaptureMode captureMode(
+            final boolean planarEnabled,
+            final boolean voxelEnabled,
+            final boolean cloudReflectionsEnabled,
+            final boolean giReceiverRequested,
+            final boolean geometryBaseEnabled,
+            final boolean liveGiRequested
+    ) {
         if (voxelEnabled) {
             return cloudReflectionsEnabled ? CaptureMode.CLOUDS_ONLY : CaptureMode.DISABLED;
         }
-        // G5's cost and shader contract cover one main-view terrain raster only.  Keep a
-        // live-toggled planar option dormant for the lifetime of a G5 process so reflected
-        // terrain can never add an unmeasured second set of vertex field reads.
+        // Live GI coexists with the base material mirror; the isolated G5 experiment
+        // and legacy planar retain their established receiver workload.
+        if (geometryBaseEnabled && (!giReceiverRequested || liveGiRequested)) {
+            return CaptureMode.GEOMETRY_BASE;
+        }
         if (giReceiverRequested) {
             return CaptureMode.DISABLED;
         }

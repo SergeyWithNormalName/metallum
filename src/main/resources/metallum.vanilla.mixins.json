@@ -1,0 +1,23 @@
+{
+  "required": true,
+  "package": "com.metallum.client.compat.vanilla.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "plugin": "com.metallum.mixin.MetallumMixinConfigPlugin",
+  "client": [
+    "SectionCompilerTerrainMetadataMixin",
+    "BufferBuilderTerrainMetadataMixin",
+    "IndigoTerrainQuadMixin",
+    "RenderSectionRegionLevelMixin",
+    "SectionCompilerDataMixin",
+    "SectionCompileTaskMixin",
+    "LevelExtractorVanillaTerrainMixin",
+    "ChunkSectionsNativeReplayMixin",
+    "ChunkSectionsHalfDiffuseMixin",
+    "SectionCompilerResultsMixin",
+    "CompiledSectionMeshMixin",
+    "RenderSectionTerrainDataMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

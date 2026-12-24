@@ -2,6 +2,7 @@ package com.metallum.client.metalfx;
 
 import com.metallum.client.hdr.HdrOutputMode;
 import com.metallum.client.hdr.HdrUiRenderTarget;
+import com.metallum.client.renderer.interpolation.AdaptiveSpatialFrameInterpolationPolicy;
 
 /**
  * Verification test suite for Dynamic Resolution Scaling (DRS) Controller,
@@ -12,15 +13,22 @@ public final class DrsScalingTests {
     }
 
     public static void main(final String[] args) {
+        OverlayFrameTimingsTests.run();
+        testLiveCadence();
         testHysteresisScaleDown();
         testDownscaleSettlesBeforeAnotherResize();
         testHysteresisScaleDownBoundary();
         testHysteresisScaleUpHoldoff();
         testHysteresisScaleUpLadder();
         testHysteresisStableRegion();
+        test120HzGpuBudget();
+        testDrsTargetRateHysteresis();
         testCounterResetInStableWindow();
         testPrecedenceBenchmarkOverride();
+        testDynamicSpatialBenchmarkOverride();
         testPrecedenceFixedPreset();
+        testSpatialFiFixedFiftyPercentInputs();
+        testUiOnlyFramesKeepNativeResolution();
         testUiTargetDimensionPreservation();
         testUiTargetDimensionImmutabilityMatrix();
         testEmaSmoothingAndSpikeDamping();
@@ -30,7 +38,196 @@ public final class DrsScalingTests {
         testNativeSecondsBoundary();
         testBreathingOscillationStressHarness();
         testDynamicSpatialTransitionsAndRecovery();
+        testFiResizeTransition();
+        testWorldEntrySettling();
+        testManualFiCapRequiresStableSource();
+        testManualFiCapTracksShownFrames();
+        ManualFiPacingTests.run();
         System.out.println("DRS scaling controller unit tests passed cleanly.");
+    }
+
+    private static void testLiveCadence() {
+        // Initialize saved scaler bindings before installing synthetic bounds.
+        MetalFxTemporalScaling.requestedMode();
+        MetalFxSpatialScaling.requestedMode();
+        MetallumDrsController.setEnabled(true);
+        for (float ceiling : new float[]{0.75f, 1.0f}) {
+            float floor = 0.40f;
+            MetallumDrsController.setScaleBounds(floor, ceiling);
+            MetallumDrsController.setScaleForDynamicMode(floor);
+            MetallumDrsController.setTargetFramesPerSecond(60);
+            liveFrames(12, 90, 18);
+            require(MetallumDrsController.currentScale() == floor, "ignore a brief FPS spike");
+            liveFrames(24, 90, 18);
+            require(MetallumDrsController.currentScale() > floor, "90 real FPS must recover detail at target 60");
+            liveFrames(36, 50, 22);
+            liveFrames(36, 70, 14);
+            require(MetallumDrsController.currentScale() == floor, "delay a failed step instead of oscillating");
+            liveFrames(36 * 13, 90, 18);
+            require(MetallumDrsController.currentScale() == ceiling, "respect scaler ceiling");
+            liveFrames(72, 60, 17);
+            require(MetallumDrsController.currentScale() == ceiling, "stable target must not downscale");
+            MetallumDrsController.setTargetFramesPerSecond(120);
+            liveFrames(180, 60, 18);
+            require(MetallumDrsController.currentScale() == floor, "respect floor under sustained overload");
+            MetallumDrsController.setTargetFramesPerSecond(60);
+            liveFrames(72, 60, 10);
+            require(MetallumDrsController.currentScale() > floor, "recover under a cap using GPU headroom");
+        }
+        MetallumDrsController.setEnabled(false);
+    }
+
+    private static void liveFrames(int frames, int fps, float gpuMs) {
+        for (int i = 0; i < frames; i++) {
+            MetallumDrsController.recordSourceInterval(1_000_000_000L / fps);
+            MetallumDrsController.updateLiveFrameTime(gpuMs);
+        }
+    }
+
+    private static void testFiResizeTransition() {
+        FiResolutionTransition transition = new FiResolutionTransition();
+        require(transition.allowInterpolation(1) && transition.allowFeedback(1), "FI starts unblocked");
+        long resize = 10_000_000_000L;
+        transition.resized(resize);
+        require(!transition.allowInterpolation(resize) && !transition.allowFeedback(resize),
+                "resizing must stop interpolation and feedback");
+        require(transition.allowInterpolation(resize + FiResolutionTransition.SETTLE_NANOS)
+                        && !transition.allowFeedback(resize + FiResolutionTransition.SETTLE_NANOS),
+                "FI may re-prime before another scale change");
+        require(transition.allowFeedback(resize + FiResolutionTransition.RESIZE_INTERVAL_NANOS),
+                "feedback resumes after the resize interval");
+        transition.reset();
+        require(transition.allowInterpolation(resize) && transition.allowFeedback(resize),
+                "disabling FI clears the transition");
+    }
+
+    private static void testWorldEntrySettling() {
+        FiResolutionTransition transition = new FiResolutionTransition();
+        Object overworld = new Object();
+        long entered = 10_000_000_000L;
+        require(transition.observeWorld(overworld, entered), "first world starts DRS settling");
+        require(!transition.worldFeedbackReady(entered), "world entry discards early feedback");
+        require(transition.takeInitialScale(entered) && !transition.takeInitialScale(entered),
+                "the renderer may choose its initial world scale only once");
+        require(MetalFxUpscaling.initialSpatialFiScale(3024) == 0.80f
+                        && MetalFxUpscaling.initialSpatialFiScale(1920) == 1.0f,
+                "seed the uncapped Spatial FI extent on Retina rather than small outputs");
+        require(transition.allowInterpolation(entered), "world settling does not block first FI admission");
+        long settled = entered + FiResolutionTransition.WORLD_FEEDBACK_SETTLE_NANOS;
+        require(!transition.observeWorld(overworld, settled - 1), "frames in the same world do not restart settling");
+        require(!transition.worldFeedbackReady(settled - 1) && transition.worldFeedbackReady(settled),
+                "feedback resumes when world settling ends");
+        require(transition.observeWorld(new Object(), settled), "a dimension change starts its own interval");
+        transition.reset();
+        require(!transition.worldFeedbackReady(settled), "resetting FI pacing preserves world settling");
+        require(!transition.takeInitialScale(settled + FiResolutionTransition.WORLD_FEEDBACK_SETTLE_NANOS),
+                "a late resize boundary no longer receives the initial world scale");
+        require(transition.observeWorld(null, settled) && transition.worldFeedbackReady(settled),
+                "leaving a world clears the world interval");
+    }
+
+    private static void testManualFiCapRequiresStableSource() {
+        ManualFiPacing pacing = new ManualFiPacing();
+        long frameInterval = 16_666_667L;
+        int required = AdaptiveSpatialFrameInterpolationPolicy.ENABLE_CONFIRMATION_FRAMES;
+        long now = 0;
+        for (int frame = 0; frame < required; frame++, now += frameInterval) {
+            pacing.update(60, 0, 108.0, true, false, false, 0, 0, now, false, false, false);
+        }
+        require(pacing.sourceLimit() == 0, "near-target real cadence should stay real-only");
+
+        for (int frame = 0; frame < required; frame++, now += frameInterval) {
+            pacing.update(45, 0, 79.0, true, false, false, 0, 0, now, false, false, false);
+        }
+        require(pacing.sourceLimit() == 0, "a small gain toward 90 Hz must retain the real cadence");
+
+        for (int frame = 0; frame < required - 1; frame++, now += frameInterval) {
+            pacing.update(60, 0, 59.0, true, false, false, 0, 0, now, false, false, false);
+        }
+        pacing.update(60, 0, 56.0, true, false, false, 0, 0, now, false, false, false);
+        for (int frame = 0; frame < required - 1; frame++) {
+            now += frameInterval;
+            pacing.update(60, 0, 59.0, true, false, false, 0, 0, now, false, false, false);
+        }
+        require(pacing.sourceLimit() == 0, "a disruptive slowdown must clear source qualification");
+        now += frameInterval;
+        pacing.update(45, 0, 59.0, true, false, false, 0, 0, now, false, false, false);
+        require(pacing.sourceLimit() == 0, "a new source target must qualify on its own");
+        for (int frame = 1; frame < required; frame++) {
+            now += frameInterval;
+            pacing.update(45, 0, 59.0, true, false, false, 0, 0, now, false, false, false);
+        }
+        require(pacing.sourceLimit() == 45, "a stable source in the qualifying range can start a probe");
+    }
+
+    private static void testManualFiCapTracksShownFrames() {
+        ManualFiPacing pacing = new ManualFiPacing();
+        pacing.update(0, 0, 60.0, true, false, false, 0, 0, 0, false, false, false);
+        require(pacing.sourceLimit() == 0, "unrepresentable monitor cadence cannot cap the source");
+        int required = AdaptiveSpatialFrameInterpolationPolicy.ENABLE_CONFIRMATION_FRAMES;
+        long frameInterval = 16_666_667L;
+        for (int frame = 0; frame < required; frame++) {
+            pacing.update(45, 0, 60.0, false, false, false, 0, 0, frame * frameInterval, false, false, false);
+        }
+        require(pacing.sourceLimit() == 0, "waiting for renderer readiness must keep the source uncapped");
+        for (int frame = 0; frame < required; frame++) {
+            pacing.update(45, 0, 60.0, true, false, false, 0, 0, (required + frame) * frameInterval, false, false, false);
+        }
+        require(pacing.sourceLimit() == 45, "qualified headroom can begin a bounded 90 Hz probe");
+
+        long second = 1_000_000_000L;
+        pacing.update(45, 0, 45.0, true, false, false, 1, 7, second, false, false, false);
+        pacing.update(45, 0, 45.0, true, false, true, 1, 8, 2 * second, false, false, false);
+        pacing.update(45, 0, 32.0, false, false, false, 1, 8, 3 * second, false, false, false);
+        pacing.update(45, 0, 45.0, true, false, true, 1, 9, 4 * second, false, false, false);
+        require(pacing.sourceLimit() == 45, "a transient cadence recovery keeps the source cap");
+        long deadline = 4 * second + ManualFiPacing.PROGRESS_TIMEOUT_NANOS;
+        require(pacing.sourceLimitAt(deadline - 1) == 45 && pacing.sourceLimitAt(deadline) == 0,
+                "the source cap expires even if a resize boundary is deferred");
+        pacing.update(45, 0, 45.0, true, false, true, 2, 99, deadline, false, false, false);
+        require(pacing.sourceLimit() == 0, "an initial count on a new coordinator cannot extend the cap");
+        long retryAt = deadline + ManualFiPacing.RETRY_DELAY_NANOS;
+        pacing.update(45, 0, 60.0, true, false, false, 2, 99, retryAt - 1, false, false, false);
+        require(pacing.sourceLimit() == 0, "retry holdoff keeps real frames uncapped");
+        for (int frame = 0; frame < required; frame++) {
+            pacing.update(45, 0, 60.0, true, false, false, 2, 99, retryAt + frame * frameInterval, false, false, false);
+        }
+        require(pacing.sourceLimit() == 45, "FI can probe again after real-only recovery");
+        pacing.update(0, 0, 60.0, true, false, false, 2, 99, retryAt + required * frameInterval, false, false, false);
+        require(pacing.sourceLimit() == 0, "display or settings can revoke a running probe immediately");
+    }
+
+    private static void testUiOnlyFramesKeepNativeResolution() {
+        MetalFxUpscaling.setWorldFrameActive(true);
+        MetalFxUpscaling.recordRendererFrameStart(1_000_000_000L);
+        MetalFxUpscaling.recordRendererFrameStart(1_016_666_667L);
+        require(Double.isFinite(MetalFxUpscaling.sourceCadenceFramesPerSecond()),
+                "world frames report cadence");
+
+        MetalFxUpscaling.setWorldFrameActive(false);
+        // The foreground menu cap can drop from 60 to 30 FPS after a minute of inactivity.
+        long now = 2_000_000_000L;
+        for (int fps : new int[] {60, 30, 10, 60}) {
+            for (int frame = 0; frame < 64; frame++) {
+                MetalFxUpscaling.recordRendererFrameStart(now);
+                now += 1_000_000_000L / fps;
+                require(MetalFxUpscaling.effectiveDimensions(3024, 1898).equals(
+                                new MetalFxUpscaling.Dimensions(3024, 1898, 3024, 1898)),
+                        "menu draws into a display-sized target at " + fps + " FPS");
+                require(!MetalFxUpscaling.isActive()
+                                && !MetalFxUpscaling.frameInterpolationRequested(true),
+                        "menu stays on the ordinary presentation path at " + fps + " FPS");
+            }
+        }
+
+        MetalFxUpscaling.setWorldFrameActive(true);
+        MetalFxUpscaling.recordRendererFrameStart(now);
+        require(Double.isNaN(MetalFxUpscaling.sourceCadenceFramesPerSecond()),
+                "world admission starts without menu timing");
+        MetalFxUpscaling.recordRendererFrameStart(now + 16_666_667L);
+        require(Double.isFinite(MetalFxUpscaling.sourceCadenceFramesPerSecond()),
+                "world cadence resumes on entry");
+        MetalFxUpscaling.setWorldFrameActive(false);
     }
 
     private static void testHysteresisScaleDown() {
@@ -56,24 +253,16 @@ public final class DrsScalingTests {
     }
 
     private static void testDynamicTemporalScaleRanges() {
-        require(MetallumDrsController.SCALE_DOWN_SETTLE_FRAMES
-                        < MetallumDrsController.SCALE_UP_HOLDOFF_FRAMES,
-                "Dynamic scale-down must be faster than quality recovery");
+        MetallumDrsController.setEnabled(false);
         MetallumDrsController.reset();
-        MetallumDrsController.setScaleBounds(1.00f, 1.00f);
+        MetallumDrsController.setScaleBounds(0.50f, 0.75f);
         MetallumDrsController.setEnabled(true);
-        require(Math.abs(MetallumDrsController.currentScale() - 1.00f) < 1.0e-5f,
-                "Native remains fixed at 100% until Temporal is admitted");
+        require(Math.abs(MetallumDrsController.currentScale() - 0.75f) < 1.0e-5f,
+                "Dynamic Temporal starts at its maximum");
         MetallumDrsController.updateGpuFrameTime(30.0f);
-        require(Math.abs(MetallumDrsController.currentScale() - 1.00f) < 1.0e-5f,
-                "Native Dynamic Temporal never invokes Spatial downscaling");
-        MetallumDrsController.setScaleBounds(0.50f, 0.50f);
-        MetallumDrsController.setScaleForDynamicMode(0.50f);
-        require(Math.abs(MetallumDrsController.currentScale() - 0.50f) < 1.0e-5f,
-                "Temporal uses only its validated 50% input");
-        MetallumDrsController.setScaleBounds(1.00f, 1.00f);
-        require(Math.abs(MetallumDrsController.currentScale() - 1.00f) < 1.0e-5f,
-                "leaving Temporal restores Native 100% resolution");
+        require(MetallumDrsController.currentScale() >= 0.50f
+                        && MetallumDrsController.currentScale() < 0.75f,
+                "overload reduces Temporal scale within bounds");
         MetallumDrsController.setEnabled(false);
     }
 
@@ -184,6 +373,44 @@ public final class DrsScalingTests {
         MetallumDrsController.setEnabled(false);
     }
 
+    private static void test120HzGpuBudget() {
+        MetallumDrsController.reset();
+        MetallumDrsController.setEnabled(true);
+        MetallumDrsController.setTargetFramesPerSecond(60.0f);
+        require(Math.abs(MetallumDrsController.highThresholdMs() - 15.50f) < 1.0e-5f
+                        && Math.abs(MetallumDrsController.lowThresholdMs() - 13.50f) < 1.0e-5f,
+                "60 Hz DRS target did not expose its 15.5/13.5 ms high/low budget");
+        MetallumDrsController.setTargetFramesPerSecond(120.0f);
+        require(Math.abs(MetallumDrsController.highThresholdMs() - 7.75f) < 1.0e-5f
+                        && Math.abs(MetallumDrsController.lowThresholdMs() - 6.75f) < 1.0e-5f,
+                "120 Hz DRS thresholds did not use an 8.33 ms real-frame budget");
+        MetallumDrsController.setEmaGpuTimeDirectForTest(7.75f);
+        MetallumDrsController.updateGpuFrameTime(7.75f);
+        require(Math.abs(MetallumDrsController.currentScale() - 1.0f) < 1.0e-5f,
+                "exact 120 Hz high threshold triggered a scale reduction");
+        MetallumDrsController.updateGpuFrameTime(8.0f);
+        require(MetallumDrsController.currentScale() < 1.0f,
+                "GPU-bound 120 Hz source did not engage Spatial DRS");
+        MetallumDrsController.setEnabled(false);
+    }
+
+    private static void testDrsTargetRateHysteresis() {
+        AdaptiveDrsTargetPolicy policy = new AdaptiveDrsTargetPolicy();
+        for (double sourceFps : new double[]{60.0, 55.0, 45.0, 35.0}) {
+            float target = policy.update(120, 120, sourceFps, 0.02, 20);
+            require(Math.abs(target - sourceFps) < 0.001,
+                    "DRS source budget did not follow actual " + sourceFps + "-FPS cadence");
+        }
+        require(policy.update(120, 120, 34.99, 0.02, 20) > 34.98f,
+                "DRS source budget incorrectly snapped to a fixed 30/60 gate");
+        require(AdaptiveDrsTargetPolicy.resolveRequestedTargetHz(120, 45, true, true, 60) == 120,
+                "legacy selected target incorrectly limited adaptive output ceiling");
+        require(AdaptiveDrsTargetPolicy.resolveRequestedTargetHz(120, 45, false, true, 120) == 45,
+                "ordinary user source cap was changed");
+        require(AdaptiveDrsTargetPolicy.resolveRequestedTargetHz(120, 45, true, true, 120) == 120,
+                "adaptive FI did not use panel maximum only as the output ceiling");
+    }
+
     private static void testCounterResetInStableWindow() {
         MetallumDrsController.reset();
         MetallumDrsController.setEnabled(true);
@@ -246,6 +473,59 @@ public final class DrsScalingTests {
         MetallumDrsController.setEnabled(false);
     }
 
+    private static void testDynamicSpatialBenchmarkOverride() {
+        MetallumDrsController.reset();
+        MetallumDrsController.setEnabled(true);
+        BenchmarkScalingMode.SPATIAL.apply();
+
+        require(BenchmarkScalingMode.parse("spatial") == BenchmarkScalingMode.SPATIAL,
+                "Spatial Dynamic benchmark mode parses");
+        require(MetalFxSpatialScaling.requestedMode() == SpatialScalingMode.SPATIAL,
+                "spatial requested mode reflects the benchmark override");
+        require(!MetalFxSpatialScaling.isFixedPresetActive(),
+                "dynamic spatial benchmark override is not a fixed preset");
+        require(!MetallumDrsController.isLockedOut(),
+                "dynamic spatial benchmark override keeps DRS feedback eligible");
+        require(MetalFxSpatialScaling.selectEffectiveMode(
+                        SpatialScalingMode.QUALITY, SpatialScalingMode.SPATIAL,
+                        HdrOutputMode.SDR, false, true, 1.00f
+                ) == SpatialScalingMode.OFF,
+                "dynamic Spatial override bypasses MetalFX at Native 100%");
+        require(MetalFxSpatialScaling.isDynamicNativeFallbackActive(
+                        SpatialScalingMode.SPATIAL, SpatialScalingMode.SPATIAL, 1.00f
+                ), "dynamic Spatial override reports Native 100% fallback");
+
+        MetallumDrsController.setScaleDirectForTest(0.95f);
+        require(MetalFxSpatialScaling.selectEffectiveMode(
+                        SpatialScalingMode.QUALITY, SpatialScalingMode.SPATIAL,
+                        HdrOutputMode.SDR, false, true, 0.95f
+                ) == SpatialScalingMode.SPATIAL,
+                "dynamic Spatial override selects the scaler below Native 100%");
+        MetalFxSpatialScaling.Dimensions dynamic = MetalFxSpatialScaling.dimensions(
+                MetalFxSpatialScaling.requestedMode(), 3024, 1964
+        );
+        require(dynamic.renderWidth() == 2873 && dynamic.renderHeight() == 1866,
+                "dynamic Spatial override uses current DRS extent");
+
+        BenchmarkScalingMode.QUALITY.apply();
+        require(MetalFxSpatialScaling.requestedMode() == SpatialScalingMode.QUALITY,
+                "fixed override takes precedence over persisted and dynamic selections");
+        require(MetallumDrsController.isLockedOut(), "fixed benchmark preset locks out DRS feedback");
+        require(MetalFxSpatialScaling.selectEffectiveMode(
+                        SpatialScalingMode.SPATIAL, SpatialScalingMode.QUALITY,
+                        HdrOutputMode.SDR, false, true, 1.00f
+                ) == SpatialScalingMode.QUALITY,
+                "fixed QUALITY override remains scaler-active at Native controller scale");
+        MetalFxSpatialScaling.Dimensions fixed = MetalFxSpatialScaling.dimensions(
+                MetalFxSpatialScaling.requestedMode(), 3024, 1964
+        );
+        require(fixed.renderWidth() == 2268 && fixed.renderHeight() == 1473,
+                "fixed QUALITY override retains 75% render extent");
+
+        BenchmarkScalingMode.clearOverrides();
+        MetallumDrsController.setEnabled(false);
+    }
+
     private static void testPrecedenceFixedPreset() {
         MetallumDrsController.reset();
 
@@ -261,6 +541,32 @@ public final class DrsScalingTests {
         // Reset to OFF
         MetalFxSpatialScaling.setRequestedMode(SpatialScalingMode.OFF);
         require(!MetalFxSpatialScaling.isFixedPresetActive(), "fixed preset inactive after OFF");
+    }
+
+    private static void testSpatialFiFixedFiftyPercentInputs() {
+        SpatialScalingMode fiMode = MetalFxSpatialScaling.resolveSpatialFiScaleMode(
+                SpatialScalingMode.SPATIAL,
+                true
+        );
+        require(fiMode == SpatialScalingMode.PERFORMANCE
+                        && Math.abs(fiMode.linearScale() - 0.50f) < 1.0e-5f
+                        && !fiMode.isDynamic(),
+                "Spatial FI did not resolve a legacy dynamic Spatial selection to fixed 50% input");
+        MetalFxSpatialScaling.Dimensions dimensions = MetalFxSpatialScaling.dimensions(
+                fiMode,
+                3_456,
+                2_234
+        );
+        require(dimensions.renderWidth() == 1_728
+                        && dimensions.renderHeight() == 1_117
+                        && dimensions.actualWidthScale() == 0.5f
+                        && dimensions.actualHeightScale() == 0.5f,
+                "fixed Spatial FI dimensions were not exactly half of the 3456x2234 output");
+        require(MetalFxSpatialScaling.resolveSpatialFiScaleMode(
+                        SpatialScalingMode.SPATIAL,
+                        false
+                ) == SpatialScalingMode.SPATIAL,
+                "ordinary Spatial scaling was changed by the Spatial FI fixed-scale resolver");
     }
 
     private static void testUiTargetDimensionPreservation() {

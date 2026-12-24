@@ -60,6 +60,7 @@ BENCHMARK_SCALER_MODES = (
 RELEASE_OUTPUT_CONTRACTS: dict[str, tuple[str, str, str, str, str]] = {
     "native-sdr-fancy-v1": ("sdr", "SDR", "LINEAR", "off", "srgb"),
     "native-hdr-fancy-v1": ("hdr", "ENHANCED", "LINEAR", "scene", "srgb"),
+    "settings-high-native-v1": ("hdr", "ENHANCED", "LINEAR", "scene", "srgb"),
     "nether-lava-stress-v1": ("hdr", "ENHANCED", "LINEAR", "scene", "srgb"),
 }
 WORKLOAD_BASE_KEYS = frozenset({
@@ -170,6 +171,9 @@ GI_INJECT_STAGE = "GI_INJECT"
 GI_TRANSPORT_STAGE = "GI_TRANSPORT"
 DYNAMIC_LOCAL_SHADOW_P95_BUDGET_MS = {
     "balanced": 1.0,
+    # High shares the current Ultra upper bound until a separate Tier C baseline
+    # establishes a tighter profile-specific limit.
+    "high": 2.0,
     "ultra": 2.0,
 }
 L4_SHADOW_PASS_COUNT = 5
@@ -267,6 +271,7 @@ G5_ZERO_FIELD_COUNTERS = {
 VOXEL_UPLOAD_UPDATE_P95_BUDGET_MS = {
     "performance": 0.15,
     "balanced": 0.40,
+    "high": 0.50,
     "ultra": 0.50,
 }
 STABLE_METADATA_KEYS = (
@@ -1313,7 +1318,7 @@ def _parse_renderer_generation(value: Any, line: int, schema: int) -> dict[str, 
         "resolved_output_mode": {"sdr", "hdr"},
         "resolved_upscale_mode": {"native", "spatial", "temporal"},
         "resolved_interpolation_mode": {"off", "frame_interpolation"},
-        "lighting_preset": {"performance", "balanced", "ultra"},
+        "lighting_preset": {"performance", "balanced", "high", "ultra"},
         "executor": {"metal3", "metal4"},
     }
     if schema >= 4:
@@ -4173,6 +4178,53 @@ def verify_attestation(raw_report: Path) -> dict[str, Any]:
     return payload
 
 
+def write_failure_report(
+    output: Path,
+    *,
+    failure_stage: str,
+    exit_status: int,
+    raw_report: Path,
+    minecraft_log: Path,
+    console_log: Path,
+    transcript_log: Path,
+    stderr_log: Path,
+    failure_reason: str,
+) -> dict[str, Any]:
+    """Persist a diagnostic summary even when the run cannot be accepted."""
+    if failure_stage not in {"early", "measurement", "teardown"}:
+        raise ReportError("failure stage must be early, measurement, or teardown")
+    if exit_status == 0:
+        raise ReportError("a failure report requires a non-zero exit status")
+    result: dict[str, Any] = {
+        "schema_version": 1,
+        "acceptance_status": "FAIL",
+        "accepted": False,
+        "failure_stage": failure_stage,
+        "exit_status": exit_status,
+        "raw_report": str(raw_report),
+        "raw_report_present": raw_report.is_file(),
+        "minecraft_log": str(minecraft_log),
+        "minecraft_log_present": minecraft_log.is_file(),
+        "console_log": str(console_log),
+        "console_log_present": console_log.is_file(),
+        "transcript_log": str(transcript_log),
+        "transcript_log_present": transcript_log.is_file(),
+        "stderr_log": str(stderr_log),
+        "stderr_log_present": stderr_log.is_file(),
+        "failure_reason": failure_reason,
+    }
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=output.parent,
+        prefix=f".{output.name}.", suffix=".tmp", delete=False,
+    ) as stream:
+        json.dump(result, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        temporary = Path(stream.name)
+    temporary.replace(output)
+    return result
+
+
 def _metadata_string(metadata: dict[str, Any], key: str) -> str:
     value = metadata.get(key)
     if not isinstance(value, str) or not value:
@@ -4894,6 +4946,12 @@ def self_test() -> None:
         schema4_summary = summarize(schema4, 3000, 0, "OFF")
         assert schema4_summary["renderer_generation"]["resolved_render_contract"] == "legacy"
         assert schema4_summary["renderer_generation"]["resolved_lighting_model"] == "vanilla"
+        high_schema4 = line(4, 1)
+        high_schema4["renderer_generation"]["lighting_preset"] = "high"
+        high_schema4_path = root / "schema4-high.jsonl"
+        high_schema4_path.write_text(json.dumps(high_schema4) + "\n", encoding="utf-8")
+        high_generation = load_report(high_schema4_path)[0].renderer_generation
+        assert high_generation is not None and high_generation["lighting_preset"] == "high"
         invalid_schema4 = line(4, 1)
         invalid_schema4["renderer_generation"]["advanced_lighting_work"]["pass_count"] = 1
         invalid_schema4_path = root / "invalid-schema4.jsonl"
@@ -6990,6 +7048,38 @@ def self_test() -> None:
             lambda: compare(new_attested, artifact_changed_attested, 0.2),
             "artifact_sha256",
         )
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        raw = root / "measure.raw.jsonl"
+        mc = root / "measure.minecraft.log"
+        console = root / "measure.console.log"
+        transcript = root / "measure.transcript.log"
+        stderr = root / "measure.stderr.log"
+        raw.write_text('{"partial":true}\n', encoding="utf-8")
+        mc.write_text("METALLUM_BENCHMARK EVENT=FAIL reason=boundary\n", encoding="utf-8")
+        console.write_text("client exited 2\n", encoding="utf-8")
+        transcript.write_text("measured run\n", encoding="utf-8")
+        stderr.write_text("source boundary mismatch\n", encoding="utf-8")
+        measured_failure = write_failure_report(
+            root / "measure.summary.json", failure_stage="measurement", exit_status=2,
+            raw_report=raw, minecraft_log=mc, console_log=console,
+            transcript_log=transcript, stderr_log=stderr,
+            failure_reason="source boundary mismatch",
+        )
+        if (measured_failure["acceptance_status"] != "FAIL"
+                or measured_failure["accepted"] is not False
+                or not measured_failure["raw_report_present"]):
+            raise AssertionError("measured failure report lost partial diagnostics or FAIL status")
+        early_failure = write_failure_report(
+            root / "early.summary.json", failure_stage="early", exit_status=2,
+            raw_report=root / "missing.raw.jsonl", minecraft_log=root / "missing.minecraft.log",
+            console_log=console, transcript_log=transcript,
+            stderr_log=stderr, failure_reason="preflight refused",
+        )
+        if (early_failure["acceptance_status"] != "FAIL"
+                or early_failure["accepted"] is not False
+                or early_failure["raw_report_present"]):
+            raise AssertionError("early failure report did not explicitly preserve nonacceptance")
     print("metal benchmark report self-test passed")
 
 
@@ -7104,6 +7194,16 @@ def parser() -> argparse.ArgumentParser:
     attest.add_argument("minecraft_log", type=Path)
     attest.add_argument("console_log", type=Path)
     attest.add_argument("output", type=Path)
+    failure = sub.add_parser("failure-report")
+    failure.add_argument("output", type=Path)
+    failure.add_argument("--stage", choices=("early", "measurement", "teardown"), required=True)
+    failure.add_argument("--exit-status", type=int, required=True)
+    failure.add_argument("--raw-report", type=Path, required=True)
+    failure.add_argument("--minecraft-log", type=Path, required=True)
+    failure.add_argument("--console-log", type=Path, required=True)
+    failure.add_argument("--transcript-log", type=Path, required=True)
+    failure.add_argument("--stderr-log", type=Path, required=True)
+    failure.add_argument("--reason", required=True)
     release_settings = sub.add_parser("release-settings-contract")
     release_settings.add_argument("settings_id")
     release_settings.add_argument("--hdr-mode", required=True)
@@ -7125,6 +7225,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.minecraft_log,
                 args.console_log,
                 args.output,
+            )
+            return 0
+        if args.command == "failure-report":
+            write_failure_report(
+                args.output,
+                failure_stage=args.stage,
+                exit_status=args.exit_status,
+                raw_report=args.raw_report,
+                minecraft_log=args.minecraft_log,
+                console_log=args.console_log,
+                transcript_log=args.transcript_log,
+                stderr_log=args.stderr_log,
+                failure_reason=args.reason,
             )
             return 0
         if args.command == "release-settings-contract":

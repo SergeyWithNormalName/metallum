@@ -52,6 +52,7 @@ abstract class SpriteSourceListEmissiveMixin implements EmissiveSpriteSourceList
             final @Local(ordinal = 0) ImmutableList.Builder<SpriteSource.Loader> result
     ) {
         if (this.metallum$blockAtlas) {
+            com.metallum.client.material.labpbr.LabPbrSpriteSourceFilter.removeSidecars(sprites);
             EmissiveTextureRegistry.appendBlockAtlasOverlays(resourceManager, sprites, output);
         }
     }

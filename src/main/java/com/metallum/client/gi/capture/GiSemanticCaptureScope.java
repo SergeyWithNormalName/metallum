@@ -1,6 +1,6 @@
 package com.metallum.client.gi.capture;
 
-import com.metallum.client.gi.semantic.GiSemanticMaterial;
+import com.metallum.client.gi.semantic.GiSemanticController;
 import com.metallum.client.gi.semantic.GiSemanticMedium;
 import com.metallum.client.gi.semantic.GiSemanticPacking;
 import com.metallum.client.gi.semantic.GiSemanticPalette;
@@ -8,17 +8,15 @@ import com.metallum.client.gi.semantic.GiSemanticProvenance;
 import com.metallum.client.gi.semantic.GiSemanticQuadObservation;
 import com.metallum.client.gi.semantic.GiSemanticSectionBuilder;
 import com.metallum.client.gi.semantic.GiSemanticSectionSeed;
-import com.metallum.client.gi.semantic.GiSemanticSectionSnapshot;
 import com.metallum.client.gi.semantic.GiSemanticSectionTask;
 import com.metallum.client.gi.semantic.GiSemanticStateSeed;
-import com.metallum.client.gi.semantic.GiSemanticController;
 import com.metallum.client.lighting.SurfaceMaterialPolicy;
-import net.caffeinemc.mods.sodium.client.world.LevelSlice;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -50,7 +48,7 @@ public final class GiSemanticCaptureScope implements AutoCloseable {
         return new GiSemanticCaptureScope(state);
     }
 
-    public static void seedIfNeeded(final LevelSlice slice) {
+    public static void seedIfNeeded(final BlockGetter slice) {
         State state = LOCAL.get();
         if (!state.active || state.seeded || state.failed) {
             return;
@@ -97,14 +95,6 @@ public final class GiSemanticCaptureScope implements AutoCloseable {
         state.observations.add(observation);
     }
 
-    public static void markUnknown(final BlockPos position) {
-        State state = LOCAL.get();
-        int localIndex = localIndex(position);
-        if (state.active && localIndex >= 0) {
-            state.unknownBlocks[localIndex] = true;
-        }
-    }
-
     public static void failClosed() {
         State state = LOCAL.get();
         if (state.active) {
@@ -113,7 +103,7 @@ public final class GiSemanticCaptureScope implements AutoCloseable {
         }
     }
 
-    public Result finish(final LevelSlice slice) {
+    public Result finish(final BlockGetter slice) {
         this.requireOpen();
         seedIfNeeded(slice);
         if (this.state.failed || !this.state.seeded) {
@@ -123,21 +113,7 @@ public final class GiSemanticCaptureScope implements AutoCloseable {
         if (palette == null) {
             return null;
         }
-        GiSemanticSectionSeed seed = this.state.seed;
-        boolean hasUnknown = false;
-        for (boolean unknown : this.state.unknownBlocks) {
-            hasUnknown |= unknown;
-        }
-        if (hasUnknown) {
-            GiSemanticSectionSeed.Builder repaired = GiSemanticSectionSeed.unknownBuilder();
-            for (int index = 0; index < GiSemanticSectionSeed.BLOCK_COUNT; index++) {
-                repaired.set(this.state.unknownBlocks[index]
-                        ? GiSemanticStateSeed.fallback(index, GiSemanticProvenance.RESOURCE_DERIVED)
-                        : seed.state(index));
-            }
-            seed = repaired.build();
-        }
-        return new Result(this.state.task, seed, List.copyOf(this.state.observations));
+        return new Result(this.state.task, this.state.seed, List.copyOf(this.state.observations));
     }
 
     @Override
@@ -157,7 +133,6 @@ public final class GiSemanticCaptureScope implements AutoCloseable {
 
     private static final class State {
         private final List<GiSemanticQuadObservation> observations = new ArrayList<>();
-        private final boolean[] unknownBlocks = new boolean[GiSemanticSectionSeed.BLOCK_COUNT];
         private GiSemanticSectionTask task;
         private GiSemanticSectionSeed seed;
         private boolean active;
@@ -171,10 +146,9 @@ public final class GiSemanticCaptureScope implements AutoCloseable {
             this.seeded = false;
             this.failed = false;
             this.observations.clear();
-            java.util.Arrays.fill(this.unknownBlocks, false);
         }
 
-        private void seed(final LevelSlice slice) {
+        private void seed(final BlockGetter slice) {
             if (slice == null) {
                 throw new NullPointerException("slice");
             }
@@ -197,7 +171,9 @@ public final class GiSemanticCaptureScope implements AutoCloseable {
                             builder.set(GiSemanticStateSeed.empty(localIndex));
                             continue;
                         }
-                        if (block.getRenderShape() == RenderShape.INVISIBLE) {
+                        FluidState fluid = block.getFluidState();
+                        boolean invisible = block.getRenderShape() == RenderShape.INVISIBLE;
+                        if (invisible && fluid.isEmpty()) {
                             builder.set(GiSemanticStateSeed.fallback(
                                     localIndex, GiSemanticProvenance.MODDED_FALLBACK
                             ));
@@ -206,8 +182,9 @@ public final class GiSemanticCaptureScope implements AutoCloseable {
                         SurfaceMaterialPolicy.Descriptor descriptor = SurfaceMaterialPolicy.forTerrain(
                                 block, false
                         );
-                        GiSemanticMedium medium = block.getFluidState().is(FluidTags.WATER)
+                        GiSemanticMedium medium = fluid.is(FluidTags.WATER)
                                 ? GiSemanticMedium.WATER
+                                : invisible ? GiSemanticMedium.TRANSLUCENT
                                 : block.isSolidRender() ? GiSemanticMedium.OPAQUE : GiSemanticMedium.CUTOUT;
                         String key = GiSemanticPaletteFactory.canonicalKey(block, descriptor, medium);
                         builder.set(GiSemanticStateSeed.content(
@@ -227,7 +204,6 @@ public final class GiSemanticCaptureScope implements AutoCloseable {
             this.task = null;
             this.seed = null;
             this.observations.clear();
-            java.util.Arrays.fill(this.unknownBlocks, false);
         }
     }
 }

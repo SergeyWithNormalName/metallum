@@ -1,182 +1,113 @@
-# Metallum Visual Styles Architecture
+# Visual styles and graphics settings
 
-This document defines the architecture, ownership boundaries, and lifecycle contracts for built-in **Visual Styles** and **Style-Aware Celestial Lighting** in Metallum.
+MacLuma offers four looks in both selectors. The editor uses the same
+[bundled definitions](../src/main/resources/assets/metallum/styles/).
 
----
+| Style | Stored ID | Character |
+| --- | --- | --- |
+| Vanilla | `vanilla` | Original block colors, clear distance and classic water |
+| Natural | `realism` | Cool daylight, warm sunsets, restrained aerial perspective and rippled water |
+| Pearl Mist | `twilight` | Soft diffuse light, pale layered silhouettes, calm water and gentle wind |
+| Amber | `painterly` | Golden light, coral sunsets, violet nights and stronger wind |
 
-## 1. Purpose
-Visual Styles provide built-in artistic rendering policies (celestial lighting curves, atmosphere coloration, and material response) while maintaining strict architectural isolation from GPU performance and quality budgets.
+New profiles start on Natural. A bare legacy `natural` selection also opens
+as Natural. The original `metallum:natural` definition remains available for
+inheritance and saved customizations, outside the picker.
 
----
+## Mist
 
-## 2. The Three Built-in Styles
-Metallum defines exactly three built-in visual styles:
+**Atmosphere → Mist density** sets the spherical fog range in open air.
+The JSON field `atmosphere.mistDensity` ranges from 0 to 1. Zero leaves
+the ordinary distance and weather controls in charge. At full daylight
+with open sky at sea level the end distance is 92 blocks divided by density.
+Fog onset also responds to the fog start slider. Mist recedes at dusk and
+in sheltered areas. It cannot extend a shorter environmental fog limit.
 
-1. **`VANILLA`** (Default & Regression Baseline)
-   - Preserves familiar Minecraft and reference Metallum visual character.
-   - Restrained adjustments; acts as the regression-preserving visual oracle.
-   - Exact legacy celestial color and moon-phase intensity curve.
-   - Water bypasses Metallum L8 waves, reflection, refraction, absorption, and caustics.
-2. **`NATURAL`**
-   - Natural sunlight, moonlight, and smooth golden-hour atmospheric transitions while remaining recognizably Minecraft.
-   - Visibly warm golden-orange low sun; less-blue moonlight; stronger lunar phase response.
-   - Water is the exact pre-water-reflection/GI L8 baseline: its original procedural waves,
-     Fresnel/environment response, bounded refraction and absorption, and synchronized caustics.
-     Later planar, cloud, voxel, and GI reflection paths are visually neutral in this style.
-3. **`REALISM`**
-   - Physically motivated lighting curves intended for future integration with GI, PBR materials, volumetrics, and realistic celestial optics.
-   - Near-neutral daylight sun; deep golden/orange horizon sun with broad atmospheric transition; subtly cool moon; zero directional moonlight at new moon without darkening ambient night.
-   - Water enables the complete L8 optical response: finer multi-scale waves, Fresnel reflection,
-     bounded refraction, Beer-Lambert absorption, transmission, and synchronized caustics.
+The Distant Horizons composite uses the same extracted fog color and
+range after texturing and ambient occlusion, before blending with nearby
+terrain. The composite also attenuates reflected distant detail. The
+original coverage and depth remain intact.
 
-> [!IMPORTANT]
-> No fourth style (such as Cinematic or custom packs) exists in this subsystem.
+## Settings ownership
 
----
+A style sets artistic values for celestial light, fog, water, clouds, surface
+response and post-processing. Graphics quality sets lighting budgets and
+feature requests. Quality also selects the upscaler. HDR output is independent.
+The [Backlit Foliage](LABPBR.md) mode in Graphics Quality takes effect
+after restart. Its strength in the style editor updates live. Setting
+strength to zero skips transmission without changing the selected mode.
 
-## 3. Strict Architectural Separation
-Visual Style is **NOT** a quality/performance preset. The following systems remain completely orthogonal:
+| Graphics quality | Lighting budget | Global Illumination | Reflections | God Rays | Dynamic shadows | Backlit Foliage |
+| --- | --- | --- | --- | --- | --- | --- |
+| Low | Performance | Off | Off | Sun and Moon | Off | Off |
+| Medium | Balanced | Off | All Surfaces · Hybrid | Sun and Moon | On | Sun Only |
+| High | High | Dynamic | All Surfaces · Hybrid | Sun and Moon | On | All Sources |
+| Ultra | Ultra | Dynamic | All Surfaces · Hybrid | Sun, Moon and local sources | On | All Sources |
 
-- **`LightingPreset`** (`PERFORMANCE`, `BALANCED`, `ULTRA`): Controls GPU compute/memory work budgets (cluster dimensions, shadow cascades, voxel clipmap resolutions).
-- **`VisualStyle`** (`VANILLA`, `NATURAL`, `REALISM`): Controls artistic rendering policy parameters on the CPU.
-- **`MetalFX` / DRS / Frame Interpolation**: Independent performance scaling and temporal reconstruction systems.
-- **HDR (`HdrConfig`)**: Independent output dynamic range encoding and tone curve mapping.
+`GraphicsPreset` applies these values and enables Improved Lighting. Both
+menus derive the label from the configured features. A combination outside
+the table displays Custom. Older Performance and Balanced IDs map to Low
+and Medium. Existing files retain explicit choices, including reflections
+Off. Reapply a tier to adopt its updated settings. A fresh profile starts
+at Medium.
 
-All combinations (e.g. `REALISM + PERFORMANCE`, `VANILLA + ULTRA`) are valid. Selecting a style never alters lighting presets, render distance, shadow cascade counts, DRS targets, or MetalFX modes.
+For a first try, choose Low on base M1/M2, Medium on M1 Pro, High on
+M2 Pro or faster, and Ultra on recent high-end or Max chips. These are
+starting points. Only the M1 Pro was measured for this change. Check
+the actual scene and output resolution before adjusting quality.
+Changing tiers preserves style. Low uses Spatial and the other tiers use Temporal.
 
----
+## Plant sway
 
-## 4. Persistent Ownership: `RendererConfig`
-The selected `VisualStyle` is persisted in `metallum-renderer.properties` as part of `RendererConfig` (schema 5):
+**Basic → Basic effects → Plant sway strength** controls crossed plants
+on the native terrain path. The style JSON field `lighting.plantSwayStrength`
+inherits from the parent and defaults to 1. Values range from 0 (still)
+to 2 (twice the default displacement). Rain increases the amplitude.
+Sway fades smoothly between 8 and 22 blocks. The Temporal reactive mask
+uses the same fade so distant blades can accumulate stable samples. Tall
+plants share a moving seam.
+The roots remain fixed. The shadow pass uses the same wind when the
+terrain cache refreshes. Changing the strength invalidates that cache.
 
-```properties
-schemaVersion=5
-improvedLighting=false
-lightingPreset=balanced
-frameInterpolation=false
-voxelDebugChecksum=false
-visualStyle=vanilla
-```
+## Profile lifecycle
 
-- **Default**: `vanilla`.
-- **Migration**: Old schemas (v1-v4) migrate safely to schema 5 with `visualStyle = VANILLA` and `globalIllumination = OFF` without resetting existing user settings.
-- **Fail-Closed**: Unrecognized styles or malformed configurations fail closed to `VANILLA` without destructive file overwriting.
+`VisualStyleRegistry` and `VisualStyleJsonCodec` load validated style definitions.
+`VisualStyleRuntime` owns the active profile. `StyleContextBlender` resolves
+contextual overrides for caves, water, the Nether and the End when present.
+Render consumers read the resolved frame profile.
 
----
+`StyleEditSession` owns the draft and preview. It captures the current applied
+state for restoration and publishes changes when the user applies them. Style
+changes signal `VISUAL_STYLE_CHANGE` to temporal consumers. Preserve the
+distinction between a temporary preview and a saved appearance when adding
+controls. The controls and parameter limits live in `StyleParameterRegistry`.
 
-## 5. Runtime Ownership: `VisualStyleRuntime`
-Process-local active style state is owned by `VisualStyleRuntime`:
-- **Fast Access**: Active style and profile reads are trivial field/reference reads with zero heap allocation and zero disk I/O on render hot paths.
-- **Startup Initialization**: Initialized once during `MetalDevice` startup from `RendererConfig.load().visualStyle()`. Does not emit a temporal reset.
-- **Live User Switching**: Live UI changes update `VisualStyleRuntime.setStyle(...)`, persisting the new `RendererConfig` and emitting a single `VISUAL_STYLE_CHANGE` temporal reset if the style changed.
+The base style is persisted by `RendererConfig`. `AppearancePresetStore` owns
+`metallum-appearance-presets.properties` and the named appearance slots. Older
+slots without an explicit thin-SSS strength inherit the global strength.
+Saving a slot explicitly can pin that value.
 
----
+## Rendering
 
-## 6. Profile Resolution Hierarchy
-Style data flows hierarchically through immutable, validated records:
+Celestial color and directional intensity have separate controls. A new moon
+can reduce Natural’s directional moonlight to zero while retaining its sky and
+ambient illumination. Subsystems consume the resolved Water settings for
+surface motion, refraction, caustics and the visible sky reflection. Reflection
+coverage is still determined by the graphics setting. See
+[Reflections](REFLECTIONS_RANGE.md), [Water caustics](WATER_CAUSTICS.md) and
+[LabPBR](LABPBR.md).
 
-```
-VisualStyle
-    └── VisualStyleProfile
-            ├── CelestialLightingProfile
-            ├── AtmosphereProfile
-            └── WaterStyleProfile
-```
+Native enhanced water uses only 12% of the wave slope for the broad sky
+gradient and its Fresnel response. Surface distortion, caustics and traced
+scene directions retain their own settings. Natural keeps the biome tint
+visible through a slightly weaker sky contribution and lower transmission.
 
-- `VisualStyleProfiles.profile(VisualStyle style)` authoritatively returns the immutable `VisualStyleProfile` without per-frame allocations.
-- `CelestialLightingProfile` defines typed parameters for sun color, horizon transition intervals, sun intensity, moon color, moon intensity, and moon phase response.
-- `WaterStyleProfile` defines the stable shader policy id and bounded L8 water strengths. Its
-  values are embedded in generated shaders; only the id is uploaded per frame through the existing
-  `materialContract.w` field.
+Above water, shore optics treat clear depth as a missing bed. At the end
+of the opaque terrain mesh, only the surface and in-scattered light remain.
+Underwater, clear depth still admits the sky through the surface.
 
----
-
-## 7. Style-Aware Celestial Lighting (STYLE-1)
-
-### 7.1 Decoupled Chromaticity vs Energy
-Light chromaticity (color character) and directional light energy are strictly separated:
-1. **Chromaticity Interpolation**:
-   $$\text{warmth} = 1.0 - \text{smoothstep}(\text{minAlt}, \text{maxAlt}, \text{altitude})$$
-   $$\mathbf{C}_{\text{raw}} = \text{lerp}(\mathbf{C}_{\text{high}}, \mathbf{C}_{\text{horizon}}, \text{warmth})$$
-   $$\mathbf{C}_{\text{sun}} = \mathbf{C}_{\text{raw}} \cdot \frac{Y(\mathbf{C}_{\text{high}})}{Y(\mathbf{C}_{\text{raw}})}$$
-   where $Y(\mathbf{C}) = 0.2126R + 0.7152G + 0.0722B$ is relative scene-linear luminance. This guarantees that sunset hue changes do not cause accidental luminance loss.
-2. **Directional Energy**:
-   $$I_{\text{sun}} = I_{\text{base}} \cdot \text{horizon}(\text{alt}) \cdot T_{\text{weather}} \cdot T_{\text{medium}}$$
-   $$I_{\text{moon}} = I_{\text{base}} \cdot (\text{floor} + \text{response} \cdot \text{phase}) \cdot \text{horizon}(\text{alt}) \cdot T_{\text{weather}} \cdot T_{\text{medium}}$$
-
-### 7.2 Active Style Parameter Matrix
-
-| Parameter | VANILLA | NATURAL | REALISM |
-| :--- | :--- | :--- | :--- |
-| **Normal Sun Color** | `(1.00, 0.93, 0.78)` | `(1.00, 0.98, 0.92)` | `(1.00, 0.995, 0.97)` |
-| **Horizon Sun Color** | `(1.00, 0.93, 0.78)` | `(1.00, 0.50, 0.18)` | `(1.00, 0.32, 0.07)` |
-| **Sun Altitude Interval** | `[0.015, 0.16]` | `[0.035, 0.42]` | `[0.020, 0.55]` |
-| **Sun Intensity Scale** | `1.65` | `1.65` | `1.65` |
-| **Moon Color** | `(0.50, 0.62, 0.90)` | `(0.72, 0.80, 1.00)` | `(0.90, 0.94, 1.00)` |
-| **Moon Intensity Scale** | `0.13` | `0.10` | `0.085` |
-| **Moon Phase Floor** | `0.18` (18%) | `0.06` (6%) | `0.00` (0%) |
-| **Moon Phase Response** | `0.82` (100% full) | `0.94` (100% full) | `1.00` (100% full) |
-
-### 7.3 Sky & Ambient Invariance
-Directional celestial lighting does **not** alter sky irradiance or ambient irradiance:
-- At new moon in `REALISM`, directional moonlight reaches 0.0, but sky and ambient terms remain intact, keeping night terrain playable and readable.
-
----
-
-## 8. Live Switching & Temporal Safety
-Switching visual styles does **not** reconstruct GPU pipelines or renderer generations:
-- **No Renderer Generation Rebuild**: `VisualStyle` is not part of `RendererGenerationKey`, `RendererFeatureMask`, or PSO keys.
-- **No Resource Allocations**: Textures, buffers, MetalFX scalers, and shadow atlases are not recreated.
-- **One-Shot Temporal Discontinuity**: Changing the active style signals `FrameState.HistoryResetReason.VISUAL_STYLE_CHANGE` via `TemporalResetEvents.signal(...)`. The temporal admission logic (`FrameSynthesisContract`) rejects cross-style history blending for that single transition frame.
-- **No-Op Guard**: Re-selecting the already active style emits no reset events.
-
-### 8.1 Water Style Matrix
-
-| Water parameter | VANILLA | NATURAL | REALISM |
-| :--- | ---: | ---: | ---: |
-| Shader policy id | `0` | `1` | `2` |
-| L8 water enabled | No | Yes | Yes |
-| Wave strength | `0.00` | `1.00` | `1.00` |
-| Reflection strength | `0.00` | `1.00` | `1.00` |
-| Refraction strength | `0.00` | `0.28` | `0.55` |
-| Reflection body coupling | `0.00` | `0.00` | `0.85` |
-| Caustic strength | `0.00` | `1.00` | `1.00` |
-| Roughness | `0.075` | `0.055` | `0.065` |
-| Transmission | `0.00` | `0.30` | `0.38` |
-| Optical depth | `0.00` | `0.85` | `1.15` |
-| Absorption RGB | `(0, 0, 0)` | `(0.15, 0.040, 0.015)` | `(0.18, 0.055, 0.022)` |
-
-`NATURAL` is a compatibility baseline: it preserves the water optics from immediately before
-water-reflection and GI work began, and excludes those later reflection sources. `REALISM` uses
-the same existing reflection sources when they are admitted; selecting a style does not enable the
-default-off planar or voxel-reflection experiments. When a coarse reflection has little confidence,
-its water-body energy subtraction is weighted by that actual confidence instead of producing a dark
-shoreline halo.
-
----
-
-## 9. Performance Contract
-Water style selection adds only bounded scalar/profile selection arithmetic inside the existing L8
-fragment path. It adds no frame-graph or memory work:
-- 0 new render passes
-- 0 new compute passes
-- 0 new Metal command encoders
-- 0 new persistent GPU textures / buffers
-- 0 new PSO variants / shader permutations
-- 0 GPU readbacks
-- 0 per-frame disk I/O or heap allocations
-
----
-
-## 10. Future Extension Rule
-Profiles are introduced on-demand:
-- Add a new typed sub-profile (e.g. `AtmosphereProfile`, `WaterProfile`, `MaterialProfile`) **only** when a concrete subsystem starts consuming style data.
-- Avoid speculative empty profile types.
-
----
-
-## 11. Explicit Non-Goals
-The following are intentionally excluded:
-- Custom Style Packs or external JSON style loaders.
-- User-supplied `.metal` shader injection.
-- Coupling styles to performance or quality budgets.
+Surface Distortion also controls the animated refraction on vertical faces
+using the flowing-water sprite. It uses the existing opaque color and depth
+snapshot. Depth checks cover the entire filter footprint at the displaced
+position. The effect fades near the camera, at grazing angles, at the
+screen edge and in the distance.

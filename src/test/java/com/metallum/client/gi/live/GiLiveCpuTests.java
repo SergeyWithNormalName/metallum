@@ -3,7 +3,9 @@ package com.metallum.client.gi.live;
 import com.metallum.client.gi.source.GiDynamicSourceEpoch;
 import com.metallum.client.gi.source.GiDynamicSourceSnapshot;
 import com.metallum.client.gi.source.GiDirectSourceLayout;
+import com.metallum.client.gi.semantic.GiCoarseTopology;
 import com.metallum.client.lighting.LightWorldToken;
+import net.minecraft.core.SectionPos;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -13,9 +15,10 @@ public final class GiLiveCpuTests {
     private GiLiveCpuTests() {
     }
 
-    public static void main(final String[] arguments) {
+    public static void main(final String[] arguments) throws Exception {
         epochCarriesEveryIdentityAndThreeAlignedOrigins();
         schedulerOrderCoalescingAndCapacityAreDeterministic();
+        transientRecoveryBackoffSurvivesATenMinuteSession();
         epochRotationDiscardsPendingAndInFlightWork();
         sameGridInputRebasePreservesPendingWork();
         defaultSchedulerUsesLiveBatchContract();
@@ -24,22 +27,228 @@ public final class GiLiveCpuTests {
         drainBudgetDependsOnSourceTicksNotPresentedFrames();
         fullResetPublishesZeroBeforeAnyReadyField();
         incrementalClassesRetainOnlyExactValidCoverage();
+        geometryStampsCreateStickyCascadeDebtAndFenceOldReceipts();
         trilinearReceiverFootprintRequiresEveryTouchedBrick();
+        authoritativePlanRepreparesPreviouslyPreparedCascade();
         provisionalStaticAndDynamicPlansRecoverUnaffectedExactCoverage();
         sourceEnvironmentIdentityUsesTheAdmittedG3Digest();
+        GiLiveScrollSemanticPacketTests.main(new String[0]);
         unfinishedFullResetLatencySurvivesIncrementalOverlap();
         unfinishedScrollLatencySurvivesMovingSourceOverlap();
-        unfinishedScrollRetainsItsBasisOnlyBeforeRemapAdmission();
+        unfinishedScrollRetainsItsBasisOutsideAdmittedWork();
+        completedRemapRetainsStrictBasisAcrossUnknownSourceChildren();
         simultaneousScrollAndSourceMutationRetainsReceiverOverlap();
+        incompleteOuterSourceDoesNotHideCoveredNearReceiver();
+        pendingReductionMasksOnlyTheAffectedReceiverRegion();
+        rawImageProbeUsesTheDeclaredSceneEncoding();
+        coverageTraceIsBoundedAndUsesTheExactReceiverFootprint();
         unknownSourceVisibilityDoesNotPoisonCapturedFullResetProgress();
         transferredRootDirtPreservesProductionLikeStreamingProgress();
         openFullResetRetainsChildrenUntilLatestAuthoritativeAllReady();
         latencyRecoveryUsesTheReceiverVisibleCoverageBoundary();
         latencyPercentilesEnforceEveryDeclaredSla();
         terminalAdmissionStateStopsRuntimeWork();
+        accumulatedPhysicalScrollRequiresRebuildBeforeNativeRejection();
+        multiBrickScrollKeepsOnlyWorldSpaceOverlap();
+        compatibleEnvironmentRebuildRetainsPhysicalScrollTopology();
         dynamicSourcesUseTheExactL3WorldIdentity();
         finalReceiptRequiresCurrentAdmissionAndLatestExactTerrainBinding();
+        staticQueryBatchFitsLiveAndOrdinaryDiagnosticBudget();
+        GiPreservedEnvironmentPacketTests.main(new String[0]);
         System.out.println("G6 live CPU contract tests passed");
+    }
+
+    private static void pendingReductionMasksOnlyTheAffectedReceiverRegion() {
+        long outsideNear = SectionPos.asLong(-7, 0, 0);
+        long besideNear = SectionPos.asLong(-4, 0, 0);
+        require(GiLiveCoordinator.reducedSourceSectionMask(0, -32, 0, 0, outsideNear) == 0L,
+                "A remote extinguished light cannot suppress the near receiver");
+        long nearMask = GiLiveCoordinator.reducedSourceSectionMask(0, -32, 0, 0, besideNear);
+        require(nearMask != 0L && nearMask != -1L && (nearMask & 1L) != 0L && (nearMask & 8L) == 0L,
+                "A boundary reduction must suppress only the nearby side of the resident grid");
+        long middleMask = GiLiveCoordinator.reducedSourceSectionMask(1, -96, -32, -32, outsideNear);
+        require(middleMask != 0L && middleMask != -1L,
+                "The same distant source may still invalidate part of a wider cascade");
+        require(GiLiveCoordinator.reducedSourceSectionMask(0, -112, 0, 0, outsideNear) == -1L,
+                "Reduction masks must follow the atlas origin, including a scrolled negative grid");
+    }
+
+    private static void geometryStampsCreateStickyCascadeDebtAndFenceOldReceipts() {
+        long[] before = {10L, 20L, 30L};
+        long[] materialOnly = before.clone();
+        require(GiLiveCoordinator.changedGeometryCascadeMask(before, materialOnly) == 0L,
+                "material-only content changes must not create G6 geometry debt");
+
+        long[] after = before.clone();
+        after[0] = 11L;
+        after[1] = 21L;
+        long changed = GiLiveCoordinator.changedGeometryCascadeMask(before, after);
+        require(changed == 0b011L,
+                "geometry stamps must identify only cascades with occlusion changes");
+        long debt = GiLiveCoordinator.mergeGeometryDebtCascadeMask(0L, changed);
+        require(GiLiveCoordinator.changedGeometryCascadeMask(after, after) == 0L,
+                "repeated BUSY observation of the same geometry must not advance replay serials");
+        // Full-cascade debt is coordinate invariant: scroll cannot reinterpret its brick bits.
+        require(GiLiveCoordinator.geometryDebtBrickMask(debt, 0) == -1L
+                        && GiLiveCoordinator.geometryDebtBrickMask(debt, 1) == -1L
+                        && GiLiveCoordinator.geometryDebtBrickMask(debt, 2) == 0L,
+                "geometry debt must close only its affected cascades across scroll");
+        long[] later = after.clone();
+        later[2] = 31L;
+        debt = GiLiveCoordinator.mergeGeometryDebtCascadeMask(
+                debt, GiLiveCoordinator.changedGeometryCascadeMask(before, later)
+        );
+        require(debt == 0b111L,
+                "repeated or deferred geometry changes must union rather than replace debt");
+
+        long completed = 0xffffL;
+        require(GiLiveCoordinator.unplannedGeometryMask(debt, 0, 4, 5) == -1L,
+                "a new geometry serial must invalidate every ray before the first admitted plan");
+        for (int batch = 1; batch < 4; batch++) {
+            long affected = GiLiveCoordinator.unplannedGeometryMask(debt, 0, 5, 5);
+            long remaining = GiLiveCoordinator.requiredToConverge(completed, affected);
+            require(remaining == ~completed, "unrelated source epochs must retain completed batches");
+            completed |= 0xffffL << (batch * 16);
+        }
+        require(completed == -1L && GiLiveCoordinator.unplannedGeometryMask(debt, 0, 5, 6) == -1L,
+                "a second geometry mutation must reopen the full cascade");
+        require(GiLiveCoordinator.unplannedGeometryMask(0b110, 0, 5, 6) == 0L,
+                "outer cascade dirt cannot invalidate the near cascade");
+        long beforeDispatch = GiLiveCoordinator.requiredToConverge(
+                0L, GiLiveCoordinator.unplannedGeometryMask(debt, 0, 5, 5));
+        require(GiLiveCoordinator.exactMaskAfterPlan(-1L, beforeDispatch, false) == 0L,
+                "a pre-dispatch child must not revive the older native basis");
+        require(!GiLiveCoordinator.geometryDebtReceiptMayClear(4L, 5L)
+                        && GiLiveCoordinator.geometryDebtReceiptMayClear(5L, 5L),
+                "an older in-flight G6 receipt must not clear newer geometry replay debt");
+        require(GiLiveCoordinator.changedGeometryCascadeMask(after, later) == 0b100L,
+                "a new geometry event after a BUSY observation must create replay debt");
+    }
+
+    private static void transientRecoveryBackoffSurvivesATenMinuteSession() {
+        GiLiveRecoveryPolicy policy = new GiLiveRecoveryPolicy();
+        GiLiveCompletionTracker tracker = new GiLiveCompletionTracker();
+        long submit = 600L;
+        for (int incident = 0; incident < 6; incident++) {
+            // The coordinator schedules only after three consecutive exact async failures.
+            policy.observeFailedBatch();
+            require(!tracker.recordFailure() && !tracker.recordFailure()
+                            && tracker.recordFailure(),
+                    "G6 recovery episode did not require three consecutive failures");
+            int delay = policy.schedule(submit);
+            require(delay == GiLiveRecoveryPolicy.INITIAL_BACKOFF_SUBMITS,
+                    "G6 did not reset its episode backoff after a healthy batch streak");
+            long resume = policy.resumeSubmitIndex();
+            require(policy.coolingDown(resume - 1L)
+                            && !policy.coolingDown(resume)
+                            && policy.finishCooldownIfDue(resume)
+                            && !policy.finishCooldownIfDue(resume),
+                    "G6 recovery cooldown did not close and reopen exactly once");
+            tracker.resetFailureStreak();
+            // Only exact completed receipts count as healthy; one retry success is insufficient
+            // to forgive the episode's backoff budget.
+            tracker.recordSuccess();
+            policy.observeSuccessfulBatch();
+            require(policy.recoveryCount() == 1 && policy.healthyBatchStreak() == 1,
+                    "one successful G6 receipt prematurely reset the unhealthy episode");
+            for (int healthy = 1;
+                    healthy < GiLiveRecoveryPolicy.HEALTHY_BATCHES_TO_RESET_EPISODE;
+                    healthy++) {
+                policy.observeSuccessfulBatch();
+            }
+            require(policy.recoveryCount() == 0 && policy.healthyBatchStreak() == 0,
+                    "G6 healthy GPU batch streak did not reset the recovery episode");
+            submit = resume + 12_000L;
+        }
+        require(submit > 72_000L,
+                "G6 separated transient recovery regression did not span a long session");
+
+        GiLiveRecoveryPolicy persistentFaults = new GiLiveRecoveryPolicy();
+        GiLiveCompletionTracker persistentTracker = new GiLiveCompletionTracker();
+        long persistentSubmit = 100L;
+        int[] expectedBackoffs = {60, 120, 240};
+        for (int expectedBackoff : expectedBackoffs) {
+            persistentFaults.observeFailedBatch();
+            require(!persistentTracker.recordFailure()
+                            && !persistentTracker.recordFailure()
+                            && persistentTracker.recordFailure(),
+                    "persistent G6 fault episode did not remain fail-closed after 3 failures");
+            int delay = persistentFaults.schedule(persistentSubmit);
+            require(delay == expectedBackoff,
+                    "persistent G6 fault episode lost exponential submit backoff");
+            persistentSubmit = persistentFaults.resumeSubmitIndex();
+            require(persistentFaults.finishCooldownIfDue(persistentSubmit),
+                    "persistent G6 fault cooldown did not resume at its submit deadline");
+            persistentTracker.resetFailureStreak();
+        }
+        require(persistentFaults.schedule(persistentSubmit) == -1,
+                "G6 persistent transient faults did not exhaust their bounded episode");
+
+        GiLiveRecoveryPolicy alternatingFaults = new GiLiveRecoveryPolicy();
+        require(alternatingFaults.schedule(10L)
+                        == GiLiveRecoveryPolicy.INITIAL_BACKOFF_SUBMITS,
+                "G6 alternating fault fixture did not enter its first recovery cooldown");
+        long firstResume = alternatingFaults.resumeSubmitIndex();
+        require(alternatingFaults.finishCooldownIfDue(firstResume),
+                "G6 alternating fault fixture did not finish its first cooldown");
+        alternatingFaults.observeSuccessfulBatch();
+        alternatingFaults.observeFailedBatch();
+        require(alternatingFaults.schedule(firstResume + 1L) == 120,
+                "one successful G6 batch reset backoff and allowed an alternating retry storm");
+    }
+
+    private static void staticQueryBatchFitsLiveAndOrdinaryDiagnosticBudget() {
+        // Allow uncompressed 8-byte references, oversized array headers and owner growth.
+        long worstStorage = 16L * 16L * 8L + 32L + 16L * Integer.BYTES + 32L + 32L;
+        long charge = GiDirectSourceLayout.STATIC_QUERY_BATCH_ACCOUNTED_BYTES;
+        long additionalG3Storage = GiCoarseTopology.CPU_BYTES + 4_833_280L;
+        long completeG3Storage = charge + additionalG3Storage;
+        require(charge >= worstStorage,
+                "G3 batch storage must be charged without assuming compressed references");
+        require(GiLiveCoordinator.G2_G3_ACCOUNTED_BYTES == 19_476_392L + completeG3Storage,
+                "G3 batch, coarse-topology and proof storage are missing from the shared live census");
+        require(25_048_352L + completeG3Storage + 49_152L + 65_536L
+                        <= GiLiveCoordinator.TOTAL_BUDGET_BYTES,
+                "G3 batch/proof storage leaves insufficient room for the ordinary motion probe");
+    }
+
+    private static void authoritativePlanRepreparesPreviouslyPreparedCascade() {
+        GiLiveCascadePreparationState javaState = new GiLiveCascadePreparationState();
+        int cascade = 1;
+        boolean nativePrepared = false;
+
+        // A provisional accepted admission prepared this cascade on both sides.
+        javaState.markAcceptedAdmission(cascade);
+        nativePrepared = true;
+        require(javaState.isPrepared(cascade)
+                        && !javaState.requiresPreparation(cascade)
+                        && javaState.isPrepared(cascade) == nativePrepared,
+                "G6 provisional admission did not synchronize preparation state");
+
+        // Native applyCascadePlan clears preparedMask after a later authoritative plan.
+        nativePrepared = false;
+        javaState.markAcceptedPlan(cascade, false);
+        boolean nextBatchPrepares = javaState.requiresPreparation(cascade);
+        require(!javaState.isPrepared(cascade)
+                        && nextBatchPrepares
+                        && nextBatchPrepares != nativePrepared,
+                "G6 late authoritative plan left Java/native preparation topology mismatched");
+        long currentCellPacketGeneration = 9L;
+        require(!GiLiveGpuResources.invalidPreparationState(
+                        nextBatchPrepares, currentCellPacketGeneration,
+                        currentCellPacketGeneration),
+                "G6 re-preparation rejected a semantic packet still current for the epoch");
+        require(GiLiveGpuResources.invalidPreparationState(
+                        false, currentCellPacketGeneration - 1L,
+                        currentCellPacketGeneration),
+                "G6 admitted a non-preparing batch with a stale semantic packet");
+
+        // The re-preparation request is accepted and restores a matched prepared state.
+        javaState.markAcceptedAdmission(cascade);
+        nativePrepared = true;
+        require(javaState.isPrepared(cascade)
+                        && javaState.isPrepared(cascade) == nativePrepared,
+                "G6 prepared state did not converge after authoritative re-preparation");
     }
 
     private static void epochCarriesEveryIdentityAndThreeAlignedOrigins() {
@@ -904,7 +1113,12 @@ public final class GiLiveCpuTests {
                 "a newer scroll did not start its own visible recovery interval");
     }
 
-    private static void unfinishedScrollRetainsItsBasisOnlyBeforeRemapAdmission() {
+    private static void unfinishedScrollRetainsItsBasisOutsideAdmittedWork() {
+        require(!GiLiveCoordinator.shouldRetainPendingBasis(
+                        GiLiveUpdateClass.FULL_RESET, true, GiLiveUpdateClass.STATIC_SOURCE, false)
+                        && !GiLiveCoordinator.shouldRetainPendingBasis(
+                        GiLiveUpdateClass.FULL_RESET, false, GiLiveUpdateClass.STATIC_SOURCE, false),
+                "a pre-reset display basis became exact on a source change");
         require(GiLiveCoordinator.shouldRetainPendingBasis(
                         GiLiveUpdateClass.SCROLL, true,
                         GiLiveUpdateClass.STATIC_SOURCE, false)
@@ -918,7 +1132,7 @@ public final class GiLiveCpuTests {
                         && !GiLiveCoordinator.shouldRetainPendingBasis(
                         GiLiveUpdateClass.STATIC_SOURCE, false,
                         GiLiveUpdateClass.STATIC_SOURCE, false),
-                "captured scroll basis survived remap admission or an incompatible state");
+                "captured scroll basis survived in-flight admission or an incompatible state");
         require(GiLiveCoordinator.shouldRetainPendingBasis(
                         GiLiveUpdateClass.STATIC_SOURCE, true,
                         GiLiveUpdateClass.STATIC_SOURCE, false)
@@ -975,6 +1189,84 @@ public final class GiLiveCpuTests {
                         && (required & ~retained) == ~retained
                         && (required & exactSource) == exactSource,
                 "coalesced source dirt lost the 48-brick scroll basis algebra");
+    }
+
+    /** The observed Nether sequence: partial exact -> two-cell remap -> unknown source child. */
+    private static void completedRemapRetainsStrictBasisAcrossUnknownSourceChildren() {
+        long beforeScroll = 0x00000000ffffffffL;
+        long remappedBasis = GiLiveCoordinator.scrollRetainedExactMask(
+                beforeScroll, 0, 2, 0, 0);
+        require(remappedBasis == 0x0000000077777777L,
+                "two-cell scroll did not preserve the strict all-corner basis");
+        long unknownSource = GiLiveCoordinator.retainedProvisionalAffectedMask(
+                GiLiveUpdateClass.STATIC_SOURCE, 0L, 0L, false, true);
+        long maskedCurrentExact = remappedBasis & ~unknownSource;
+        require(maskedCurrentExact == 0L,
+                "unknown source was published as current exact during remap");
+
+        // All eight trilinear anchors span separate C0 bricks on the destination grid.
+        var receiver = new GiLiveCoordinator.CoverageTraceReceiver(6.0, 24.0, -8.0, 2);
+        long footprint = receiver.footprint(-2, 16, -16);
+        long expectedFootprint = (1L << 0) | (1L << 1) | (1L << 4) | (1L << 5)
+                | (1L << 16) | (1L << 17) | (1L << 20) | (1L << 21);
+        require(footprint == expectedFootprint && Long.bitCount(footprint) == 8
+                        && GiLiveCoordinator.exactReceiverFootprintCovered(remappedBasis, footprint),
+                "remapped partial basis did not cover the concrete eight-anchor receiver");
+        require(!GiLiveCoordinator.exactReceiverFootprintCovered(maskedCurrentExact, footprint),
+                "current unknown coverage was confused with the latent captured basis");
+
+        boolean reusable = GiLiveCoordinator.canReuseCompletedScrollRemapBasis(
+                true, true, false, GiLiveUpdateClass.SCROLL);
+        require(reusable && GiLiveCoordinator.shouldRetainPendingBasis(
+                        GiLiveUpdateClass.SCROLL, reusable, GiLiveUpdateClass.STATIC_SOURCE, false),
+                "completed remap forced a same-grid source child to recapture masked zero");
+        require(!GiLiveCoordinator.canReuseCompletedScrollRemapBasis(
+                        false, true, false, GiLiveUpdateClass.SCROLL)
+                        && !GiLiveCoordinator.canReuseCompletedScrollRemapBasis(
+                        true, false, false, GiLiveUpdateClass.SCROLL)
+                        && !GiLiveCoordinator.canReuseCompletedScrollRemapBasis(
+                        true, true, true, GiLiveUpdateClass.SCROLL)
+                        && !GiLiveCoordinator.canReuseCompletedScrollRemapBasis(
+                        true, true, false, GiLiveUpdateClass.FULL_RESET)
+                        && !GiLiveCoordinator.shouldRetainPendingBasis(
+                        GiLiveUpdateClass.SCROLL, true, GiLiveUpdateClass.STATIC_SOURCE, true),
+                "transport, in-flight, authoritative or incompatible work reopened the old basis");
+
+        // Consume only completed C0 relocation; C1/C2 have not yet moved physically.
+        boolean[] pendingScroll = {true, true, true};
+        pendingScroll[0] = false;
+        require(!GiLiveCoordinator.shouldEncodeProvisionalNearScrollRemap(
+                        false, GiLiveUpdateClass.SCROLL, pendingScroll[0], false)
+                        && pendingScroll[1] && pendingScroll[2],
+                "source child repeated C0 remap or discarded pending outer remaps");
+        require(GiLiveCoordinator.scrollRetainedExactMask(remappedBasis, 0, 0, 0, 0)
+                        == remappedBasis,
+                "same-grid source successor shifted the strict captured basis twice");
+
+        long sourceDirt = 0x8888888888888888L; // Opposite X column, with the transport halo.
+        long sticky = GiLiveCoordinator.stickyKnownAffectedMask(
+                GiLiveUpdateClass.STATIC_SOURCE, 0L, sourceDirt, true);
+        long knownAffected = GiLiveCoordinator.authoritativePlanAffectedMask(sticky, sourceDirt);
+        long handoffExact = remappedBasis & ~knownAffected;
+        require(handoffExact == 0x0000000033333333L
+                        && GiLiveCoordinator.exactReceiverFootprintCovered(handoffExact, footprint),
+                "known unrelated source child erased compatible concrete receiver anchors");
+        long changedReceiverAnchor = Long.lowestOneBit(footprint);
+        long semanticDirt = GiLiveCoordinator.stickyKnownAffectedMask(
+                GiLiveUpdateClass.BLOCK, changedReceiverAnchor, 0L, false);
+        long invalidated = remappedBasis & ~GiLiveCoordinator.authoritativePlanAffectedMask(
+                semanticDirt, sourceDirt);
+        require(!GiLiveCoordinator.exactReceiverFootprintCovered(invalidated, footprint)
+                        && (remappedBasis & ~GiLiveCoordinator.authoritativePlanAffectedMask(
+                        GiLiveLayout.ALL_BRICKS_MASK, 0L)) == 0L,
+                "remap-basis reuse resurrected real semantic/source dirt");
+
+        GiLiveLatencyTracker latency = new GiLiveLatencyTracker();
+        latency.beginPending(GiLiveUpdateClass.SCROLL, 2516L);
+        latency.beginPending(GiLiveUpdateClass.STATIC_SOURCE, 2519L);
+        require(latency.pendingFirstAffectedSubmitIndex() == 2516L
+                        && latency.pendingClassification() == GiLiveUpdateClass.SCROLL,
+                "completed remap/source child restarted the observed scroll SLA interval");
     }
 
     /**
@@ -1095,6 +1387,133 @@ public final class GiLiveCpuTests {
                         && (exactAfterSourcePlan & ~(sourceAffected | exposedSlabMask))
                         == (remappedReceiverMask & ~(sourceAffected | exposedSlabMask)),
                 "source successor erased stable remapped overlap outside its affected halo");
+    }
+
+    /** A source child may leave C1/C2 unplanned while a current C0 footprint remains usable. */
+    private static void incompleteOuterSourceDoesNotHideCoveredNearReceiver() {
+        int oneBrickBlocks = GiDirectSourceLayout.BRICK_EDGE_CELLS
+                * GiDirectSourceLayout.cellSizeBlocks(0);
+        long retained = GiLiveCoordinator.scrollRetainedExactMask(
+                GiLiveLayout.ALL_BRICKS_MASK, 0, oneBrickBlocks, 0, 0
+        );
+        long interior = GiLiveReceiverShaderPatcher.exactTrilinearFootprintMask(
+                20.0 / 32.0, 20.0 / 32.0, 20.0 / 32.0
+        );
+        long exposed = GiLiveReceiverShaderPatcher.exactTrilinearFootprintMask(
+                28.0 / 32.0, 20.0 / 32.0, 20.0 / 32.0
+        );
+        require((retained & interior) == interior && (retained & exposed) != exposed,
+                "partial-source fixture lost its covered and exposed C0 receivers");
+        int nativeReceiverVisibleMask = 1;
+        require(GiLiveCoordinator.unavailableAuthoritativeSourceStatus(
+                        true, nativeReceiverVisibleMask) == GiLiveCoordinator.STATUS_NO_WORK,
+                "unavailable outer G3 source globally hid the covered C0 receiver");
+        require(GiLiveCoordinator.unavailableAuthoritativeSourceStatus(
+                        false, nativeReceiverVisibleMask)
+                        == GiLiveCoordinator.STATUS_RETAINED_HISTORY,
+                "source child discarded compatible partial receiver history");
+        for (int mask = 1; mask <= GiLiveLayout.READY_MASK_ALL; mask++) {
+            require(GiLiveCoordinator.unavailableAuthoritativeSourceStatus(true, mask)
+                            == GiLiveCoordinator.STATUS_NO_WORK,
+                    "current partial cascade coverage was globally suppressed");
+        }
+        require(GiLiveCoordinator.unavailableAuthoritativeSourceStatus(true, 0)
+                        == GiLiveCoordinator.STATUS_INPUT_NOT_READY,
+                "zero receiver coverage became bindable through a missing source");
+    }
+
+    private static void rawImageProbeUsesTheDeclaredSceneEncoding() {
+        require(Math.abs(GiVisualImageProbe.decodeScene(0.5f, 1) - 0.21404114f) < 0.000001f,
+                "raw FP16 image was treated as linear despite extended sRGB scene encoding");
+        require(GiVisualImageProbe.decodeScene(2.0f, 1) > 4.0f
+                        && GiVisualImageProbe.decodeScene(2.0f, 0) == 1.0f
+                        && GiVisualImageProbe.decodeScene(2.0f, 2) == 2.0f
+                        && GiVisualImageProbe.decodeScene(-0.5f, 1) == 0.0f,
+                "image probe decoding diverged from the native HDR source-encoding contract");
+        GiVisualImageProbe.CaptureIdentity identity = new GiVisualImageProbe.CaptureIdentity(
+                "red-on", 12L, 1.0, 2.0, 3.0, 90.0f, 0.0f, 1,
+                java.util.Map.of("field_generation", 15L));
+        require(identity.fieldIdentity().get("field_generation").equals(15L),
+                "image identity dropped the captured G6 field tuple");
+        expectIllegalArgument(() -> new GiVisualImageProbe.CaptureIdentity(
+                        "../outside", 12L, 1.0, 2.0, 3.0, 90.0f, 0.0f, 1, java.util.Map.of()),
+                "raw image label escaped the diagnostic output directory");
+    }
+
+    private static void coverageTraceIsBoundedAndUsesTheExactReceiverFootprint() {
+        require(!GiLiveCoordinator.coverageTraceEnabled(false, "1")
+                        && !GiLiveCoordinator.coverageTraceEnabled(true, null)
+                        && GiLiveCoordinator.coverageTraceEnabled(true, "1"),
+                "coverage event tracing escaped its explicit benchmark-only gate");
+        require(GiLiveCoordinator.coverageTraceSnapshotFits(0)
+                        && GiLiveCoordinator.coverageTraceSnapshotFits(510)
+                        && !GiLiveCoordinator.coverageTraceSnapshotFits(511)
+                        && !GiLiveCoordinator.coverageTraceSnapshotFits(-1),
+                "coverage trace failed to reserve one summary row within its 512-row cap");
+        require(GiLiveCoordinator.CoverageTraceReceiver.parse(null) == null,
+                "missing optional receiver created an invented coverage target");
+        expectIllegalArgument(() -> GiLiveCoordinator.CoverageTraceReceiver.parse("NaN,77,-110,2"),
+                "non-finite coverage point was admitted");
+        expectIllegalArgument(() -> GiLiveCoordinator.CoverageTraceReceiver.parse("83,77,-110,0"),
+                "non-axis coverage normal was admitted");
+        expectIllegalArgument(() -> GiLiveCoordinator.CoverageTraceReceiver.parse("83,77,-110"),
+                "coverage point without an exact authored face was admitted");
+
+        // Fixed rig's authored +X white face, viewed at a known surface point.
+        var white = GiLiveCoordinator.CoverageTraceReceiver.parse("83,77.5,-109.5,2");
+        require(white != null, "configured white receiver was missing");
+        long footprint = white.footprint(64, 64, -128);
+        require(footprint != 0L && white.footprint(-128, -128, -256) == 0L,
+                "white footprint was invented outside its current C0 grid");
+        long exactBeforeSource = GiLiveLayout.ALL_BRICKS_MASK;
+        long capturedReceiverHistory = exactBeforeSource;
+        GiLiveEpoch beforeSource = new GiLiveEpoch(
+                1L, "test:g6", 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L,
+                new GiLiveEpoch.Origin(64, 64, -128),
+                new GiLiveEpoch.Origin(0, 0, -192), new GiLiveEpoch.Origin(-64, -64, -256));
+        GiLiveEpoch unavailableSourceChild = new GiLiveEpoch(
+                2L, "test:g6", 1L, 1L, 1L, 1L, 1L, 1L, 2L, 1L, 1L,
+                beforeSource.origin(0), beforeSource.origin(1), beforeSource.origin(2));
+        GiLiveEpoch authoritativeSourceChild = new GiLiveEpoch(
+                3L, "test:g6", 1L, 1L, 1L, 1L, 1L, 1L, 3L, 1L, 1L,
+                beforeSource.origin(0), beforeSource.origin(1), beforeSource.origin(2));
+        require(unavailableSourceChild.isSameGridInputSuccessorOf(beforeSource)
+                        && authoritativeSourceChild.isSameGridInputSuccessorOf(unavailableSourceChild),
+                "coverage regression replaced the same-grid source child with a structural reset");
+        require(GiLiveCoordinator.exactReceiverFootprintCovered(exactBeforeSource, footprint),
+                "valid C0 did not cover the authored white receiver's trilinear anchors");
+        long sourceUnavailable = GiLiveCoordinator.provisionalAffectedMask(
+                GiLiveUpdateClass.STATIC_SOURCE, 0L, 0L, false, true);
+        long provisionalExact = exactBeforeSource & ~sourceUnavailable;
+        require(provisionalExact == 0L
+                        && GiLiveCoordinator.unavailableAuthoritativeSourceStatus(false, 1)
+                        == GiLiveCoordinator.STATUS_RETAINED_HISTORY
+                        && GiLiveCoordinator.exactReceiverFootprintCovered(capturedReceiverHistory, footprint),
+                "G3 unavailable epoch erased compatible physical white receiver history");
+
+        // Authoritative source child affects the opposite corner, outside this receiver.
+        long authoritativeDirt = GiLiveCoordinator.authoritativePlanAffectedMask(0L, 1L << 63);
+        long handoffExact = capturedReceiverHistory & ~authoritativeDirt;
+        require(handoffExact != 0L && handoffExact != GiLiveLayout.ALL_BRICKS_MASK
+                        && GiLiveCoordinator.unavailableAuthoritativeSourceStatus(true, 1)
+                        == GiLiveCoordinator.STATUS_NO_WORK
+                        && GiLiveCoordinator.exactReceiverFootprintCovered(handoffExact, footprint),
+                "source handoff globally hid white anchors behind incomplete outer cascades");
+        long unrelatedNonzero = handoffExact & ~footprint;
+        require(unrelatedNonzero != 0L
+                        && !GiLiveCoordinator.exactReceiverFootprintCovered(unrelatedNonzero, footprint),
+                "mere nonzero near coverage passed the specific white footprint proof");
+
+        // At a three-axis brick boundary, all eight trilinear anchors touch separate bricks.
+        double boundary = GiLiveLayout.EDGE * GiDirectSourceLayout.cellSizeBlocks(0) / 2.0;
+        var corner = new GiLiveCoordinator.CoverageTraceReceiver(
+                boundary + 1.0 / 1024.0, boundary, boundary, 2);
+        long eightBrickFootprint = corner.footprint(0, 0, 0);
+        require(Long.bitCount(eightBrickFootprint) == 8
+                        && GiLiveCoordinator.exactReceiverFootprintCovered(eightBrickFootprint, eightBrickFootprint)
+                        && !GiLiveCoordinator.exactReceiverFootprintCovered(
+                        eightBrickFootprint & (eightBrickFootprint - 1L), eightBrickFootprint),
+                "one missing trilinear anchor brick was accepted at the C0 corner");
     }
 
     private static void unknownSourceVisibilityDoesNotPoisonCapturedFullResetProgress() {
@@ -1362,12 +1781,6 @@ public final class GiLiveCpuTests {
         expectIllegalArgument(() -> GiLiveCoordinator.shouldCloseOpenFullResetRoot(
                         true, true, true, -1),
                 "negative full-reset publication stability was accepted");
-        require(GiLiveCoordinator.shouldContinueAuthoritativePlanning(0, 1)
-                        && GiLiveCoordinator.shouldContinueAuthoritativePlanning(1, 1)
-                        && !GiLiveCoordinator.shouldContinueAuthoritativePlanning(
-                        0, GiLiveLayout.CASCADE_COUNT
-                ),
-                "authoritative planning stopped before every available cascade was coalesced");
         require(GiLiveCoordinator.unavailableAuthoritativeSourceStatus(
                         false, GiLiveLayout.READY_MASK_ALL)
                         == GiLiveCoordinator.STATUS_RETAINED_HISTORY
@@ -1375,54 +1788,24 @@ public final class GiLiveCpuTests {
                         true, GiLiveLayout.READY_MASK_ALL)
                         == GiLiveCoordinator.STATUS_NO_WORK
                         && GiLiveCoordinator.unavailableAuthoritativeSourceStatus(false, 4)
-                        == GiLiveCoordinator.STATUS_INPUT_NOT_READY,
-                "authoritative source gap hid complete receiver history or exposed partial input");
-        require(GiLiveCoordinator.allCascadesHaveSampleableReceiverHistory(
+                        == GiLiveCoordinator.STATUS_RETAINED_HISTORY,
+                "authoritative source gap hid compatible partial receiver history");
+        require(GiLiveCoordinator.hasSampleableReceiverHistory(
                         GiLiveLayout.READY_MASK_ALL)
-                        && !GiLiveCoordinator.allCascadesHaveSampleableReceiverHistory(0)
-                        && !GiLiveCoordinator.allCascadesHaveSampleableReceiverHistory(4),
-                "native all-cascade receiver-history proof admitted a partial tuple");
+                        && !GiLiveCoordinator.hasSampleableReceiverHistory(0)
+                        && GiLiveCoordinator.hasSampleableReceiverHistory(4),
+                "native receiver-history proof lost partial coverage or admitted zero coverage");
         expectIllegalArgument(() -> GiLiveCoordinator.unavailableAuthoritativeSourceStatus(
                         false, 8),
                 "out-of-range authoritative receiver mask was accepted");
         expectIllegalArgument(() ->
-                        GiLiveCoordinator.allCascadesHaveSampleableReceiverHistory(8),
+                        GiLiveCoordinator.hasSampleableReceiverHistory(8),
                 "out-of-range retry receiver mask was accepted");
-        require(GiLiveCoordinator.shouldDeferAuthoritativeScrollHandoffUntilNearSource(
-                        false, GiLiveUpdateClass.SCROLL, true, 1)
-                        && GiLiveCoordinator.shouldDeferAuthoritativeScrollHandoffUntilNearSource(
-                        false, GiLiveUpdateClass.SCROLL, true, 2)
-                        && !GiLiveCoordinator.shouldDeferAuthoritativeScrollHandoffUntilNearSource(
-                        false, GiLiveUpdateClass.SCROLL, true, 0)
-                        && !GiLiveCoordinator.shouldDeferAuthoritativeScrollHandoffUntilNearSource(
-                        true, GiLiveUpdateClass.SCROLL, true, 1)
-                        && !GiLiveCoordinator.shouldDeferAuthoritativeScrollHandoffUntilNearSource(
-                        false, GiLiveUpdateClass.BLOCK, true, 1)
-                        && !GiLiveCoordinator.shouldDeferAuthoritativeScrollHandoffUntilNearSource(
-                        false, GiLiveUpdateClass.SCROLL, false, 1),
-                "outer G3 source could still preempt a completed provisional C0 scroll remap");
-        expectIllegalArgument(() ->
-                        GiLiveCoordinator.shouldDeferAuthoritativeScrollHandoffUntilNearSource(
-                                false, GiLiveUpdateClass.SCROLL, true, 3),
-                "out-of-range authoritative source cascade was accepted");
-        for (int child = 0; child < 190; child++) {
-            int nextCascade = 0;
-            int planned = 0;
-            do {
-                planned++;
-                nextCascade++;
-            } while (GiLiveCoordinator.shouldContinueAuthoritativePlanning(
-                    0, nextCascade
-            ));
-            require(planned == GiLiveLayout.CASCADE_COUNT
-                            && GiLiveCoordinator.shouldCloseOpenFullResetRoot(
-                            true, true, planned == GiLiveLayout.CASCADE_COUNT, stable
-                    ),
-                    "zero-required child starved an outer cascade or left its root open");
-        }
-        expectIllegalArgument(() ->
-                        GiLiveCoordinator.shouldContinueAuthoritativePlanning(-1, 0),
-                "negative authoritative pending count was accepted");
+        require(GiLiveCoordinator.canReuseCompletedScrollRemapBasis(
+                        true, true, false, GiLiveUpdateClass.SCROLL)
+                        && !GiLiveCoordinator.canReuseCompletedScrollRemapBasis(
+                        false, true, false, GiLiveUpdateClass.SCROLL),
+                "a coarse source handoff may reuse completed near remap coverage only");
 
         GiLiveLatencyTracker nearSla = new GiLiveLatencyTracker();
         nearSla.beginPending(GiLiveUpdateClass.FULL_RESET, 100L);
@@ -1487,6 +1870,105 @@ public final class GiLiveCpuTests {
         require(GiLiveRuntime.shouldClearDynamicWorld(snapshot, expected)
                         && GiLiveRuntime.shouldClearDynamicWorld(snapshot, null),
                 "exact-world or terminal dynamic publication close was ignored");
+    }
+
+    private static void accumulatedPhysicalScrollRequiresRebuildBeforeNativeRejection() {
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            int cellSize = GiDirectSourceLayout.cellSizeBlocks(cascade);
+            int physical = -256 * cellSize;
+            int observed = physical;
+            // Each observation advances one brick, satisfying the old per-step classifier,
+            // while a cascade with no accepted preparation still owns the first physical grid.
+            for (int step = 1; step <= 5; step++) {
+                int next = physical + step * GiDirectSourceLayout.BRICK_EDGE_CELLS * cellSize;
+                require(Math.abs((long) next - observed)
+                                <= GiDirectSourceLayout.BRICK_EDGE_CELLS * cellSize,
+                        "fixture must use individually bounded observation steps");
+                require(GiLiveCoordinator.physicalScrollComponentCompatible(cascade, next, physical)
+                                == (step < 4),
+                        "starved physical cascade reached native remap rejection range");
+                observed = next;
+            }
+            require(GiLiveCoordinator.physicalScrollComponentCompatible(
+                            cascade, physical + 31 * cellSize, physical)
+                            && GiLiveCoordinator.physicalScrollComponentCompatible(
+                            cascade, physical - 31 * cellSize, physical)
+                            && !GiLiveCoordinator.physicalScrollComponentCompatible(
+                            cascade, physical - 32 * cellSize, physical),
+                    "physical range boundary differs from native strict overlap guard");
+            require(GiLiveCoordinator.physicalScrollComponentCompatible(cascade, observed, observed),
+                    "freshly rebuilt physical origin must admit same-origin transport");
+            if (cellSize > 1) require(!GiLiveCoordinator.physicalScrollComponentCompatible(
+                            cascade, physical + 1, physical),
+                    "misaligned outer scroll was admitted");
+            require(!GiLiveCoordinator.physicalScrollComponentCompatible(
+                            cascade, Integer.MAX_VALUE, Integer.MIN_VALUE),
+                    "overflowing block-space delta was admitted");
+        }
+    }
+
+    private static void multiBrickScrollKeepsOnlyWorldSpaceOverlap() {
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            int cellSize = GiDirectSourceLayout.cellSizeBlocks(cascade);
+            int physical = -256 * cellSize;
+            for (int sign : new int[] {-1, 1}) {
+                int delta = sign * 24 * cellSize;
+                require(GiLiveCoordinator.physicalScrollComponentCompatible(
+                                cascade, physical + delta, physical),
+                        "three-brick displacement still has native physical overlap");
+                long retained = GiLiveCoordinator.scrollRetainedExactMask(
+                        GiLiveLayout.ALL_BRICKS_MASK, cascade, delta, 0, 0);
+                require(Long.bitCount(retained) == 16,
+                        "three-brick displacement must retain exactly one world-space slab");
+                for (int brick = 0; brick < 64; brick++) {
+                    int destinationX = (brick & 3) * 8;
+                    int sourceX = destinationX + sign * 24;
+                    boolean overlaps = sourceX >= 0 && sourceX + 7 < 32;
+                    require(((retained >>> brick) & 1L) == (overlaps ? 1L : 0L),
+                            "retained brick was copied from outside the old world-space grid");
+                }
+                require(GiLiveCoordinator.scrollRetainedExactMask(
+                                0L, cascade, delta, 0, 0) == 0L,
+                        "an empty old field cannot manufacture exact overlap");
+                require(!GiLiveCoordinator.physicalScrollComponentCompatible(
+                                cascade, physical + sign * 32 * cellSize, physical),
+                        "a full-volume displacement must retain the reset guard");
+            }
+            int[] offsets = {0, 8, 16, 24, 32, 40, 48, 24, 0};
+            for (int i = 1; i < offsets.length; i++) {
+                int previous = physical + offsets[i-1] * cellSize;
+                int next = physical + offsets[i] * cellSize;
+                require(GiLiveCoordinator.physicalScrollComponentCompatible(cascade, next, previous)
+                                && GiLiveCoordinator.scrollRetainedExactMask(
+                                GiLiveLayout.ALL_BRICKS_MASK, cascade, next - previous, 0, 0) != 0L,
+                        "matrix return step unnecessarily loses its physical overlap");
+            }
+        }
+    }
+
+    private static void compatibleEnvironmentRebuildRetainsPhysicalScrollTopology() {
+        require(GiLiveCoordinator.classifyIncrementalObservation(false, true, true)
+                        == GiLiveUpdateClass.FULL_RESET
+                        && GiLiveCoordinator.compatibleEnvironmentSuccessor(
+                        false, true, true, true, 100L, 101L),
+                "same-observed-grid environment change must preserve its full rebuild class");
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            int cellSize = GiDirectSourceLayout.cellSizeBlocks(cascade);
+            int physical = -256 * cellSize;
+            int target = physical + 8 * cellSize;
+            require(GiLiveCoordinator.physicalScrollComponentCompatible(cascade, target, physical),
+                    "lagging physical grid with overlap must not cause unnecessary full reset");
+            long remapped = GiLiveCoordinator.scrollRetainedExactMask(
+                    GiLiveLayout.ALL_BRICKS_MASK, cascade, target - physical, 0, 0);
+            require(remapped != 0L && remapped != GiLiveLayout.ALL_BRICKS_MASK,
+                    "fixture must retain genuine physical overlap");
+            require(GiLiveCoordinator.requiredToConverge(
+                            remapped, GiLiveLayout.ALL_BRICKS_MASK) == GiLiveLayout.ALL_BRICKS_MASK,
+                    "environment remap must still rebuild every brick for the new irradiance");
+            require(GiLiveCoordinator.scrollRetainedExactMask(
+                            0L, cascade, target - physical, 0, 0) == 0L,
+                    "empty exact basis cannot manufacture exact coverage during remap");
+        }
     }
 
     private static void terminalAdmissionStateStopsRuntimeWork() {

@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "release-savanna-shore-v1",
+  "fixture": {
+    "id": "release-savanna-shore-v1",
+    "sha256": "4bed5052b702d21ae0540624cc72c158e718d5315564a238d85e5f7dae10d9f5"
+  },
+  "player": {
+    "name": "MetallumBench",
+    "uuid": "b07a402a-d8ea-354f-9398-aaf208a798b9"
+  },
+  "dimension": "minecraft:overworld",
+  "position": [
+    -25.464375355385755,
+    63.0,
+    96.20236369727043
+  ],
+  "rotation": {
+    "yaw": 30.488722,
+    "pitch": 9.000114
+  },
+  "camera": "FIRST_PERSON",
+  "clock": {
+    "total_ticks": 6000,
+    "paused": true
+  },
+  "weather": {
+    "mode": "clear",
+    "frozen": true,
+    "clear_duration_ticks": 6000
+  },
+  "simulation": {
+    "frozen": true
+  },
+  "readiness": {
+    "stable_frames": 120,
+    "timeout_frames": 1200,
+    "position_epsilon": 0.0001,
+    "angle_epsilon": 0.001
+  }
+}

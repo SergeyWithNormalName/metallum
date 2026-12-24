@@ -83,7 +83,7 @@ public final class LocalVoxelShadowAtlasLayout {
     public static Budget forPreset(final LightingPreset preset) {
         long atlasBytes = switch (java.util.Objects.requireNonNull(preset, "preset")) {
             case PERFORMANCE -> PERFORMANCE_ATLAS_BYTES;
-            case BALANCED -> BALANCED_ATLAS_BYTES;
+            case BALANCED, HIGH -> BALANCED_ATLAS_BYTES;
             case ULTRA -> ULTRA_ATLAS_BYTES;
         };
         return new Budget(

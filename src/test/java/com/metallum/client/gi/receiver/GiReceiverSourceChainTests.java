@@ -161,7 +161,7 @@ public final class GiReceiverSourceChainTests {
                 "G5 receiver performs a time-of-check/time-of-use duplicate token lookup");
 
         String semantic = Files.readString(Path.of(
-                "src/main/java/com/metallum/client/hdr/SodiumHdrSemantic.java"
+                "src/main/java/com/metallum/client/compat/sodium/SodiumHdrSemantic.java"
         ));
         require(semantic.contains("POSITION_CARRIER_G5_BIT = 0x8")
                         && semantic.contains("POSITION_CARRIER_FACE_MASK = 0x7")
@@ -169,12 +169,12 @@ public final class GiReceiverSourceChainTests {
                         && semantic.contains(
                         "int positionLoBits = ((carrierCode >>> 2) & 0x3) << 30")
                         && semantic.contains("writeCompactPositionCarrier(")
-                        && semantic.contains("G5_CARRIER_WRITES.incrementAndGet()")
+                        && semantic.contains("CompactPositionCarrierSafety.recordCarrierWrite()")
                         && semantic.contains("g5CarrierWriteCount()"),
                 "G5 source chain lost the compact-position carrier layout");
 
         String meshBuilder = Files.readString(Path.of(
-                "src/main/java/com/metallum/mixin/sodium/ChunkMeshBufferBuilderHdrMixin.java"
+                "src/main/java/com/metallum/client/compat/sodium/mixin/ChunkMeshBufferBuilderHdrMixin.java"
         ));
         require(meshBuilder.contains("compactPositionCarrierCode(vertices)")
                         && meshBuilder.contains("writeCompactPositionCarrier(")
@@ -183,7 +183,7 @@ public final class GiReceiverSourceChainTests {
                 "Sodium mesh emission no longer installs the position carrier after encoding");
 
         String metadata = Files.readString(Path.of(
-                "src/main/java/com/metallum/client/sodium/SodiumG5CarrierMetadata.java"
+                "src/main/java/com/metallum/client/compat/sodium/SodiumG5CarrierMetadata.java"
         ));
         require(metadata.contains("INFO_SOLID_SHIFT = 8")
                         && metadata.contains("INFO_CUTOUT_SHIFT = 15")
@@ -201,7 +201,7 @@ public final class GiReceiverSourceChainTests {
                         && !metadata.contains(".iterator()"),
                 "G5 live-BSP proof is not zero-storage/allocation-free or fail-closed");
         String bspWorkspace = Files.readString(Path.of(
-                "src/main/java/com/metallum/mixin/sodium/BSPWorkspaceG5CarrierMixin.java"
+                "src/main/java/com/metallum/client/compat/sodium/mixin/BSPWorkspaceG5CarrierMixin.java"
         ));
         require(bspWorkspace.contains("method = \"getFinalizedUpdatedQuads\"")
                         && bspWorkspace.contains("at = @At(\"RETURN\")")
@@ -212,7 +212,7 @@ public final class GiReceiverSourceChainTests {
                         && bspWorkspace.contains("metallum$setLiveHasG5Carrier("),
                 "G5 finalized BSP census lost its exact default-off/live-slot seam");
         String updatedQuads = Files.readString(Path.of(
-                "src/main/java/com/metallum/mixin/sodium/UpdatedQuadsListG5CarrierMixin.java"
+                "src/main/java/com/metallum/client/compat/sodium/mixin/UpdatedQuadsListG5CarrierMixin.java"
         ));
         require(updatedQuads.contains("private boolean metallum$liveHasG5Carrier;")
                         && !updatedQuads.contains("[")
@@ -220,7 +220,7 @@ public final class GiReceiverSourceChainTests {
                         && !updatedQuads.contains("ByteBuffer"),
                 "G5 UpdatedQuadsList hand-off is not one primitive field");
         String buildBuffers = Files.readString(Path.of(
-                "src/main/java/com/metallum/mixin/sodium/ChunkBuildBuffersG5CarrierMixin.java"
+                "src/main/java/com/metallum/client/compat/sodium/mixin/ChunkBuildBuffersG5CarrierMixin.java"
         ));
         require(buildBuffers.contains("if (forceUnassigned)")
                         && buildBuffers.contains("ModelQuadFacing.UNASSIGNED_MASK")
@@ -245,14 +245,14 @@ public final class GiReceiverSourceChainTests {
                         && carrierTests.contains("inconsistent live BSP vertex semantics"),
                 "G5 live-BSP stale-hole/split/replacement negative matrix regressed");
         String residentUpload = Files.readString(Path.of(
-                "src/main/java/com/metallum/mixin/sodium/RenderRegionManagerG5CarrierMixin.java"
+                "src/main/java/com/metallum/client/compat/sodium/mixin/RenderRegionManagerG5CarrierMixin.java"
         ));
         require(residentUpload.contains("at = @At(\"RETURN\")")
                         && residentUpload.contains("METALLUM$SLICE_MASK_OFFSET = 16L")
                         && residentUpload.contains("withResidentCarrierFaceMask("),
                 "G5 worker metadata is not published at the accepted resident upload seam");
         String chunkRenderer = Files.readString(Path.of(
-                "src/main/java/com/metallum/mixin/sodium/DefaultChunkRendererShadowMixin.java"
+                "src/main/java/com/metallum/client/compat/sodium/mixin/DefaultChunkRendererShadowMixin.java"
         ));
         require(chunkRenderer.contains("metallum$resetDrawnG5CarrierSlices()")
                         && chunkRenderer.contains("metallum$addDrawnG5CarrierSlices(")
@@ -262,13 +262,27 @@ public final class GiReceiverSourceChainTests {
                         < chunkRenderer.indexOf("residentCarrierFaceMask(residentMask)"),
                 "G5 actual fill-command slice census is missing or costs the default-off path");
         String batcher = Files.readString(Path.of(
-                "src/main/java/com/metallum/client/metal/render/SodiumIndexedIndirectBatcher.java"
+                "src/main/java/com/metallum/client/compat/sodium/SodiumIndexedIndirectBatcher.java"
         ));
-        require(batcher.contains("metallum$getDrawnG5CarrierSlices()")
-                        && batcher.contains("metallum$setPreparedSnapshot(")
-                        && batcher.contains("drawnG5CarrierSlices")
-                        && !batcher.contains("sectionsWithGeometryIterator("),
+        int prepareStart = batcher.indexOf("public static void prepare(");
+        int zeroSkyStart = batcher.indexOf("private static boolean provenZeroSky(");
+        int drawStart = batcher.indexOf("public static boolean drawPrepared(");
+        require(prepareStart >= 0 && zeroSkyStart > prepareStart && drawStart > zeroSkyStart,
+                "Sodium batch preparation/zero-sky/draw source boundaries changed");
+        String prepare = batcher.substring(prepareStart, zeroSkyStart);
+        String zeroSky = batcher.substring(zeroSkyStart, drawStart);
+        String draw = batcher.substring(drawStart);
+        require(prepare.contains("metallum$getDrawnG5CarrierSlices()")
+                        && prepare.contains("metallum$setPreparedSnapshot(")
+                        && prepare.contains("drawnG5CarrierSlices")
+                        && !prepare.contains("sectionsWithGeometryIterator(")
+                        && draw.contains("metallum$getPreparedDrawnG5CarrierSlices(")
+                        && !draw.contains("sectionsWithGeometryIterator("),
                 "G5 carrier proof is recomputed instead of following the exact prepared batch");
+        require(zeroSky.contains("sectionsWithGeometryIterator(")
+                        && !zeroSky.contains("G5Carrier")
+                        && prepare.contains("metallum$setPreparedZeroSky(provenZeroSky("),
+                "zero-sky mesh proof must remain independent of G5 carrier evidence");
 
         String pipeline = Files.readString(Path.of(
                 "src/main/java/com/metallum/client/metal/render/MetalCompiledRenderPipeline.java"
@@ -287,10 +301,13 @@ public final class GiReceiverSourceChainTests {
         String device = Files.readString(Path.of(
                 "src/main/java/com/metallum/client/metal/render/MetalDevice.java"
         ));
-        require(device.contains("if (key.flavor() == HdrShaderFlavor.METALLUM)")
-                        && device.contains("Base Metallum therefore needs no decode/restore")
-                        && device.contains("return material.source();")
-                        && !device.contains("patchCarrierRestore"),
+        String shader = Files.readString(Path.of(
+                "src/main/java/com/metallum/client/metal/render/ShaderFlavorSource.java"
+        ));
+        require(shader.contains("if (key.flavor() == HdrShaderFlavor.METALLUM)")
+                        && shader.contains("Base Metallum therefore needs no decode/restore")
+                        && shader.contains("return material.source();")
+                        && !shader.contains("patchCarrierRestore") && !device.contains("patchCarrierRestore"),
                 "base Metallum no longer ignores position spare bits without G5 shader work");
         require(device.contains("beginCarrierWriteCensus(")
                         && device.contains("successfulCarrierWrites(")

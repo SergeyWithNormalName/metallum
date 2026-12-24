@@ -23,12 +23,38 @@ import java.util.Objects;
  * and their mip levels are alpha-tested but not glass.</p>
  */
 public final class SurfaceMaterialPolicy {
+    // Reserved cutout base 7. The two codes distinguish stock hot and soul flames
+    // independently of ordinary emissive masks and the world light registry.
+    public static final int FLAME_MATERIAL_CARRIER = 0x3f;
+    public static final int SOUL_FLAME_MATERIAL_CARRIER = 0x37;
+    // All stock cave vines share the leaf carrier. Only fruit adds the level-13 mask.
+    public static final int CAVE_VINE_CARRIER = 0x2f;
+    public static final int GLOW_BERRY_CARRIER = 0xef;
+
+    public static int flameEmission(int light) {
+        return light <= 0 ? 0 : light <= 10 ? 6 : 7;
+    }
+
+    public static int flameCarrier(int emission) {
+        return emission == 6 ? SOUL_FLAME_MATERIAL_CARRIER : FLAME_MATERIAL_CARRIER;
+    }
+    // Exact base 6 reserves the emission nibble for non-emissive surface variants.
+    public static final int ICE_MATERIAL_CARRIER = 0x8e;
+    public static final int PACKED_ICE_MATERIAL_CARRIER = 0x96;
     public static final float RAIN_FACING_START = 0.55f;
     public static final float RAIN_FACING_FULL = 0.85f;
     public static final float RAIN_WETTING_RESPONSE_SECONDS = 1.25f;
     public static final float RAIN_DRYING_RESPONSE_SECONDS = 4.0f;
     public static final float RAIN_WETNESS_EPSILON = 0.01f;
     private static final float RAIN_WETNESS_MINIMUM_INTENSITY = 0.80f;
+
+    public static boolean isIceMaterialCarrier(final int tag) {
+        return tag == ICE_MATERIAL_CARRIER || tag == PACKED_ICE_MATERIAL_CARRIER;
+    }
+
+    public static boolean isTerrainFlame(final BlockState state) {
+        return state != null && (state.is(Blocks.FIRE) || state.is(Blocks.SOUL_FIRE));
+    }
 
     public enum Kind {
         DIELECTRIC,
@@ -38,7 +64,9 @@ public final class SurfaceMaterialPolicy {
         SMOOTH_DIELECTRIC,
         METAL,
         GLASS,
-        WATER
+        WATER,
+        ICE,
+        PACKED_ICE
     }
 
     /** Shared GI/L8 policy for the bounded voxel-reflection receiver. */
@@ -115,14 +143,49 @@ public final class SurfaceMaterialPolicy {
             0.0f, 0.04f, 0.92f,
             0.08f, 0.035f, 0.018f, 0.82f
     );
+    public static final Descriptor ICE = new Descriptor(
+            Kind.ICE, 0.12f, 0.12f, 1.0f, 0.0f, 1.0f,
+            0.0f, 0.04f, 0.0f,
+            0.0f, 0.0f, 0.0f, 0.16f
+    );
+    public static final Descriptor PACKED_ICE = new Descriptor(
+            Kind.PACKED_ICE, 0.24f, 0.24f, 1.0f, 0.0f, 1.0f,
+            0.0f, 0.04f, 0.0f,
+            0.0f, 0.0f, 0.0f, 0.08f
+    );
     public static final Descriptor WATER = new Descriptor(
             Kind.WATER, 0.075f, 0.075f, 1.0f, 0.0f, 1.0f,
             // Keep the vanilla biome tint as the dominant signal.  Water still refracts and
             // receives the L8 specular/point-light treatment, but must not replace most of its
             // diffuse contribution with an opaque-looking optical layer.
             0.0f, 0.0204f, 0.30f,
-            0.15f, 0.040f, 0.015f, 0.94f
+            0.15f, 0.040f, 0.015f, 0.55f
     );
+
+    /** Crossed flower and dry-bush quads have an upward vanilla shade intent. */
+    public static boolean hasCrossPlantSkyShading(final BlockState state) {
+        return state != null && (state.is(BlockTags.FLOWERS) || state.is(Blocks.DEAD_BUSH));
+    }
+
+    // Compact positions reserve face codes 1..6 and 9..14 for actual normals.
+    public static final int FLOWER = 7;
+    public static final int UPPER_PLANT = 8;
+    public static final int GRASS = 15;
+
+    /** Called for crossed cutouts only. Keep leaves, solid grass blocks and stems rigid. */
+    public static int plantCarrier(BlockState state) {
+        if (state == null) return 0;
+        boolean flower = hasCrossPlantSkyShading(state);
+        if (!flower && !state.is(Blocks.SHORT_GRASS) && !state.is(Blocks.TALL_GRASS)
+                && !state.is(Blocks.FERN) && !state.is(Blocks.LARGE_FERN)
+                && !state.is(Blocks.SHORT_DRY_GRASS) && !state.is(Blocks.TALL_DRY_GRASS)
+                && !state.is(Blocks.BUSH) && !state.is(Blocks.FIREFLY_BUSH)
+                && !(state.getBlock() instanceof net.minecraft.world.level.block.SaplingBlock)) return 0;
+        var half = net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF;
+        if (state.hasProperty(half) && state.getValue(half)
+                == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER) return UPPER_PLANT;
+        return flower ? FLOWER : GRASS;
+    }
 
     private SurfaceMaterialPolicy() {
     }
@@ -131,6 +194,15 @@ public final class SurfaceMaterialPolicy {
     public static Descriptor forBlock(final BlockState state) {
         if (state == null) {
             return DIELECTRIC;
+        }
+        if (state.is(Blocks.PACKED_ICE)) {
+            return PACKED_ICE;
+        }
+        if (state.is(Blocks.ICE) || state.is(BlockTags.ICE)) {
+            return ICE;
+        }
+        if (state.is(Blocks.REDSTONE_BLOCK)) {
+            return STONE;
         }
         SoundType sound = state.getSoundType();
         if (isPatinatedCopper(state, sound)) {
@@ -190,7 +262,7 @@ public final class SurfaceMaterialPolicy {
     public static VoxelReflectionMode voxelReflectionMode(final Kind kind) {
         Objects.requireNonNull(kind, "kind");
         return switch (kind) {
-            case WATER, METAL, SMOOTH_DIELECTRIC -> VoxelReflectionMode.INTRINSIC;
+            case WATER, METAL, SMOOTH_DIELECTRIC, ICE, PACKED_ICE -> VoxelReflectionMode.INTRINSIC;
             case DIELECTRIC, STONE, WOOD -> VoxelReflectionMode.WET_ONLY;
             case POROUS, GLASS -> VoxelReflectionMode.NONE;
         };

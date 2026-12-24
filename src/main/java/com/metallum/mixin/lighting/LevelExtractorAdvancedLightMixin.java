@@ -10,13 +10,14 @@ import com.metallum.client.lighting.BoundedEntityShadowProxyCollector;
 import com.metallum.client.lighting.CameraHeldLightTracker;
 import com.metallum.client.lighting.DirectLightFrustum;
 import com.metallum.client.lighting.EntityShadowFilter;
-import com.metallum.client.lighting.EntityShadowProxy;
 import com.metallum.client.lighting.EntityShadowProxyRegistry;
+import com.metallum.client.lighting.EntityShadowProxySnapshot;
 import com.metallum.client.lighting.LightWorldToken;
 import com.metallum.client.lighting.MinecraftLightPolicy;
 import com.metallum.client.gi.live.GiLiveRuntime;
 import com.metallum.client.gi.source.GiDynamicSourceCollector;
 import com.metallum.client.renderer.LocalVoxelShadowLayout;
+import com.metallum.client.renderer.RendererConfig;
 import com.metallum.client.voxel.VoxelClipmapController;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
@@ -155,6 +156,8 @@ abstract class LevelExtractorAdvancedLightMixin {
             final ResourceManager resourceManager,
             final CallbackInfo ci
     ) {
+        com.metallum.client.renderer.style.VisualStyleRegistry.global().reloadWithResourceManager(resourceManager);
+        com.metallum.client.renderer.style.LutRegistry.global().reloadWithResourceManager(resourceManager);
         com.metallum.client.metal.render.MetalDevice device = com.metallum.client.metal.render.MetalDevice.getInstance();
         if (device != null) {
             long nextGen = device.cloudShadowSource().generation() + 1L;
@@ -182,6 +185,8 @@ abstract class LevelExtractorAdvancedLightMixin {
     private static final java.util.concurrent.atomic.AtomicLong metallum$debugHeadCount =
             new java.util.concurrent.atomic.AtomicLong();
     @Unique
+    private boolean metallum$shadowDebug;
+    @Unique
     private int metallum$debugInterceptionsThisFrame;
     @Unique
     private int metallum$debugZombiesThisFrame;
@@ -203,8 +208,9 @@ abstract class LevelExtractorAdvancedLightMixin {
         this.metallum$cameraHeldStableId = 0L;
         this.metallum$debugInterceptionsThisFrame = 0;
         this.metallum$debugZombiesThisFrame = 0;
-        long headCount = metallum$debugHeadCount.incrementAndGet();
-        boolean debug = Boolean.getBoolean("metallum.shadow.debug");
+        this.metallum$shadowDebug = Boolean.getBoolean("metallum.shadow.debug");
+        boolean debug = this.metallum$shadowDebug;
+        long headCount = debug ? metallum$debugHeadCount.incrementAndGet() : 0;
         boolean hasLevel = this.level != null;
         boolean shouldCollect = AdvancedLightingRuntime.shouldCollect();
         boolean isActive = AdvancedLightingRuntime.isActive();
@@ -221,7 +227,6 @@ abstract class LevelExtractorAdvancedLightMixin {
         AdvancedLightRegistry registry = AdvancedLightRegistry.global();
         registry.observeHook(AdvancedLightRegistry.Hook.DYNAMIC_ENTITY);
         LightWorldToken token = registry.openWorld(this.level, metallum$dimensionId(this.level));
-        EntityShadowProxyRegistry.global().openWorld(this.level, token);
         this.metallum$dynamicLights = new BoundedDynamicLightCollector(
                 token,
                 AdvancedLightRegistry.MAX_DYNAMIC_LIGHTS,
@@ -238,13 +243,15 @@ abstract class LevelExtractorAdvancedLightMixin {
                 }
         );
         this.metallum$dynamicLightDeltaTracker = deltaTracker;
-        this.metallum$entityShadowProxies = new BoundedEntityShadowProxyCollector(
-                token,
-                LocalVoxelShadowLayout.MAX_ENTITY_PROXIES,
-                camera.position().x,
-                camera.position().y,
-                camera.position().z
-        );
+        if (RendererConfig.load().dynamicShadows()) {
+            EntityShadowProxyRegistry.global().openWorld(this.level, token);
+            this.metallum$entityShadowProxies = new BoundedEntityShadowProxyCollector(
+                    token, LocalVoxelShadowLayout.MAX_ENTITY_PROXIES,
+                    camera.position().x, camera.position().y, camera.position().z
+            );
+        } else {
+            EntityShadowProxyRegistry.global().closeWorld(this.level);
+        }
         this.metallum$currentCamera = camera;
         this.metallum$beginGiDynamicSourceTick(token);
         this.metallum$offerCameraHeldLight(camera, deltaTracker, token);
@@ -274,20 +281,21 @@ abstract class LevelExtractorAdvancedLightMixin {
             final double cameraZ,
             final Operation<Boolean> original
     ) {
-        this.metallum$debugInterceptionsThisFrame++;
-        String typeName = entity.getType().toString();
-        boolean isZombie = typeName.toLowerCase().contains("zombie");
-        if (isZombie) {
-            this.metallum$debugZombiesThisFrame++;
-        }
         ClientLevel currentLevel = this.level;
         if (entity instanceof net.minecraft.world.entity.LightningBolt bolt && entity.isAlive()) {
             com.metallum.client.lighting.LightningEnvironmentPolicy.observeBolt(
                     bolt, currentLevel != null ? currentLevel.getGameTime() : -1L
             );
         }
-        boolean filterResult = EntityShadowFilter.isShadowCaster(entity, this.metallum$currentCamera);
-        boolean debug = Boolean.getBoolean("metallum.shadow.debug");
+        boolean filterResult = this.metallum$entityShadowProxies != null
+                && EntityShadowFilter.isShadowCaster(entity, this.metallum$currentCamera);
+        boolean debug = this.metallum$shadowDebug;
+        boolean isZombie = false;
+        if (debug) {
+            this.metallum$debugInterceptionsThisFrame++;
+            isZombie = entity.getType().toString().toLowerCase(java.util.Locale.ROOT).contains("zombie");
+            if (isZombie) this.metallum$debugZombiesThisFrame++;
+        }
         if (debug && metallum$debugHeadCount.get() % 60 == 1 && (isZombie || this.metallum$debugInterceptionsThisFrame <= 3)) {
             com.metallum.Metallum.LOGGER.info(
                     "[ENTITY_SHADOW_ITERATION] countThisFrame={}, entityType={}, isZombie={}, shadowFilter={}, collectorPresent={}",
@@ -314,7 +322,8 @@ abstract class LevelExtractorAdvancedLightMixin {
                         collector != null ? collector.world()
                                 : giCollector.snapshot().epoch().world()
                 );
-                if (giCollector != null && light != null) {
+                if (GiDynamicSourceCollector.dynamicEmittersRequested()
+                        && giCollector != null && light != null) {
                     giCollector.offer(light);
                 }
                 if (collector != null && MinecraftLightPolicy.cameraHeldStableIdMatches(
@@ -345,9 +354,7 @@ abstract class LevelExtractorAdvancedLightMixin {
                 float partialTick = deltaTracker != null && currentLevel != null
                         ? deltaTracker.getGameTimeDeltaPartialTick(!currentLevel.tickRateManager().isEntityFrozen(entity))
                         : 0.0f;
-                proxyCollector.offerAll(EntityShadowProxy.proxiesForEntity(
-                        entity, partialTick, proxyCollector.world(), true
-                ));
+                proxyCollector.offerEntity(entity, partialTick);
             } catch (Throwable ignored) {
                 // Proxy extraction is isolated from the dynamic-light admission contract.
                 EntityShadowProxyRegistry.global().failOpen(proxyCollector.world());
@@ -411,19 +418,16 @@ abstract class LevelExtractorAdvancedLightMixin {
                 );
             }
         }
-        boolean debug = Boolean.getBoolean("metallum.shadow.debug");
+        boolean debug = this.metallum$shadowDebug;
         boolean attempted = false;
         int offered = 0;
         int retained = 0;
         if (proxyCollector != null) {
             try {
-                java.util.List<com.metallum.client.lighting.EntityShadowProxy> finished = proxyCollector.finish();
-                offered = proxyCollector.offered();
-                retained = finished.size();
                 attempted = true;
-                EntityShadowProxyRegistry.global().publish(
-                        proxyCollector.world(), finished, offered
-                );
+                EntityShadowProxySnapshot published = EntityShadowProxyRegistry.global().publish(proxyCollector);
+                offered = published.offeredCount();
+                retained = published.proxies().size();
             } catch (IllegalStateException stale) {
                 if (debug) {
                     com.metallum.Metallum.LOGGER.warn("[ENTITY_SHADOW_RETURN] Stale proxy publication dropped: {}", stale.getMessage());

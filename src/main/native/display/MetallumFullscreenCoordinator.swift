@@ -1,6 +1,38 @@
 import AppKit
 import QuartzCore
 
+// GLFW owns the window delegate. Forward every selector and intercept only
+// AppKit's two failure callbacks, which have no matching notifications.
+private final class MetallumFullscreenDelegateProxy: NSObject, NSWindowDelegate {
+    weak var owner: MetallumFullscreenCoordinator?
+    let forwardedDelegate: NSWindowDelegate?
+
+    init(owner: MetallumFullscreenCoordinator, forwardedDelegate: NSWindowDelegate?) {
+        self.owner = owner
+        self.forwardedDelegate = forwardedDelegate
+        super.init()
+    }
+
+    override func responds(to selector: Selector?) -> Bool {
+        super.responds(to: selector) || forwardedDelegate?.responds(to: selector) == true
+    }
+
+    override func forwardingTarget(for selector: Selector!) -> Any? {
+        if forwardedDelegate?.responds(to: selector) == true { return forwardedDelegate }
+        return super.forwardingTarget(for: selector)
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        owner?.fullscreenTransitionDidFail()
+        forwardedDelegate?.windowDidFailToEnterFullScreen?(window)
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        owner?.fullscreenTransitionDidFail()
+        forwardedDelegate?.windowDidFailToExitFullScreen?(window)
+    }
+}
+
 @objc public enum MetallumFullscreenState: UInt32 {
     case windowed = 0
     case entering = 1
@@ -12,10 +44,16 @@ public final class MetallumFullscreenCoordinator {
     public weak var window: NSWindow?
     public weak var layer: CAMetalLayer?
 
-    private(set) var state: MetallumFullscreenState = .windowed
-    private(set) var generation: UInt64 = 1
+    // AppKit callbacks own the transition state on the main thread.
+    private var state: MetallumFullscreenState = .windowed
+    private var generation: UInt64 = 1
+    private let snapshotLock = NSLock()
+    private var snapshot: UInt64 = 0
 
+    // This is only an intent submitted during an active transition. Keeping the
+    // original request here would retry indefinitely after AppKit rejects it.
     private var requestedFullscreen: Bool?
+    private var fullscreenDelegateProxy: MetallumFullscreenDelegateProxy?
     private var observerTokens: [NSObjectProtocol] = []
     private var lastObservedDrawableSize: CGSize?
 
@@ -23,15 +61,40 @@ public final class MetallumFullscreenCoordinator {
         self.window = window
         self.layer = layer
 
+        if Thread.isMainThread {
+            initializeWindowState()
+        } else {
+            DispatchQueue.main.sync { self.initializeWindowState() }
+        }
+    }
+
+    private func initializeWindowState() {
         installObservers()
         updateStateFromWindow()
         updateDrawableSize()
+        ensureFullscreenDelegateProxyInstalled()
     }
 
     deinit {
         let center = NotificationCenter.default
         observerTokens.forEach(center.removeObserver)
         observerTokens.removeAll()
+        let window = window
+        let proxy = fullscreenDelegateProxy
+        let restore = {
+            guard let window, let proxy, window.delegate === proxy else { return }
+            window.delegate = proxy.forwardedDelegate
+        }
+        if Thread.isMainThread { restore() } else { DispatchQueue.main.async(execute: restore) }
+    }
+
+    private func ensureFullscreenDelegateProxyInstalled() {
+        precondition(Thread.isMainThread)
+        guard let window else { return }
+        if let proxy = fullscreenDelegateProxy, window.delegate === proxy { return }
+        let proxy = MetallumFullscreenDelegateProxy(owner: self, forwardedDelegate: window.delegate)
+        fullscreenDelegateProxy = proxy
+        window.delegate = proxy
     }
 
     private func installObservers() {
@@ -92,9 +155,10 @@ public final class MetallumFullscreenCoordinator {
     public func toggleFullscreen() {
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window else { return }
+            self.ensureFullscreenDelegateProxyInstalled()
 
             guard self.state != .entering && self.state != .exiting else {
-                self.requestedFullscreen = !window.styleMask.contains(.fullScreen)
+                self.requestedFullscreen = self.state == .entering ? false : true
                 return
             }
 
@@ -105,6 +169,7 @@ public final class MetallumFullscreenCoordinator {
     public func setFullscreen(_ enabled: Bool) {
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window else { return }
+            self.ensureFullscreenDelegateProxyInstalled()
 
             let actual = window.styleMask.contains(.fullScreen)
 
@@ -115,20 +180,40 @@ public final class MetallumFullscreenCoordinator {
 
             guard actual != enabled else { return }
 
-            self.requestedFullscreen = enabled
+            self.requestedFullscreen = nil
             window.toggleFullScreen(nil)
         }
     }
 
     private func beginTransition(to newState: MetallumFullscreenState) {
+        guard state != .entering && state != .exiting else { return }
+        ensureFullscreenDelegateProxyInstalled()
         state = newState
         generation &+= 1
+        publishSnapshot()
         if let window {
             MetallumExtendedProMotionSchedulerRegistry.shared.update(window: window)
         }
+        let reconcile = { [weak self] in
+            guard let self, self.state == .entering || self.state == .exiting else { return }
+            self.ensureFullscreenDelegateProxyInstalled()
+        }
+        DispatchQueue.main.async(execute: reconcile)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: reconcile)
+    }
+
+    fileprivate func fullscreenTransitionDidFail() {
+        if Thread.isMainThread { reconcileFailedTransition() }
+        else { DispatchQueue.main.async { [weak self] in self?.reconcileFailedTransition() } }
+    }
+
+    private func reconcileFailedTransition() {
+        guard state == .entering || state == .exiting else { return }
+        finishTransition(fullscreen: window?.styleMask.contains(.fullScreen) ?? false)
     }
 
     private func finishTransition(fullscreen: Bool) {
+        guard state == .entering || state == .exiting else { return }
         state = fullscreen ? .fullscreen : .windowed
         generation &+= 1
 
@@ -146,7 +231,8 @@ public final class MetallumFullscreenCoordinator {
         updateDrawableSize()
     }
 
-    public func updateDrawableSize() {
+    private func updateDrawableSize() {
+        publishSnapshot()
         guard let window, let view = window.contentView, let layer else { return }
 
         let backingRect = view.convertToBacking(view.bounds)
@@ -179,13 +265,22 @@ public final class MetallumFullscreenCoordinator {
         }
     }
 
-    public func encodedSnapshot() -> UInt64 {
+    private func publishSnapshot() {
+        precondition(Thread.isMainThread)
         let actualFs = window?.styleMask.contains(.fullScreen) ?? false
         let isTrans = (state == .entering || state == .exiting)
         var val: UInt64 = UInt64(state.rawValue & 0x0F)
         if actualFs { val |= (1 << 4) }
         if isTrans { val |= (1 << 5) }
         val |= ((generation & 0x00FF_FFFF_FFFF_FFFF) << 8)
-        return val
+        snapshotLock.lock()
+        snapshot = val
+        snapshotLock.unlock()
+    }
+
+    public func encodedSnapshot() -> UInt64 {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return snapshot
     }
 }

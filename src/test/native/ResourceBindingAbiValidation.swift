@@ -24,6 +24,13 @@ private typealias NativeCreateBuffer = @convention(c) (
     UInt
 ) -> UnsafeMutableRawPointer?
 
+private typealias CreateTextureView = @convention(c) (
+    UnsafeMutableRawPointer?, UInt64, UInt64
+) -> UnsafeMutableRawPointer?
+private typealias CreateSampler = @convention(c) (
+    UnsafeRawPointer?, UInt, UInt, UInt, UInt, UInt, UInt, Int32, Double, Double
+) -> UnsafeMutableRawPointer?
+
 private typealias NativeReleaseObject = @convention(c) (
     UnsafeMutableRawPointer?
 ) -> Void
@@ -31,6 +38,11 @@ private typealias NativeReleaseObject = @convention(c) (
 private typealias NativeBufferHandleIsLive = @convention(c) (
     UnsafeMutableRawPointer?
 ) -> Int32
+
+private typealias NativeIndexedFan = @convention(c) (
+    UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?,
+    Int, Int, Int, Int, Int, Int, Int
+) -> Void
 
 private let headerBytes = 32
 private let recordBytes = 48
@@ -200,9 +212,17 @@ private enum ResourceBindingAbiValidationMain {
             guard let texture = device.makeTexture(descriptor: textureDescriptor) else {
                 throw ValidationFailure.message("Could not create Metal validation texture")
             }
-            let samplerDescriptor = MTLSamplerDescriptor()
-            guard let sampler = device.makeSamplerState(descriptor: samplerDescriptor) else {
-                throw ValidationFailure.message("Could not create Metal validation sampler")
+            guard let viewSymbol = dlsym(library, "metallum_create_texture_view"),
+                  let samplerSymbol = dlsym(library, "metallum_create_sampler") else {
+                throw ValidationFailure.message("Missing binding constructors")
+            }
+            let createView = unsafeBitCast(viewSymbol, to: CreateTextureView.self)
+            let createSampler = unsafeBitCast(samplerSymbol, to: CreateSampler.self)
+            guard let viewHandle = createView(Unmanaged.passUnretained(texture as AnyObject).toOpaque(), 0, 1),
+                  let samplerHandle = createSampler(devicePointer, 0, 0, 0, 0, 0, 0, 1, 16, 0),
+                  let view = Unmanaged<AnyObject>.fromOpaque(viewHandle).takeUnretainedValue() as? MTLTexture,
+                  let sampler = Unmanaged<AnyObject>.fromOpaque(samplerHandle).takeUnretainedValue() as? MTLSamplerState else {
+                throw ValidationFailure.message("Could not create exported validation bindings")
             }
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = texture
@@ -212,7 +232,27 @@ private enum ResourceBindingAbiValidationMain {
                 throw ValidationFailure.message("Could not create Metal validation encoder")
             }
 
-            let valid = validPacket(buffer: buffer, texture: texture, sampler: sampler)
+            // No pipeline is installed. Invalid fan inputs must be rejected before
+            // touching either the CPU pointers or the Metal draw encoder.
+            guard let fanSymbol = dlsym(library, "metallum_MTLRenderCommandEncoder_drawIndexedPrimitivesTriangleFan"),
+                  let privateHandle = nativeCreateBuffer(devicePointer, 64, MTLResourceOptions.storageModePrivate.rawValue)
+            else { throw ValidationFailure.message("Indexed fan validation unavailable") }
+            defer { nativeReleaseObject(privateHandle) }
+            let fan = unsafeBitCast(fanSymbol, to: NativeIndexedFan.self)
+            let enc = Unmanaged.passUnretained(encoder as AnyObject).toOpaque()
+            buffer.contents().initializeMemory(as: UInt8.self, repeating: 0x55, count: 64)
+            fan(enc, privateHandle, bufferHandle, 0, 0, 0, 3, 0, 1, 0)
+            fan(enc, bufferHandle, privateHandle, 0, 0, 0, 3, 0, 1, 0)
+            fan(enc, bufferHandle, bufferHandle, 0, 1, 56, 3, 0, 1, 0)
+            fan(enc, bufferHandle, bufferHandle, 0, 0, Int.max - 1, 3, 0, 1, 0)
+            fan(enc, bufferHandle, bufferHandle, 0, 0, 17, 3, 0, 1, 0)
+            fan(enc, bufferHandle, bufferHandle, 0, 2, 16, 3, 0, 1, 0)
+            fan(enc, bufferHandle, bufferHandle, 0, 0, 4, 3, 0, 1, 0)
+            try require(UnsafeRawBufferPointer(start: buffer.contents(), count: 64).allSatisfy { $0 == 0x55 },
+                        "Rejected indexed fan mutated the source or destination")
+            print("PASS indexed fan rejects private, short, overflow, misaligned, invalid and overlapping inputs")
+
+            let valid = validPacket(buffer: buffer, texture: view, sampler: sampler)
             try require(apply(nativeApply, encoder: nil, bytes: valid) == -1,
                         "Null encoder was not rejected")
             let nullPacketResult = nativeApply(
@@ -297,12 +337,31 @@ private enum ResourceBindingAbiValidationMain {
 
             try require(apply(nativeApply, encoder: encoder, bytes: valid) == 1,
                         "Valid resource binding packet was rejected")
+            var wrongKind = valid
+            writeUInt64(objectAddress(sampler), at: headerBytes + 2 * recordBytes + 16, into: &wrongKind)
+            try require(apply(nativeApply, encoder: encoder, bytes: wrongKind) == -14,
+                        "Sampler accepted as texel texture")
+            var badAddress = valid
+            writeUInt64(1, at: headerBytes + 2 * recordBytes + 16, into: &badAddress)
+            try require(apply(nativeApply, encoder: encoder, bytes: badAddress) == -11,
+                        "Unknown texture address was dereferenced")
+            nativeReleaseObject(samplerHandle)
+            try require(apply(nativeApply, encoder: encoder, bytes: valid) == -11,
+                        "Released sampler remained eligible")
+            var textureOnly = valid
+            writeRecord(type: 3, stage: 2, index: 1, primary: objectAddress(view),
+                        recordIndex: 1, into: &textureOnly)
+            try require(apply(nativeApply, encoder: encoder, bytes: textureOnly) == 1,
+                        "Releasing a sampler invalidated a live view")
+            nativeReleaseObject(viewHandle)
+            try require(apply(nativeApply, encoder: encoder, bytes: textureOnly) == -11,
+                        "Released texture remained eligible")
             encoder.endEncoding()
             commandBuffer.commit()
             commandBuffer.waitUntilCompleted()
             try require(commandBuffer.status == .completed,
                         "Command buffer failed after applying valid resource bindings")
-            print("Native resource binding ABI validation passed (19 negative cases + retired CPU replay absent)")
+            print("Native resource binding ABI validation passed (including invalid and released resource handles)")
         } catch {
             fputs("Native resource binding ABI validation FAILED: \(error)\n", stderr)
             exit(EXIT_FAILURE)

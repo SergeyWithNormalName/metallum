@@ -38,6 +38,7 @@ public final class VoxelOccupancyTests {
         testControllerRetryPreservesTelemetryDeltas();
         testClipmapControllerLifecycleAndRetry();
         testDirtyQueueCoalescingBoundsAgeAndActualDrain();
+        VoxelDirtyQueueTests.main(args);
         testReadyPublicationFairness();
         testVanillaPartialBlockMaterialClassification();
         testChromaticFilterPacking();
@@ -161,22 +162,36 @@ public final class VoxelOccupancyTests {
     private static void testVanillaPartialBlockMaterialClassification() {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
-        VoxelMaterialDescriptor glass = SodiumVoxelSectionExtractor.materialFor(
+        VoxelMaterialDescriptor glass = VoxelSectionExtractor.materialFor(
                 net.minecraft.world.level.block.Blocks.GLASS.defaultBlockState()
         );
         var redGlassState = net.minecraft.world.level.block.Blocks.STAINED_GLASS.red().defaultBlockState();
         var redPaneState = net.minecraft.world.level.block.Blocks.STAINED_GLASS_PANE.red().defaultBlockState();
-        VoxelMaterialDescriptor redGlass = SodiumVoxelSectionExtractor.materialFor(redGlassState);
-        VoxelMaterialDescriptor redPane = SodiumVoxelSectionExtractor.materialFor(redPaneState);
-        VoxelMaterialDescriptor slab = SodiumVoxelSectionExtractor.materialFor(
+        VoxelMaterialDescriptor redGlass = VoxelSectionExtractor.materialFor(redGlassState);
+        VoxelMaterialDescriptor redPane = VoxelSectionExtractor.materialFor(redPaneState);
+        VoxelMaterialDescriptor slab = VoxelSectionExtractor.materialFor(
                 net.minecraft.world.level.block.Blocks.STONE_SLAB.defaultBlockState()
         );
-        VoxelMaterialDescriptor stairs = SodiumVoxelSectionExtractor.materialFor(
+        VoxelMaterialDescriptor stairs = VoxelSectionExtractor.materialFor(
                 net.minecraft.world.level.block.Blocks.STONE_STAIRS.defaultBlockState()
         );
-        VoxelMaterialDescriptor fence = SodiumVoxelSectionExtractor.materialFor(
+        VoxelMaterialDescriptor fence = VoxelSectionExtractor.materialFor(
                 net.minecraft.world.level.block.Blocks.OAK_FENCE.defaultBlockState()
         );
+        var waterlogged = net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED;
+        var wetSlab = net.minecraft.world.level.block.Blocks.STONE_SLAB.defaultBlockState().setValue(waterlogged, true);
+        var wetStairs = net.minecraft.world.level.block.Blocks.STONE_STAIRS.defaultBlockState().setValue(waterlogged, true);
+        var rail = net.minecraft.world.level.block.Blocks.RAIL.defaultBlockState();
+        require(VoxelSectionExtractor.materialFor(rail).materialClass() == VoxelMaterialClass.AIR
+                        && VoxelSectionExtractor.materialFor(rail.setValue(waterlogged, true))
+                        .materialClass() == VoxelMaterialClass.WATER,
+                "rail selection geometry must not cast an opaque shadow or hide a waterlogged medium");
+        require(VoxelSectionExtractor.materialFor(wetSlab).equals(slab)
+                        && VoxelSectionExtractor.materialFor(wetStairs).equals(stairs)
+                        && VoxelSectionExtractor.materialFor(redPaneState.setValue(waterlogged, true)).equals(redPane)
+                        && VoxelSectionExtractor.materialFor(net.minecraft.world.level.block.Blocks.WATER.defaultBlockState())
+                        .materialClass() == VoxelMaterialClass.WATER,
+                "waterlogged geometry must preserve the solid or glass material without replacing pure water");
         require(slab.materialClass() == VoxelMaterialClass.CUTOUT,
                 "a stone slab was classified as " + slab.materialClass());
         require(stairs.materialClass() == VoxelMaterialClass.CUTOUT,
@@ -882,6 +897,8 @@ public final class VoxelOccupancyTests {
         VoxelUploadBatch retried = awaitBatch(controller, 4L);
         require(retried != null && controller.completeUploadBatch(retried.batchId()),
                 "L5 retry did not return to an exactly-once completed lease");
+        require(first.terrainRevision() > 0 && retried.terrainRevision() == first.terrainRevision(),
+                "ring retry changed terrain revision");
         require(retried.patches().size() == busyPatches.size(),
                 "busy retry changed its exact ready-patch count");
         for (int index = 0; index < busyPatches.size(); index++) {
@@ -938,6 +955,8 @@ public final class VoxelOccupancyTests {
                         Arrays.stream(patch.occupancyWords()).allMatch(word -> word == 0)
                                 && allZero(patch.opticalPayload())),
                 "Resident section becoming empty left stale occupancy or optical data");
+        require(empty.terrainRevision() == first.terrainRevision() + 2,
+                "camera scroll or stale task advanced terrain, or edit and empty publication were lost");
         require(controller.completeUploadBatch(empty.batchId()),
                 "Accepted empty-section L5 batch did not complete");
 
@@ -955,6 +974,8 @@ public final class VoxelOccupancyTests {
                         && unload.patches().stream().anyMatch(patch -> Arrays.stream(
                         patch.occupancyWords()).allMatch(word -> word == 0)),
                 "Chunk unload left stale occupancy instead of an explicit empty patch");
+        require(unload.terrainRevision() == empty.terrainRevision() + 2,
+                "terrain must advance on accepted publication and exact owner removal only");
         require(controller.completeUploadBatch(unload.batchId()),
                 "Unload-clear L5 batch did not complete");
 

@@ -1,5 +1,7 @@
 package com.metallum.client.hdr;
 
+import com.metallum.client.compat.sodium.SodiumHdrSemantic;
+
 import net.minecraft.resources.Identifier;
 
 import java.util.List;
@@ -18,6 +20,9 @@ public final class EmissiveTextureRegistryTests {
         testSpriteLayouts();
         testUvProjection();
         testBuiltinMasks();
+        testCaveVineBase();
+        testGlowBerryMask();
+        testVanillaPartialMasks();
         testSoftGeneratedMaskPixels();
         testPartialOverlayQuadSemantics();
         System.out.println("PASS emissive terrain texture registry contracts");
@@ -96,6 +101,30 @@ public final class EmissiveTextureRegistryTests {
         Identifier torch = Identifier.withDefaultNamespace("block/torch");
         Identifier furnaceFrontOn = Identifier.withDefaultNamespace("block/furnace_front_on");
         Identifier modLamp = Identifier.fromNamespaceAndPath("examplemod", "block/lamp");
+        for (String sprite : List.of("block/fire_0", "block/fire_1", "block/soul_fire_0", "block/soul_fire_1",
+                "block/campfire_fire", "block/soul_campfire_fire", "block/campfire_log")) {
+            require(!EmissiveTextureRegistry.usesGeneratedVanillaMask(
+                    Identifier.withDefaultNamespace(sprite), "vanilla"),
+                    "non-overlay sprite must not receive a generated overlay: " + sprite);
+        }
+        Identifier campfireLog = Identifier.withDefaultNamespace("block/campfire_log");
+        require(EmissiveTextureRegistry.isCampfireLogSprite(campfireLog)
+                        && EmissiveTextureRegistry.isCampfireLogSprite(
+                                Identifier.withDefaultNamespace("block/campfire_log_lit"))
+                        && EmissiveTextureRegistry.isCampfireLogSprite(
+                                Identifier.withDefaultNamespace("block/soul_campfire_log_lit"))
+                        && !EmissiveTextureRegistry.isCampfireLogSprite(
+                                Identifier.withDefaultNamespace("block/campfire_fire")),
+                "campfire log sprite classification did not match expected sprites");
+        require(EmissiveTextureRegistry.campfireLogBaseEmission(0) == 0
+                        && EmissiveTextureRegistry.campfireLogBaseEmission(10) == 3
+                        && EmissiveTextureRegistry.campfireLogBaseEmission(15) == 4,
+                "campfire log base emission did not produce expected dimmed levels");
+        require(EmissiveTextureRegistry.usesGeneratedVanillaMask(
+                        Identifier.withDefaultNamespace("block/campfire_log_lit"), "vanilla")
+                        && EmissiveTextureRegistry.usesGeneratedVanillaMask(
+                        Identifier.withDefaultNamespace("block/soul_campfire_log_lit"), "vanilla"),
+                "campfire embers still need their partial masks");
         require(EmissiveTextureRegistry.usesGeneratedVanillaMask(torch, "vanilla")
                         && EmissiveTextureRegistry.usesGeneratedVanillaMask(furnaceFrontOn, "vanilla"),
                 "an untouched vanilla light-bearing sprite has no generated fallback mask");
@@ -117,12 +146,16 @@ public final class EmissiveTextureRegistryTests {
         Identifier sculk = Identifier.withDefaultNamespace("block/sculk_sensor_tendril_active");
         Identifier magma = Identifier.withDefaultNamespace("block/magma");
         Identifier cryingObsidian = Identifier.withDefaultNamespace("block/crying_obsidian");
+        Identifier campfireLit = Identifier.withDefaultNamespace("block/campfire_log_lit");
+        Identifier soulCampfireLit = Identifier.withDefaultNamespace("block/soul_campfire_log_lit");
         require(EmissiveTextureRegistry.hasBuiltinMask(redstoneOre)
                         && EmissiveTextureRegistry.hasBuiltinMask(glowBerries)
                         && EmissiveTextureRegistry.hasBuiltinMask(amethyst)
                         && EmissiveTextureRegistry.hasBuiltinMask(sculk)
                         && EmissiveTextureRegistry.hasBuiltinMask(magma)
-                        && EmissiveTextureRegistry.hasBuiltinMask(cryingObsidian),
+                        && EmissiveTextureRegistry.hasBuiltinMask(cryingObsidian)
+                        && EmissiveTextureRegistry.hasBuiltinMask(campfireLit)
+                        && EmissiveTextureRegistry.hasBuiltinMask(soulCampfireLit),
                 "required vanilla partial-emission masks are missing");
         require(EmissiveTextureRegistry.builtinMaskMatches(redstoneOre, 0xffc05050),
                 "redstone vein pixels are not selected");
@@ -140,6 +173,80 @@ public final class EmissiveTextureRegistryTests {
                 "magma stone pixels are selected");
         require(EmissiveTextureRegistry.builtinMaskMatches(cryingObsidian, 0xff406fe0),
                 "crying-obsidian tear pixels are not selected");
+    }
+
+    private static void testCaveVineBase() {
+        for (String part : List.of("cave_vines", "cave_vines_plant")) {
+            Identifier id = Identifier.withDefaultNamespace("block/" + part);
+            require(EmissiveTextureRegistry.isBareVineSprite(id)
+                            && EmissiveTextureRegistry.usesGeneratedVanillaMask(id, "vanilla"),
+                    "missing stock cave vine base " + part);
+            require(!EmissiveTextureRegistry.usesGeneratedVanillaMask(id, "resourcepack")
+                            && !EmissiveTextureRegistry.isBareVineSprite(
+                                    Identifier.fromNamespaceAndPath("mod", id.getPath())),
+                    "resource-pack or mod vine opted into the stock response");
+            require(!EmissiveTextureRegistry.isBareVineSprite(Identifier.withDefaultNamespace(id.getPath() + "_lit")),
+                    "fruit must keep its separate mask");
+        }
+        for (String other : List.of("vine", "weeping_vines", "twisting_vines_plant", "short_grass")) {
+            require(!EmissiveTextureRegistry.isBareVineSprite(Identifier.withDefaultNamespace("block/" + other)),
+                    "unrelated foliage opted into cave vine lighting");
+        }
+        require(!EmissiveTextureRegistry.allowsOverlay(true, 0), "bare vines must not emit a second quad");
+    }
+
+    private static void testGlowBerryMask() {
+        for (String name : List.of("cave_vines_lit", "cave_vines_plant_lit")) {
+            Identifier id = Identifier.withDefaultNamespace("block/" + name);
+            // The yellow center is brighter and less saturated than the orange edges.
+            for (int berry : List.of(0xffa46422, 0xffeb8931, 0xfff7e26b)) {
+                require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(id, berry) == berry,
+                        name + " lost a berry texel 0x" + Integer.toHexString(berry));
+            }
+            for (int background : List.of(0xff70521d, 0xff70922d, 0x00f7e26b)) {
+                require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(id, background) == 0,
+                        name + " emitted from a stem, leaf or transparent texel 0x" + Integer.toHexString(background));
+            }
+        }
+    }
+
+    private static void testVanillaPartialMasks() {
+        for (String name : List.of("redstone_ore", "deepslate_redstone_ore", "cave_vines_lit", "cave_vines_plant_lit")) {
+            Identifier id = Identifier.withDefaultNamespace("block/" + name);
+            int selected = name.contains("ore") ? 0xffc05050 : 0xffc08020;
+            int expected = name.contains("ore") ? (selected & 0x00ffffff) | 0x8d000000 : selected;
+            require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(id, selected) == expected,
+                    "selected vanilla detail must retain base RGB and the intended coverage: " + name);
+            if (name.contains("ore")) {
+                int partial = (selected & 0x00ffffff) | 0x80000000;
+                require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(id, partial) >>> 24 == 71,
+                        "redstone coverage must scale source alpha: " + name);
+            }
+            require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(id, 0xff606060) == 0,
+                    "non-emissive background must stay transparent: " + name);
+            require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(id, selected & 0x00ffffff) == 0,
+                    "transparent source must remain transparent: " + name);
+        }
+        Identifier campfireLit = Identifier.withDefaultNamespace("block/campfire_log_lit");
+        for (int ember : List.of(0xff382414, 0xff974d2d, 0xffc96c03, 0xffdfa21b, 0xffefcd56, 0xfff9ebab)) {
+            require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(campfireLit, ember) == ember,
+                    "campfire ember pixel did not retain its emissive color: 0x" + Integer.toHexString(ember));
+        }
+        for (int nonEmissive : List.of(0xff4c3d26, 0xff5f4a2b, 0xff745a36, 0xff917142, 0xff987849,
+                0xff131416, 0xff191b1e, 0xff1f2329, 0xff22272e, 0xff262c35, 0xff2c343e, 0xff2c3543, 0xff3a485f, 0xff566378)) {
+            require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(campfireLit, nonEmissive) == 0,
+                    "campfire wood/ash pixel leaked into the emissive overlay: 0x" + Integer.toHexString(nonEmissive));
+        }
+        Identifier soulCampfireLit = Identifier.withDefaultNamespace("block/soul_campfire_log_lit");
+        for (int ember : List.of(0xff0d696b, 0xff149194, 0xff25a7ac, 0xff5be3e8, 0xff7cf2f5, 0xffd4feff)) {
+            require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(soulCampfireLit, ember) == ember,
+                    "soul campfire ember pixel did not retain its emissive color: 0x" + Integer.toHexString(ember));
+        }
+        for (int nonEmissive : List.of(0xff4c3d26, 0xff5f4a2b, 0xff745a36, 0xff917142, 0xff987849,
+                0xff131416, 0xff191b1e, 0xff1f2329, 0xff22272e, 0xff262c35, 0xff2c343e, 0xff2c3543, 0xff3a485f, 0xff566378)) {
+            require(EmissiveTextureRegistry.generatedBuiltinMaskPixel(soulCampfireLit, nonEmissive) == 0,
+                    "soul campfire wood/ash pixel leaked into the emissive overlay: 0x" + Integer.toHexString(nonEmissive));
+        }
     }
 
     private static void testPartialOverlayQuadSemantics() {

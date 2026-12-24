@@ -6,14 +6,15 @@ import java.util.Objects;
 public final class SunShadowLayout {
     public static final int ABI_VERSION = 1;
     public static final int MAX_CASCADES = 3;
-    public static final int PARAMS_BYTES = 480;
+    public static final int PARAMS_BYTES = 640;
     public static final int PARAMS_RING_SLOTS = 3;
     public static final int SHADOW_COLOR_BYTES_PER_PIXEL = 1;
     public static final int SHADOW_DEPTH_BYTES_PER_PIXEL = 4;
-    /** Static terrain is refreshed at most once per bounded cache lifetime. */
+    /** Upper bound on static terrain reuse, even for a stationary sun. */
     public static final long STATIC_CACHE_MAX_AGE_SUBMITS = 120L;
-    /** About 0.36 degrees: avoids visible stale terrain while still amortizing raster work. */
-    public static final float STATIC_CACHE_MIN_SUN_DIRECTION_DOT = 0.99998f;
+    /** Unit direction chord limits, about 0.032 degrees at the horizon and 0.36 at zenith. */
+    public static final float STATIC_CACHE_HORIZON_CHORD = 0.00055f;
+    public static final float STATIC_CACHE_ZENITH_CHORD = 0.00632f;
 
     public record Budget(
             int cascadeCount,
@@ -21,6 +22,7 @@ public final class SunShadowLayout {
             float maximumDistance,
             float splitLambda,
             float blendFraction,
+            float farFadeFraction,
             float pcfRadiusTexels,
             float receiverDepthBias,
             float receiverNormalBias,
@@ -39,8 +41,9 @@ public final class SunShadowLayout {
             }
             requirePositive(maximumDistance, "maximum distance");
             requireRange(splitLambda, 0.0f, 1.0f, "split lambda");
-            requireRange(blendFraction, 0.0f, 0.25f, "blend fraction");
-            requireRange(pcfRadiusTexels, 0.5f, 2.0f, "PCF radius");
+            requireRange(blendFraction, 0.0f, 0.50f, "blend fraction");
+            requireRange(farFadeFraction, 0.0f, 1.0f, "far fade fraction");
+            requireRange(pcfRadiusTexels, 0.0f, 2.0f, "PCF radius");
             requirePositive(receiverDepthBias, "receiver depth bias");
             requirePositive(receiverNormalBias, "receiver normal bias");
             requireRange(receiverNormalBiasTexels, 0.25f, 2.0f,
@@ -55,6 +58,10 @@ public final class SunShadowLayout {
                 throw new IllegalArgumentException("Invalid sun-shadow byte declaration");
             }
         }
+
+        public float transitionFraction(final int cascade) {
+            return cascade == cascadeCount - 1 ? farFadeFraction : blendFraction;
+        }
     }
 
     private SunShadowLayout() {
@@ -65,6 +72,9 @@ public final class SunShadowLayout {
         int cascades;
         int resolution;
         float maximumDistance;
+        float splitLambda = 0.65f;
+        float blendFraction = 0.09f;
+        float farFadeFraction = 0.09f;
         float pcfRadius;
         float depthBias;
         float normalBias;
@@ -75,18 +85,42 @@ public final class SunShadowLayout {
             case PERFORMANCE -> {
                 cascades = 2;
                 resolution = 768;
-                maximumDistance = 64.0f;
-                pcfRadius = 1.0f;
-                depthBias = 0.0018f;
-                normalBias = 0.085f;
+                maximumDistance = 80.0f;
+                // With only two maps, keep fine cutouts through the old split.
+                // At near=0.05 the transition spans 14.2..23.7 blocks.
+                splitLambda = 0.43f;
+                blendFraction = 0.40f;
+                farFadeFraction = 0.42f;
+                pcfRadius = 0.0f;
+                // Reverse-Z depth covers the entire caster volume. A large
+                // constant offset erases short blockers on the coarse map.
+                // Keep slope and texel-scaled normal bias for grazing faces.
+                depthBias = 0.00024f;
+                normalBias = 0.065f;
                 normalBiasTexels = 0.50f;
                 rasterBias = 1.00f;
-                slopeBias = 1.45f;
+                slopeBias = 1.20f;
             }
             case BALANCED -> {
                 cascades = 3;
                 resolution = 1024;
-                maximumDistance = 112.0f;
+                maximumDistance = 160.0f;
+                blendFraction = 0.17f;
+                farFadeFraction = 0.28f;
+                pcfRadius = 1.15f;
+                depthBias = 0.00135f;
+                normalBias = 0.070f;
+                normalBiasTexels = 0.50f;
+                rasterBias = 1.10f;
+                slopeBias = 1.60f;
+            }
+            case HIGH -> {
+                // High extends the solar reach while shifting the split lambda to keep the
+                // first cascade boundary near Medium's.
+                cascades = 3;
+                resolution = 1280;
+                maximumDistance = 192.0f;
+                splitLambda = 0.71f;
                 pcfRadius = 1.15f;
                 depthBias = 0.00135f;
                 normalBias = 0.070f;
@@ -97,7 +131,9 @@ public final class SunShadowLayout {
             case ULTRA -> {
                 cascades = 3;
                 resolution = 1536;
-                maximumDistance = 160.0f;
+                // Match High's coverage and spend the extra texels on detail.
+                maximumDistance = 192.0f;
+                splitLambda = 0.71f;
                 pcfRadius = 1.35f;
                 depthBias = 0.0010f;
                 normalBias = 0.055f;
@@ -118,8 +154,9 @@ public final class SunShadowLayout {
                 cascades,
                 resolution,
                 maximumDistance,
-                0.65f,
-                0.09f,
+                splitLambda,
+                blendFraction,
+                farFadeFraction,
                 pcfRadius,
                 depthBias,
                 normalBias,

@@ -205,7 +205,7 @@ private func rendererGenerationPacket(
     outputMode: UInt32
 ) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 848)
-    writeFrameUInt32(3, at: 0, into: &bytes)
+    writeFrameUInt32(4, at: 0, into: &bytes)
     writeFrameUInt32(848, at: 4, into: &bytes)
     writeFrameUInt32(1, at: 8, into: &bytes)
     writeFrameUInt32(2, at: 12, into: &bytes)
@@ -367,15 +367,15 @@ private func legacyBlurMslSource() -> String {
       sampler smp [[sampler(0)]],
       constant LegacyBlurUniforms& uniforms [[buffer(0)]]
     ) {
-      float4 result = source.sample(smp, in.uv) * 0.2270270270;
-      result += source.sample(smp, in.uv + uniforms.texelStep * 1.0) * 0.1945945946;
-      result += source.sample(smp, in.uv - uniforms.texelStep * 1.0) * 0.1945945946;
-      result += source.sample(smp, in.uv + uniforms.texelStep * 2.0) * 0.1216216216;
-      result += source.sample(smp, in.uv - uniforms.texelStep * 2.0) * 0.1216216216;
-      result += source.sample(smp, in.uv + uniforms.texelStep * 3.0) * 0.0540540541;
-      result += source.sample(smp, in.uv - uniforms.texelStep * 3.0) * 0.0540540541;
-      result += source.sample(smp, in.uv + uniforms.texelStep * 4.0) * 0.0162162162;
-      result += source.sample(smp, in.uv - uniforms.texelStep * 4.0) * 0.0162162162;
+      float4 result = source.sample(smp, in.uv) * 0.2133958287;
+      result += source.sample(smp, in.uv + uniforms.texelStep * 1.0) * 0.1981377687;
+      result += source.sample(smp, in.uv - uniforms.texelStep * 1.0) * 0.1981377687;
+      result += source.sample(smp, in.uv + uniforms.texelStep * 2.0) * 0.1393649061;
+      result += source.sample(smp, in.uv - uniforms.texelStep * 2.0) * 0.1393649061;
+      result += source.sample(smp, in.uv + uniforms.texelStep * 3.0) * 0.0483211769;
+      result += source.sample(smp, in.uv - uniforms.texelStep * 3.0) * 0.0483211769;
+      result += source.sample(smp, in.uv + uniforms.texelStep * 4.0) * 0.0074782339;
+      result += source.sample(smp, in.uv - uniforms.texelStep * 4.0) * 0.0074782339;
       return result;
     }
     """
@@ -468,6 +468,7 @@ private final class GpuHarness {
     private let presentPipeline: MTLRenderPipelineState
     private let actualWorldPipeline: MTLRenderPipelineState
     private let actualNativeWorldUiPipeline: MTLRenderPipelineState
+    private let actualGradedWorldUiPipeline: MTLRenderPipelineState
     private let actualUiOnlyPipeline: MTLRenderPipelineState
     private let actualLinearUiOnlyPipeline: MTLRenderPipelineState
     private let worldPresentPipeline: MTLRenderPipelineState
@@ -496,13 +497,24 @@ private final class GpuHarness {
         self.queue = queue
 
         let shaderDirectory = URL(fileURLWithPath: shaderSourceDirectory, isDirectory: true)
-        let presentMsl = try String(
+        let colorGradingCommonMsl = try String(
+            contentsOf: shaderDirectory.appendingPathComponent("MetallumColorGradingCommon.metalh"),
+            encoding: .utf8
+        )
+        let rawPresentMsl = try String(
             contentsOf: shaderDirectory.appendingPathComponent("MetallumPresent.metal"),
             encoding: .utf8
+        )
+        let presentMsl = rawPresentMsl.replacingOccurrences(
+            of: "#include \"MetallumColorGradingCommon.metalh\"",
+            with: colorGradingCommonMsl
         )
         let effectsMsl = try String(
             contentsOf: shaderDirectory.appendingPathComponent("MetallumHdrEffects.metal"),
             encoding: .utf8
+        ).replacingOccurrences(
+            of: "#include \"MetallumColorGradingCommon.metalh\"",
+            with: colorGradingCommonMsl
         )
         let presentLibrary = try device.makeLibrary(
             source: presentMsl + "\n" + headroomLimiterTestMslSuffix(),
@@ -553,6 +565,10 @@ private final class GpuHarness {
         self.actualNativeWorldUiPipeline = try device.makeRenderPipelineState(
             descriptor: actualNativeWorldUiDescriptor
         )
+        actualNativeWorldUiDescriptor.fragmentFunction = presentLibrary.makeFunction(
+            name: "metallum_actual_native_graded_world_ui_fs"
+        )
+        self.actualGradedWorldUiPipeline = try device.makeRenderPipelineState(descriptor: actualNativeWorldUiDescriptor)
         let actualUiOnlyDescriptor = MTLRenderPipelineDescriptor()
         actualUiOnlyDescriptor.label = "Metallum actual-HDR UI-only validation"
         actualUiOnlyDescriptor.vertexFunction = presentVertex
@@ -1356,7 +1372,8 @@ private final class GpuHarness {
         scene: MTLTexture,
         bloom: MTLTexture,
         state: HdrAdaptiveState,
-        headroom: Float
+        headroom: Float,
+        grading: (words: [UInt32], lut: MTLTexture)? = nil
     ) throws -> (world: MTLTexture, uiSeed: MTLTexture) {
         let world = try makePrivateRgba16FloatTexture(width: scene.width, height: scene.height)
         let uiSeed = try makeRgba8Texture(
@@ -1392,7 +1409,16 @@ private final class GpuHarness {
             znear: 0,
             zfar: 1
         ))
-        encoder.setRenderPipelineState(actualNativeWorldUiPipeline)
+        if let grading {
+            encoder.setRenderPipelineState(actualGradedWorldUiPipeline)
+            grading.words.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 2) }
+            var autoExposure = SIMD4<UInt32>(Float(0.5).bitPattern, 0, 1, 0)
+            encoder.setFragmentBytes(&autoExposure, length: 16, index: 3)
+            encoder.setFragmentTexture(grading.lut, index: 8)
+            encoder.setFragmentSamplerState(linearSampler, index: 2)
+        } else {
+            encoder.setRenderPipelineState(actualNativeWorldUiPipeline)
+        }
         encoder.setFragmentTexture(scene, index: 0)
         encoder.setFragmentTexture(bloom, index: 1)
         encoder.setFragmentSamplerState(nearestSampler, index: 0)
@@ -2268,7 +2294,7 @@ private final class ValueValidation {
         try validateImmediateHeadroomDropCap()
         try validateFrameRateIndependentSmoothing()
         try validateNativeBackdropAndPresentAbi()
-        try require(passCount == 49, "HDR validation check count changed unexpectedly: \(passCount), expected 49")
+        try require(passCount == 50, "HDR validation check count changed unexpectedly: \(passCount), expected 50")
         print("HDR GPU value validation passed (\(passCount) checks)")
     }
 
@@ -2403,6 +2429,20 @@ private final class ValueValidation {
             currentHeadroom: 1.2,
             valid: 1
         )
+        let sdrWorld = try gpu.renderActualWorld(
+            scene: scene,
+            bloom: boundedBloom,
+            state: unitExposureState,
+            headroom: 1.0,
+            legacyReconstructionStrength: 0.0
+        )
+        let sdrPixel = try gpu.readRgba16Float(texture: sdrWorld)
+        try require(
+            abs(sdrPixel.x - 1.0) < 0.001
+                && abs(sdrPixel.y - 0.6) < 0.001
+                && abs(sdrPixel.z - 0.2) < 0.001,
+            "Actual HDR without display headroom lost highlight color: \(rgbaDescription(sdrPixel))"
+        )
         let boundedWorld = try gpu.renderActualWorld(
             scene: boundedBase,
             bloom: boundedBloom,
@@ -2501,6 +2541,7 @@ private final class ValueValidation {
             state: exposureState,
             headroom: 4.0
         )
+        try validateNativeGrading(state: exposureState, bloom: seedBloom)
         let separatedWorld = try gpu.readRgba16Float(texture: separated.world)
         let separatedSeed = gpu.readRgba8(texture: separated.uiSeed)
         let separatedSeedLinear = SIMD3<Float>(
@@ -2533,6 +2574,61 @@ private final class ValueValidation {
             extracted.w,
             max(outputOff.x, max(outputOff.y, outputOff.z))
         ))
+    }
+
+    private func validateNativeGrading(state: HdrAdaptiveState, bloom: MTLTexture) throws {
+        let scene = try gpu.makeRgba16FloatTexture(width: 4, height: 2, pixels: [
+            .init(0.5,0.2,0.1,1), .init(0,0,0,1), .init(1,1,1,1), .init(2,1,0.5,1),
+            .init(0.1,0.6,1,1), .init(0.01,0,0.001,1), .init(6,3,1,1), .init(64,4,2,1)
+        ])
+        let d = MTLTextureDescriptor()
+        d.textureType = .type3D
+        d.pixelFormat = .rgba8Unorm
+        d.width = 2
+        d.height = 2
+        d.depth = 2
+        d.storageMode = .shared
+        d.usage = .shaderRead
+        guard let lut = gpu.device.makeTexture(descriptor: d) else {
+            throw ValidationFailure.message("No grading LUT")
+        }
+        Array(repeating: SIMD4<UInt8>(48,192,64,255), count: 8).withUnsafeBytes {
+            lut.replace(region: MTLRegionMake3D(0,0,0,2,2,2), mipmapLevel: 0, slice: 0,
+                        withBytes: $0.baseAddress!, bytesPerRow: 8, bytesPerImage: 16)
+        }
+        func render(_ words: [UInt32], _ headroom: Float) throws -> ([SIMD4<Float>], [UInt8]) {
+            let pair = try gpu.renderActualNativeWorldUi(scene: scene, bloom: bloom, state: state,
+                                                        headroom: headroom, grading: (words, lut))
+            return (try gpu.readRgba16FloatPixels(texture: pair.world), try gpu.readRgba8Bytes(texture: pair.uiSeed))
+        }
+        // ColorGradingUniforms, including an inactive but bound non-identity LUT.
+        let one = Float(1).bitPattern
+        var neutral = [UInt32](repeating: 0, count: 24)
+        for i in [6,7,12,20,21,22] { neutral[i] = one }
+        neutral[13] = Float(2).bitPattern
+        let changes: [(String, Int, UInt32)] = [
+            ("neutral",0,0), ("tonemap",0,3), ("EV",1,one), ("auto EV",2,1),
+            ("contrast",6,Float(1.5).bitPattern), ("saturation",7,0), ("vibrance",8,one),
+            ("temperature",9,one), ("tint",10,one), ("vignette",11,one), ("LUT",19,one)
+        ]
+        for headroom in [1, 1.1, 4] as [Float] {
+            let base = try render(neutral, headroom)
+            for (label, slot, value) in changes where label == "neutral" || headroom == 4 {
+                var words = neutral
+                words[slot] = value
+                let actual = try (label == "neutral" ? base : render(words, headroom))
+                // One ULP rules out the exact shortcut. The full shader treats
+                // deviations up to 1e-4 as neutral in both of these controls.
+                words[slot == 6 ? 7 : 6] = Float(1).nextUp.bitPattern
+                let full = try render(words, headroom)
+                try require(actual.0 == full.0 && actual.1 == full.1, "Native grading \(label) HDR/UI mismatch at \(headroom)")
+                if label != "neutral" {
+                    try require(actual.0 != base.0 && actual.1 != base.1, "Native grading ignored \(label)")
+                }
+            }
+        }
+        passCount += 1
+        print("PASS native grading matches full FP16 and seeded RGBA8 for neutral and 10 single-control changes")
     }
 
     private func validateActualExposureStability() throws {
@@ -2837,8 +2933,9 @@ private final class ValueValidation {
 
     private func validateSdrOutputTransferContracts() throws {
         let aux = try auxiliaries()
+        let highlight = SIMD3<Float>(2.0, 2.16015625, 2.37109375)
         let sceneLinear = try gpu.makeRgba16FloatTexture(
-            value: SIMD4<Float>(srgbToLinear(0.5), 0.5, 1.5, 1)
+            value: SIMD4<Float>(highlight.x, highlight.y, highlight.z, 1)
         )
         let linearValue = try gpu.renderPresent(
             finalFrame: sceneLinear,
@@ -2854,12 +2951,12 @@ private final class ValueValidation {
                 sceneAvailable: false
             )
         )
-        try require(abs(linearValue.x - 0.5) < 0.004,
-                    "Linear FP16 SDR red expected 0.5 sRGB, got \(rgbaDescription(linearValue))")
-        try require(abs(linearValue.y - linearToSrgb(0.5)) < 0.004,
-                    "Linear FP16 SDR green was not sRGB encoded: \(rgbaDescription(linearValue))")
-        try require(abs(linearValue.z - 1.0) < 0.004,
-                    "Linear FP16 SDR highlight was not clamped: \(rgbaDescription(linearValue))")
+        try require(
+            abs(linearValue.x - linearToSrgb(highlight.x / highlight.z)) < 0.004
+                && abs(linearValue.y - linearToSrgb(highlight.y / highlight.z)) < 0.004
+                && abs(linearValue.z - 1.0) < 0.004,
+            "Linear FP16 SDR highlight lost its color: \(rgbaDescription(linearValue))"
+        )
 
         let extendedSrgb = try gpu.makeRgba16FloatTexture(
             value: SIMD4<Float>(0.5, 1.5, 0.25, 1)
@@ -3356,13 +3453,13 @@ private final class ValueValidation {
         try require(
             largestError <= 0.002,
             String(
-                format: "Combined tiled Gaussian diverged from the two-pass FP16 reference: max error %.8f",
+                format: "Combined tiled bloom diverged from the two-pass FP16 reference: max error %.8f",
                 largestError
             )
         )
         passCount += 1
         print(String(
-            format: "PASS combined tiled Gaussian matches two-pass RGBA FP16 reference across edge and tile boundaries: %.6f",
+            format: "PASS combined tiled bloom matches two-pass RGBA FP16 reference across edge and tile boundaries: %.6f",
             largestError
         ))
     }
@@ -3864,10 +3961,8 @@ private final class ValueValidation {
         let spatialHdr = try gpu.makeRgba16FloatTexture(
             value: SIMD4<Float>(1.5, 1.25, 1.0, 1)
         )
-        // The MetalFX HDR seed clamps to SDR white in the GUI target. The
-        // fast path must reconstruct that exact quantized seed before adding
-        // the HDR delta, otherwise untouched pixels acquire a seam.
-        let seededUi = try gpu.makeRgba8Texture(bytes: SIMD4<UInt8>(255, 255, 255, 0))
+        // Use the same quantized SDR appearance as the MetalFX UI target.
+        let seededUi = try gpu.makeRgba8Texture(bytes: SIMD4<UInt8>(255, 235, 213, 0))
         let untouched = try gpu.renderSpatialPresent(
             uiFrame: seededUi,
             spatialHdrFrame: spatialHdr,
@@ -3915,16 +4010,18 @@ private final class ValueValidation {
             "Spatial precompose did not preserve partial alpha coverage: \(rgbaDescription(halfCovered))"
         )
 
-        let vignetteUi = try gpu.makeRgba8Texture(bytes: SIMD4<UInt8>(128, 128, 128, 0))
+        // Apply the same linear transmission to each channel of the SDR seed.
+        let vignetteUi = try gpu.makeRgba8Texture(bytes: SIMD4<UInt8>(128, 117, 106, 0))
         let vignette = try gpu.renderSpatialPresent(
             uiFrame: vignetteUi,
             spatialHdrFrame: spatialHdr,
             sourceEncoding: 2,
             currentHeadroom: 4
         )
-        let expectedVignetteRed = halfBase * 1.5
         try require(
-            abs(vignette.x - expectedVignetteRed) < 0.003,
+            abs(vignette.x - halfBase * 1.5) < 0.004
+                && abs(vignette.y - halfBase * 1.25) < 0.004
+                && abs(vignette.z - halfBase) < 0.004,
             "Spatial precompose vignette transmission is incorrect: \(rgbaDescription(vignette))"
         )
 
@@ -3960,7 +4057,7 @@ private final class ValueValidation {
         let overshootHdr = try gpu.makeRgba16FloatTexture(
             value: SIMD4<Float>(5.0, 3.0, 1.0, 1)
         )
-        let overshootUi = try gpu.makeRgba8Texture(bytes: SIMD4<UInt8>(255, 255, 255, 0))
+        let overshootUi = try gpu.makeRgba8Texture(bytes: SIMD4<UInt8>(255, 203, 124, 0))
         let limitedOvershoot = try gpu.renderSpatialPresent(
             uiFrame: overshootUi,
             spatialHdrFrame: overshootHdr,
@@ -3969,8 +4066,8 @@ private final class ValueValidation {
         )
         try require(
             abs(limitedOvershoot.x - 4.0) < 0.01
-                && abs(limitedOvershoot.y - 2.5) < 0.01
-                && abs(limitedOvershoot.z - 1.0) < 0.01,
+                && abs(limitedOvershoot.y - 2.4) < 0.01
+                && abs(limitedOvershoot.z - 0.8) < 0.01,
             "Spatial early-out changed hue while limiting MetalFX overshoot: \(rgbaDescription(limitedOvershoot))"
         )
         passCount += 1
@@ -4449,7 +4546,7 @@ private final class ValueValidation {
         }
         guard
             let initSymbol = dlsym(handle, "metallum_init_pipelines"),
-            let setFrameStateSymbol = dlsym(handle, "metallum_set_frame_state_v3"),
+            let setFrameStateSymbol = dlsym(handle, "metallum_set_frame_state_v4"),
             let generationContractSymbol = dlsym(
                 handle,
                 "metallum_renderer_generation_native_contract_v1"
@@ -4685,7 +4782,7 @@ private final class ValueValidation {
         let linearSource = try gpu.makeRgba16FloatTexture(
             width: 16,
             height: 16,
-            value: SIMD4<Float>(0.5, 1, 0, 1)
+            value: SIMD4<Float>(2.0, 2.16015625, 2.37109375, 1)
         )
         let linearDestination = try gpu.makeRgba8Texture(
             width: 16,
@@ -4717,10 +4814,10 @@ private final class ValueValidation {
         linearCommandBuffer.waitUntilCompleted()
         try require(linearCommandBuffer.status == .completed, "Linear backdrop GPU command failed")
         let linearPixel = gpu.readRgba8(texture: linearDestination)
-        try require(abs(Int(linearPixel.x) - 188) <= 1 && linearPixel.y == 255 && linearPixel.z == 0 && linearPixel.w == 0,
+        try require(linearPixel == SIMD4<UInt8>(237, 245, 255, 0),
                     "Linear backdrop mismatch: \(linearPixel)")
         passCount += 1
-        print("PASS native seeded UI backdrop encodes linear RGB to SDR sRGB")
+        print("PASS native seeded UI backdrop encodes linear highlights with hue preservation")
 
         let fenceProducerValues = [
             SIMD4<Float>(0.0625, 0.25, 0.75, 1),

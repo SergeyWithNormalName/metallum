@@ -9,9 +9,29 @@ import java.lang.foreign.MemorySegment;
 @Environment(EnvType.CLIENT)
 public final class MTLRenderCommandEncoder extends MTLCommandEncoder {
 
+    private final Runnable signedMetalLabBeforeDraw;
+    private final Runnable signedMetalLabBeforeClear;
+
     MTLRenderCommandEncoder(final MemorySegment handle) {
-        super(handle);
+        this(handle, null, null);
     }
+
+    private MTLRenderCommandEncoder(MemorySegment handle, Runnable beforeDraw, Runnable beforeClear) {
+        super(handle);
+        this.signedMetalLabBeforeDraw = beforeDraw;
+        this.signedMetalLabBeforeClear = beforeClear;
+    }
+
+    public static MTLRenderCommandEncoder signedMetalLab(MemorySegment handle, Runnable beforeDraw, Runnable beforeClear) {
+        return new MTLRenderCommandEncoder(handle, java.util.Objects.requireNonNull(beforeDraw),
+                java.util.Objects.requireNonNull(beforeClear));
+    }
+
+    public boolean hasSignedMetalLabAttachments() { return signedMetalLabBeforeDraw != null; }
+    public static MTLRenderCommandEncoder sparseMiss(MemorySegment handle) {
+        return new MTLRenderCommandEncoder(handle);
+    }
+    private void beforeDraw() { if (signedMetalLabBeforeDraw != null) signedMetalLabBeforeDraw.run(); }
 
     public boolean encodePreparedHdrUiBackdrop(
             final MTLCommandBuffer commandBuffer,
@@ -20,6 +40,10 @@ public final class MTLRenderCommandEncoder extends MTLCommandEncoder {
             final MTLPixelFormat depthFormat,
             final MTLPixelFormat stencilFormat
     ) {
+        if (signedMetalLabBeforeClear != null) {
+            signedMetalLabBeforeClear.run();
+            throw new IllegalStateException("prepared UI helper PSO is incompatible with signed metal lab attachments");
+        }
         return MetalNativeBridge.MTLRenderCommandEncoder_encodePreparedHdrUiBackdrop(
                 commandBuffer.handle(),
                 handle(),
@@ -70,6 +94,10 @@ public final class MTLRenderCommandEncoder extends MTLCommandEncoder {
         MetalNativeBridge.MTLRenderCommandEncoder_setTexture(handle(), texture, index, stageMask);
     }
 
+    public void setSampler(final MemorySegment sampler, final long index, final int stageMask) {
+        MetalNativeBridge.MTLRenderCommandEncoder_setSampler(handle(), sampler, index, stageMask);
+    }
+
     public void setTextureAndSampler(final MemorySegment texture, final MemorySegment sampler, final long index, final int stageMask) {
         MetalNativeBridge.MTLRenderCommandEncoder_setTextureAndSampler(handle(), texture, sampler, index, stageMask);
     }
@@ -97,8 +125,16 @@ public final class MTLRenderCommandEncoder extends MTLCommandEncoder {
             final float clearColorBlue,
             final float clearColorAlpha,
             final boolean clearDepthEnabled,
-            final double clearDepth
+            final double clearDepth,
+            final int x,
+            final int y,
+            final int width,
+            final int height
     ) {
+        if (signedMetalLabBeforeClear != null) {
+            signedMetalLabBeforeClear.run();
+            throw new IllegalStateException("clear helper PSO requires reopening without signed metal lab attachments");
+        }
         MetalNativeBridge.MTLRenderCommandEncoder_clearDraw(
                 handle(),
                 colorTexture,
@@ -111,27 +147,36 @@ public final class MTLRenderCommandEncoder extends MTLCommandEncoder {
                 clearColorBlue,
                 clearColorAlpha,
                 clearDepthEnabled ? 1 : 0,
-                clearDepth
+                clearDepth,
+                x,
+                y,
+                width,
+                height
         );
     }
 
     public void drawPrimitives(final MTLPrimitiveType primitiveType, final int firstVertex, final int vertexCount, final int instanceCount, final int baseInstance) {
+        beforeDraw();
         MetalNativeBridge.MTLRenderCommandEncoder_drawPrimitives(handle(), primitiveType.value, firstVertex, vertexCount, instanceCount, baseInstance);
     }
 
     public void drawIndexedPrimitives(final MTLPrimitiveType primitiveType, final int indexCount, final MTLIndexType indexType, final MemorySegment indexBuffer, final long offset, final int instanceCount, final int baseVertex, final int baseInstance) {
+        beforeDraw();
         MetalNativeBridge.MTLRenderCommandEncoder_drawIndexedPrimitives(handle(), primitiveType.value, indexCount, indexType.value, indexBuffer, offset, instanceCount, baseVertex, baseInstance);
     }
 
     public void drawIndexedPrimitivesIndirect(final MTLPrimitiveType primitiveType, final MTLIndexType indexType, final MemorySegment indexBuffer, final MemorySegment indirectBuffer, final long indirectBufferOffset, final int drawCount, final long stride) {
+        beforeDraw();
         MetalNativeBridge.MTLRenderCommandEncoder_drawIndexedPrimitivesIndirect(handle(), primitiveType.value, indexType.value, indexBuffer, indirectBuffer, indirectBufferOffset, drawCount, stride);
     }
 
     public void drawPrimitivesIndirect(final MTLPrimitiveType primitiveType, final MemorySegment indirectBuffer, final long indirectBufferOffset, final int drawCount, final long stride) {
+        beforeDraw();
         MetalNativeBridge.MTLRenderCommandEncoder_drawPrimitivesIndirect(handle(), primitiveType.value, indirectBuffer, indirectBufferOffset, drawCount, stride);
     }
 
     public void drawIndexedPrimitivesTriangleFan(final MemorySegment indexBuffer, final MemorySegment fanIndexBuffer, final long fanIndexBufferOffset, final long indexType, final long offset, final int indexCount, final int baseVertex, final int instanceCount, final int baseInstance) {
+        beforeDraw();
         MetalNativeBridge.MTLRenderCommandEncoder_drawIndexedPrimitivesTriangleFan(handle(), indexBuffer, fanIndexBuffer, fanIndexBufferOffset, indexType, offset, indexCount, baseVertex, instanceCount, baseInstance);
     }
 

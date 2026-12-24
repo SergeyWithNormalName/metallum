@@ -9,6 +9,9 @@ public record FrameInterpolationRuntimeStatus(
         long sessionId,
         long presentedGeneratedCount
 ) {
+    /** runtimeStatusPacked() has a 16-bit status prefix and a saturating 48-bit shown-G count. */
+    public static final long MAX_PACKED_PRESENTED_GENERATED_COUNT = 0x0000_FFFF_FFFF_FFFFL;
+
     public enum State {
         DISABLED,
         WARMING,
@@ -21,6 +24,8 @@ public record FrameInterpolationRuntimeStatus(
         USER_DISABLED,
         AWAITING_PRODUCTION_SOURCE,
         MEASURING_ON_GLASS,
+        WAITING_FOR_FIXED_DISPLAY_CADENCE,
+        WAITING_FOR_STEADY_SOURCE_CADENCE,
         FRAME_INTERPOLATION_UNSUPPORTED,
         TEMPORAL_UNSUPPORTED,
         NATIVE_PROFILE_UNVALIDATED,
@@ -31,8 +36,16 @@ public record FrameInterpolationRuntimeStatus(
         ON_GLASS_TIMESTAMP,
         WARMUP_TIMEOUT,
         COORDINATOR_NOT_INSTALLED,
+        ADAPTIVE_POLICY_REAL_ONLY,
         NATIVE_FACTORY_UNAVAILABLE,
-        NATIVE_STATUS_INVALID
+        NATIVE_STATUS_INVALID,
+        MANUAL_SOURCE_BUDGET,
+        MANUAL_RETRY_PENDING,
+        QUEUE_PRESSURE;
+
+        boolean isIntentionalCadenceWait() {
+            return this == WAITING_FOR_FIXED_DISPLAY_CADENCE || this == WAITING_FOR_STEADY_SOURCE_CADENCE;
+        }
     }
 
     public FrameInterpolationRuntimeStatus {
@@ -64,12 +77,32 @@ public record FrameInterpolationRuntimeStatus(
                         sessionId,
                         presentedGeneratedCount
                 );
+                case 2 -> new FrameInterpolationRuntimeStatus(
+                        State.WARMING,
+                        Reason.ON_GLASS_CADENCE,
+                        sessionId,
+                        presentedGeneratedCount
+                );
                 case 5 -> new FrameInterpolationRuntimeStatus(
                         State.WARMING,
                         Reason.AWAITING_PRODUCTION_SOURCE,
                         sessionId,
                         presentedGeneratedCount
                 );
+                case 6 -> new FrameInterpolationRuntimeStatus(
+                        State.WARMING,
+                        Reason.WAITING_FOR_FIXED_DISPLAY_CADENCE,
+                        sessionId,
+                        presentedGeneratedCount
+                );
+                case 7 -> new FrameInterpolationRuntimeStatus(
+                        State.WARMING,
+                        Reason.WAITING_FOR_STEADY_SOURCE_CADENCE,
+                        sessionId,
+                        presentedGeneratedCount
+                );
+                case 8 -> new FrameInterpolationRuntimeStatus(
+                        State.WARMING, Reason.QUEUE_PRESSURE, sessionId, presentedGeneratedCount);
                 default -> unavailable(
                         Reason.NATIVE_STATUS_INVALID, sessionId, presentedGeneratedCount
                 );
@@ -132,6 +165,7 @@ public record FrameInterpolationRuntimeStatus(
     ) {
         if (reason == Reason.NONE || reason == Reason.USER_DISABLED
                 || reason == Reason.AWAITING_PRODUCTION_SOURCE
+                || reason.isIntentionalCadenceWait()
                 || reason == Reason.MEASURING_ON_GLASS) {
             throw new IllegalArgumentException("Unavailable FI requires an unavailable reason");
         }
@@ -146,23 +180,23 @@ public record FrameInterpolationRuntimeStatus(
     /**
      * Bounds FI probation without confusing CPU/GPU completion with proof of
      * a healthy display cadence. ACTIVE still comes exclusively from native
-     * presented-time observations; this watchdog only prevents an endless
-     * WARMING state when no comparable on-glass pairs ever arrive.
+     * presented-time observations; the watchdog only ends a WARMING attempt
+     * after eight active seconds without a newly presented generated frame.
      */
     public static boolean warmupBudgetExhausted(
             final State state,
             final Reason reason,
-            final long accumulatedActiveNanos,
+            final long activeNoProgressNanos,
             final long budgetNanos
     ) {
         Objects.requireNonNull(state, "state");
         Objects.requireNonNull(reason, "reason");
-        if (accumulatedActiveNanos < 0L || budgetNanos <= 0L) {
+        if (activeNoProgressNanos < 0L || budgetNanos <= 0L) {
             throw new IllegalArgumentException("FI warm-up budget must be positive and monotonic");
         }
         return state == State.WARMING
                 && reason == Reason.MEASURING_ON_GLASS
-                && accumulatedActiveNanos >= budgetNanos;
+                && activeNoProgressNanos >= budgetNanos;
     }
 
     /**

@@ -6,12 +6,16 @@ import com.metallum.client.lighting.SunShadowCache;
 import com.metallum.client.lighting.SunShadowFrame;
 import com.metallum.client.lighting.SunShadowStabilizer;
 import com.metallum.client.lighting.reflection.VertexReflectionExperiment;
+import com.metallum.client.lighting.reflection.geometry.GeometryWaterSpriteBounds;
+import com.metallum.client.lighting.reflection.WaterReflectionConfig;
 import com.metallum.client.lighting.shader.EnvironmentShadowBindingAbi;
 import com.metallum.client.metal.render.mtl.MTLRenderCommandEncoder;
 import com.metallum.client.metal.render.mtl.MTLCompareFunction;
 import com.metallum.client.renderer.SunShadowLayout;
+import com.metallum.client.renderer.style.StyleContextBlender;
 import com.metallum.client.renderer.style.VisualStyleRuntime;
 import com.metallum.client.renderer.temporal.FrameState;
+import com.metallum.client.renderer.temporal.FrameStatePacketRing;
 import com.metallum.client.voxel.VoxelUploadBatch;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.buffers.GpuBuffer;
@@ -29,7 +33,7 @@ import java.util.Objects;
 import java.util.OptionalDouble;
 
 /** Owns one Advanced generation's cached terrain and per-frame dynamic L6 cascades. */
-final class SunShadowGpuResources implements AutoCloseable {
+public final class SunShadowGpuResources implements AutoCloseable {
     static final int PRODUCTION_PASS_COUNT = 3;
     static final int MAX_ENCODERS_PER_CASCADE = 3;
     static final int RESIDENT_PSO_COUNT = 2;
@@ -46,6 +50,7 @@ final class SunShadowGpuResources implements AutoCloseable {
     private SunShadowFrame frame;
     private double materialTimeSeconds;
     private float materialRainWetness;
+    private float cachedPlantSway;
     private SunShadowCache.Decision cacheDecision;
     private long renderedSubmitIndex = Long.MIN_VALUE;
     private boolean closed;
@@ -80,7 +85,12 @@ final class SunShadowGpuResources implements AutoCloseable {
         this.projectionBuffer = projectionBuffer;
         this.comparisonSampler = comparisonSampler;
         this.godRayComparisonSampler = godRayComparisonSampler;
-        this.stabilizer = new SunShadowStabilizer();
+        this.stabilizer = new SunShadowStabilizer(() -> {
+            var client = net.minecraft.client.Minecraft.getInstance();
+            if (client == null || client.options == null) return 0.0;
+            // Standard sprint increases speed by 30%, half of which feeds the FOV.
+            return client.options.fov().get() * (1.0 + 0.15 * client.options.fovEffectScale().get());
+        });
         this.cache = new SunShadowCache(budget.totalBytes());
     }
 
@@ -209,7 +219,7 @@ final class SunShadowGpuResources implements AutoCloseable {
                 frameState,
                 this.stabilizer
         );
-        this.cacheDecision = this.cache.prepare(planned);
+        this.cacheDecision = prepareTerrainShadows(planned);
         SunShadowFrame selected = this.cacheDecision.workingFrame();
         int slot = frameState.inFlightSlot();
         long offset = (long) slot * SunShadowLayout.PARAMS_BYTES;
@@ -241,13 +251,14 @@ final class SunShadowGpuResources implements AutoCloseable {
                 this.budget.receiverDepthBias(),
                 this.budget.receiverNormalBias(),
                 this.budget.pcfRadiusTexels());
-        putVec4(packet, EnvironmentShadowBindingAbi.CASCADE_BLEND_OFFSET,
-                this.budget.blendFraction(),
-                this.budget.blendFraction(),
-                this.budget.blendFraction(),
-                0.0f);
+        EnvironmentShadowBindingAbi.writeCascadeBlend(
+                packet, this.budget, StyleContextBlender.global().underwaterWeight());
         int flags = (planned.needsShadowPass() ? 1 : 0)
                 | (environment.moon() ? 2 : 0)
+                | reflectionScopeFlags()
+                | (com.metallum.client.hdr.HdrSceneState.isRequested()
+                || com.metallum.client.hdr.MetallumMaterialState.requiresFp16Scene()
+                ? EnvironmentShadowBindingAbi.SIGNED_SCENE_COLOR_FLAG : 0)
                 | (environment.profile().ordinal() << 4)
                 | (environment.medium().ordinal() << 8);
         putInt4(packet, EnvironmentShadowBindingAbi.CONTRACT_OFFSET,
@@ -277,14 +288,18 @@ final class SunShadowGpuResources implements AutoCloseable {
                 EnvironmentShadowBindingAbi.MATERIAL_CONTRACT_VERSION,
                 environment.profile().ordinal(),
                 environment.medium().ordinal(),
-                VisualStyleRuntime.activeWater().shaderPolicyId());
-        return encode(environment, frameState, com.metallum.client.lighting.cloud.CloudShadowFrameState.disabled());
+                VisualStyleRuntime.activeWater().enhanced() ? 1 : 0);
+        putWaterSpriteBounds(packet);
+        putStyleUniforms(packet);
+        return encode(environment, frameState, com.metallum.client.lighting.cloud.CloudShadowFrameState.disabled(), 0, false);
     }
 
     SunShadowFrame encode(
             final EnvironmentDescriptor environment,
             final FrameState frameState,
-            final com.metallum.client.lighting.cloud.CloudShadowFrameState cloudShadow
+            final com.metallum.client.lighting.cloud.CloudShadowFrameState cloudShadow,
+            final int cloudStyle,
+            final boolean waterStarAtlasAvailable
     ) {
         ensureOpen();
         Objects.requireNonNull(environment, "environment");
@@ -299,7 +314,7 @@ final class SunShadowGpuResources implements AutoCloseable {
                 frameState,
                 this.stabilizer
         );
-        this.cacheDecision = this.cache.prepare(planned);
+        this.cacheDecision = prepareTerrainShadows(planned);
         SunShadowFrame selected = this.cacheDecision.workingFrame();
         int slot = frameState.inFlightSlot();
         long offset = (long) slot * SunShadowLayout.PARAMS_BYTES;
@@ -331,13 +346,14 @@ final class SunShadowGpuResources implements AutoCloseable {
                 this.budget.receiverDepthBias(),
                 this.budget.receiverNormalBias(),
                 this.budget.pcfRadiusTexels());
-        putVec4(packet, EnvironmentShadowBindingAbi.CASCADE_BLEND_OFFSET,
-                this.budget.blendFraction(),
-                this.budget.blendFraction(),
-                this.budget.blendFraction(),
-                0.0f);
+        EnvironmentShadowBindingAbi.writeCascadeBlend(
+                packet, this.budget, StyleContextBlender.global().underwaterWeight());
         int flags = (planned.needsShadowPass() ? 1 : 0)
                 | (environment.moon() ? 2 : 0)
+                | reflectionScopeFlags()
+                | (com.metallum.client.hdr.HdrSceneState.isRequested()
+                || com.metallum.client.hdr.MetallumMaterialState.requiresFp16Scene()
+                ? EnvironmentShadowBindingAbi.SIGNED_SCENE_COLOR_FLAG : 0)
                 | (environment.profile().ordinal() << 4)
                 | (environment.medium().ordinal() << 8);
         putInt4(packet, EnvironmentShadowBindingAbi.CONTRACT_OFFSET,
@@ -367,7 +383,7 @@ final class SunShadowGpuResources implements AutoCloseable {
                 EnvironmentShadowBindingAbi.MATERIAL_CONTRACT_VERSION,
                 environment.profile().ordinal(),
                 environment.medium().ordinal(),
-                VisualStyleRuntime.activeWater().shaderPolicyId());
+                VisualStyleRuntime.activeWater().enhanced() ? 1 : 0);
         putVec4(packet, EnvironmentShadowBindingAbi.CLOUD_OFFSET_AND_GRID_SIZE_OFFSET,
                 cloudShadow.cloudOffsetX(), cloudShadow.cloudOffsetZ(),
                 cloudShadow.gridWidth(), cloudShadow.gridHeight());
@@ -376,7 +392,7 @@ final class SunShadowGpuResources implements AutoCloseable {
                 cloudShadow.cloudOpacity(), cloudShadow.cloudFogEnd());
         putVec4(packet, EnvironmentShadowBindingAbi.CLOUD_COLOR_AND_REFLECTION_STRENGTH_OFFSET,
                 cloudShadow.cloudRed(), cloudShadow.cloudGreen(), cloudShadow.cloudBlue(),
-                com.metallum.client.lighting.cloud.CloudShadowPolicy.WATER_REFLECTION_STRENGTH);
+                cloudReflectionCaptureStrength(PlanarReflectionConfig.captureMode()));
         int cloudFlags = (cloudShadow.enabled() ? 1 : 0)
                 | (cloudShadow.mode() == com.metallum.client.lighting.cloud.CloudShadowMode.VOLUMETRIC ? 2 : 0)
                 | (cloudShadow.directShadowEnabled() ? 4 : 0)
@@ -384,19 +400,35 @@ final class SunShadowGpuResources implements AutoCloseable {
         putInt4(packet, EnvironmentShadowBindingAbi.CLOUD_CONTRACT_OFFSET,
                 EnvironmentShadowBindingAbi.CLOUD_CONTRACT_VERSION,
                 cloudShadow.mode().id(),
-                (int) cloudShadow.patternGeneration(),
+                cloudStyle,
                 cloudFlags);
+        var waterSky = WaterSkyRadiance.resolve(cloudShadow, environment);
         putVec4(packet, EnvironmentShadowBindingAbi.SKY_REFLECTION_COLOR_AND_HORIZON_STRENGTH_OFFSET,
-                cloudShadow.skyRed(), cloudShadow.skyGreen(), cloudShadow.skyBlue(),
-                cloudShadow.horizonStrength());
+                waterSky.red(), waterSky.green(), waterSky.blue(), cloudShadow.waterHorizonWeight());
         putVec4(packet, EnvironmentShadowBindingAbi.HORIZON_REFLECTION_COLOR_AND_CLOUD_FOG_END_OFFSET,
                 cloudShadow.horizonRed(), cloudShadow.horizonGreen(), cloudShadow.horizonBlue(),
                 cloudShadow.cloudFogEnd());
+        putWaterSpriteBounds(packet);
+        putStyleUniforms(packet);
+        packet.putFloat(EnvironmentShadowBindingAbi.WATER_STAR_SINE_OFFSET, cloudShadow.starSin());
+        packet.putFloat(EnvironmentShadowBindingAbi.WATER_STAR_COSINE_OFFSET, cloudShadow.starCos());
+        packet.putFloat(EnvironmentShadowBindingAbi.WATER_STAR_RADIANCE_OFFSET,
+                waterStarAtlasAvailable ? cloudShadow.starRadiance() : 0.0f);
+        packet.putFloat(EnvironmentShadowBindingAbi.STYLE_WATER_TIMING_EXT_OFFSET + 4,
+                (float) environment.moonPhaseIndex());
+        packet.putFloat(EnvironmentShadowBindingAbi.STYLE_WATER_TIMING_EXT_OFFSET + 8,
+                (float) Math.toRadians(environment.sunPathRotationDeg()));
         this.frame = selected;
         this.renderedSubmitIndex = selected.needsShadowPass()
                 ? Long.MIN_VALUE
                 : selected.submitIndex();
         return selected;
+    }
+
+    static float cloudReflectionCaptureStrength(final PlanarReflectionConfig.CaptureMode captureMode) {
+        return captureMode == PlanarReflectionConfig.CaptureMode.CLOUDS_ONLY
+                ? com.metallum.client.lighting.cloud.CloudShadowPolicy.WATER_REFLECTION_STRENGTH
+                : 0.0f;
     }
 
     SunShadowFrame frameForSubmit(final long submitIndex) {
@@ -424,6 +456,16 @@ final class SunShadowGpuResources implements AutoCloseable {
         ensureOpen();
         return this.cacheDecision != null && this.frame != null && this.frame.submitIndex() == submitIndex
                 ? this.cacheDecision.staticFrame() : null;
+    }
+
+    private SunShadowCache.Decision prepareTerrainShadows(SunShadowFrame planned) {
+        // Apply a style edit immediately, while retaining normal cascade reuse between edits.
+        float strength = VisualStyleRuntime.activeResolvedProfile().plantSwayStrength();
+        if (strength != cachedPlantSway) {
+            cachedPlantSway = strength;
+            cache.invalidate();
+        }
+        return cache.prepare(planned);
     }
 
     boolean requiresStaticRefresh(final long submitIndex) {
@@ -511,10 +553,7 @@ final class SunShadowGpuResources implements AutoCloseable {
         );
         int[] slots = EnvironmentShadowBindingAbi.shadowTextureSlots();
         for (int cascade = 0; cascade < SunShadowLayout.MAX_CASCADES; cascade++) {
-            TextureTarget target = this.workingCascades[Math.min(
-                    cascade, this.workingCascades.length - 1
-            )];
-            MetalGpuTexture depth = (MetalGpuTexture) target.getDepthTexture();
+            MetalGpuTexture depth = cascadeDepth(cascade);
             encoder.setTextureAndSampler(
                     depth.nativeHandle(),
                     this.comparisonSampler.nativeHandle(),
@@ -535,6 +574,58 @@ final class SunShadowGpuResources implements AutoCloseable {
     }
 
     void bindGodRayVisibility(final MTLRenderCommandEncoder encoder, final int inFlightSlot) {
+        bindGodRayVisibility(encoder, inFlightSlot, this.godRayComparisonSampler);
+    }
+
+    void bindCelestialGodRayVisibility(
+            final MTLRenderCommandEncoder encoder,
+            final int inFlightSlot,
+            final boolean depth32FloatFilteringSupported
+    ) {
+        MetalGpuSampler sampler = depth32FloatFilteringSupported
+                ? this.comparisonSampler
+                : this.godRayComparisonSampler;
+        bindGodRayVisibility(encoder, inFlightSlot, sampler);
+    }
+
+    private void bindGodRayVisibility(
+            final MTLRenderCommandEncoder encoder,
+            final int inFlightSlot,
+            final MetalGpuSampler sampler
+    ) {
+        bindGodRayEnvironment(encoder, inFlightSlot, MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+        int[] slots = EnvironmentShadowBindingAbi.shadowTextureSlots();
+        for (int cascade = 0; cascade < SunShadowLayout.MAX_CASCADES; cascade++) {
+            MetalGpuTexture depth = cascadeDepth(cascade);
+            encoder.setTextureAndSampler(
+                    depth.nativeHandle(),
+                    sampler.nativeHandle(),
+                    slots[cascade],
+                    MetalCompiledRenderPipeline.STAGE_FRAGMENT
+            );
+        }
+    }
+
+    MetalGpuTexture cascadeDepth(final int cascade) {
+        return (MetalGpuTexture) this.workingCascades[Math.min(cascade, this.workingCascades.length - 1)]
+                .getDepthTexture();
+    }
+
+    MetalGpuBuffer environmentBuffer() {
+        return this.paramsRing;
+    }
+
+    int environmentOffset(final long submitIndex) {
+        return (int) (submitIndex % FrameStatePacketRing.SLOT_COUNT) * SunShadowLayout.PARAMS_BYTES;
+    }
+
+    MetalGpuSampler comparisonSampler() {
+        return this.comparisonSampler;
+    }
+
+    void bindGodRayEnvironment(
+            final MTLRenderCommandEncoder encoder, final int inFlightSlot, final int stage
+    ) {
         ensureOpen();
         if (this.frame == null || !isReady(this.frame.submitIndex())) {
             throw new IllegalStateException("Sun-shadow bindings are not ready for God-Ray visibility");
@@ -544,21 +635,8 @@ final class SunShadowGpuResources implements AutoCloseable {
                 this.paramsRing.nativeHandle(),
                 paramsOffset,
                 EnvironmentShadowBindingAbi.PARAMS_SLOT,
-                MetalCompiledRenderPipeline.STAGE_FRAGMENT
+                stage
         );
-        int[] slots = EnvironmentShadowBindingAbi.shadowTextureSlots();
-        for (int cascade = 0; cascade < SunShadowLayout.MAX_CASCADES; cascade++) {
-            TextureTarget target = this.workingCascades[Math.min(
-                    cascade, this.workingCascades.length - 1
-            )];
-            MetalGpuTexture depth = (MetalGpuTexture) target.getDepthTexture();
-            encoder.setTextureAndSampler(
-                    depth.nativeHandle(),
-                    this.godRayComparisonSampler.nativeHandle(),
-                    slots[cascade],
-                    MetalCompiledRenderPipeline.STAGE_FRAGMENT
-            );
-        }
     }
 
     @Override
@@ -599,6 +677,13 @@ final class SunShadowGpuResources implements AutoCloseable {
         }
     }
 
+    private static int reflectionScopeFlags() {
+        if (WaterReflectionConfig.isOff()) return 0;
+        return EnvironmentShadowBindingAbi.EXPLICIT_REFLECTION_FLAG
+                | (WaterReflectionConfig.isPersistedAllSurfaces()
+                        ? EnvironmentShadowBindingAbi.SURFACE_REFLECTIONS_FLAG : 0);
+    }
+
     private static void putVec4(
             final ByteBuffer packet,
             final int offset,
@@ -625,5 +710,65 @@ final class SunShadowGpuResources implements AutoCloseable {
         packet.putInt(offset + 4, y);
         packet.putInt(offset + 8, z);
         packet.putInt(offset + 12, w);
+    }
+
+    private static void putWaterSpriteBounds(ByteBuffer packet) {
+        GeometryWaterSpriteBounds.Snapshot bounds = GeometryWaterSpriteBounds.current();
+        GeometryWaterSpriteBounds.Rect still = bounds.waterStillSpriteUv();
+        GeometryWaterSpriteBounds.Rect flow = bounds.waterFlowSpriteUv();
+        putVec4(packet, EnvironmentShadowBindingAbi.WATER_STILL_SPRITE_UV_OFFSET,
+                still.u0(), still.v0(), still.u1(), still.v1());
+        putVec4(packet, EnvironmentShadowBindingAbi.WATER_FLOW_SPRITE_UV_OFFSET,
+                flow.u0(), flow.v0(), flow.u1(), flow.v1());
+    }
+
+    public static void writeStyleUniformsForTest(final ByteBuffer packet) {
+        putStyleUniforms(packet);
+    }
+
+    private static void putStyleUniforms(final ByteBuffer packet) {
+        var profile = VisualStyleRuntime.activeResolvedProfile();
+        var water = profile.water();
+        var blocklightTint = profile.normalizedBlocklightTint();
+        putVec4(packet, EnvironmentShadowBindingAbi.STYLE_WATER_OPTICS_0_OFFSET,
+                water.enhanced() ? 1.0f : 0.0f,
+                water.preservesPreReflectionAppearance() ? 1.0f : 0.0f,
+                water.waveStrength(),
+                water.displacementStrength());
+        putVec4(packet, EnvironmentShadowBindingAbi.STYLE_WATER_OPTICS_1_OFFSET,
+                water.reflectionStrength(),
+                water.refractionStrength(),
+                water.reflectionBodyStrength(),
+                water.causticStrength());
+        putVec4(packet, EnvironmentShadowBindingAbi.STYLE_WATER_OPTICS_2_OFFSET,
+                water.roughness(),
+                water.transmission(),
+                water.opticalDepth(),
+                water.shoreOpticsWeight());
+        putVec4(packet, EnvironmentShadowBindingAbi.STYLE_WATER_ABSORPTION_OFFSET,
+                water.absorption().red(),
+                water.absorption().green(),
+                water.absorption().blue(),
+                water.waterInscatterWeight());
+        putVec4(packet, EnvironmentShadowBindingAbi.STYLE_LIGHTING_AND_SSS_OFFSET,
+                profile.giDiffuseStrength(),
+                com.metallum.client.material.labpbr.ThinSssConfig.runtimeStrength(),
+                profile.thinSssStrength(),
+                0.0f);
+        putVec4(packet, EnvironmentShadowBindingAbi.STYLE_BLOCKLIGHT_AND_GI_OFFSET,
+                blocklightTint.red(),
+                blocklightTint.green(),
+                blocklightTint.blue(),
+                profile.blocklightIntensity());
+        putVec4(packet, EnvironmentShadowBindingAbi.STYLE_SURFACE_AND_WAVE_OFFSET,
+                profile.giBounceSaturation(),
+                profile.emissiveStrength(),
+                profile.rainWetnessStrength(),
+                water.waveScale());
+        putVec4(packet, EnvironmentShadowBindingAbi.STYLE_WATER_TIMING_EXT_OFFSET,
+                water.waveSpeed(),
+                0.0f,
+                0.0f,
+                water.skyReflectionStrength());
     }
 }

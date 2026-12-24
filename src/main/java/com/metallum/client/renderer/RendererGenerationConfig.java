@@ -182,14 +182,12 @@ public record RendererGenerationConfig(
             reasons.add(RejectionReason.UPSCALER_UNAVAILABLE);
         }
         if (requestedFeatures.contains(RendererFeatureMask.TEMPORAL_UPSCALING)
-                && (!capabilities.supports(MetalCapabilities.Feature.METALFX_TEMPORAL)
-                || !capabilities.temporalProfile().diagnosticsSupported())) {
+                && !capabilities.canAttemptTemporalWorkspace()) {
             resolvedFeatures = resolvedFeatures.withoutTemporalUpscaling();
             reasons.add(RejectionReason.UPSCALER_UNAVAILABLE);
         }
         if (requestedFeatures.contains(RendererFeatureMask.TEMPORAL_WARM_STANDBY)
-                && (!capabilities.supports(MetalCapabilities.Feature.METALFX_TEMPORAL)
-                || !capabilities.temporalProfile().diagnosticsSupported())) {
+                && !capabilities.canAttemptTemporalWorkspace()) {
             resolvedFeatures = resolvedFeatures.withoutTemporalWarmStandby();
             reasons.add(RejectionReason.UPSCALER_UNAVAILABLE);
         }

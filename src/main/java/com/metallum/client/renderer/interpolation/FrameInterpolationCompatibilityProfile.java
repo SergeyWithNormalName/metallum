@@ -6,11 +6,11 @@ import com.metallum.client.renderer.RendererConfig;
 
 import java.util.Objects;
 
-/** Pure admission for FI Auto's non-persistent, known-bounded upstream profile. */
+/** Pure admission for the legacy FI compatibility profile. */
 public final class FrameInterpolationCompatibilityProfile {
     public static final TemporalScalingMode TEMPORAL_MODE = TemporalScalingMode.ULTRA_PERFORMANCE;
     /** Bounded probation profile; runtime presentedTime evidence decides whether it stays active. */
-    public static final int SOURCE_FRAME_LIMIT = 30;
+    public static final int SOURCE_FRAME_LIMIT = 0;
 
     public enum Reason {
         ACTIVE,
@@ -45,7 +45,18 @@ public final class FrameInterpolationCompatibilityProfile {
     public static Decision evaluate(
             final RendererConfig config,
             final MetalCapabilities capabilities,
-            final boolean displaySyncEnabled
+            final boolean displaySyncEnabled,
+            final int displayRefreshHz
+    ) {
+        return evaluate(config, capabilities, displaySyncEnabled, displayRefreshHz, 70);
+    }
+
+    public static Decision evaluate(
+            final RendererConfig config,
+            final MetalCapabilities capabilities,
+            final boolean displaySyncEnabled,
+            final int displayRefreshHz,
+            final int minimumDisplayRefreshHz
     ) {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(capabilities, "capabilities");
@@ -55,24 +66,33 @@ public final class FrameInterpolationCompatibilityProfile {
         if (!capabilities.supports(MetalCapabilities.Feature.METALFX_FRAME_INTERPOLATION)) {
             return new Decision(false, Reason.FRAME_INTERPOLATION_UNSUPPORTED);
         }
-        if (!capabilities.supports(MetalCapabilities.Feature.METALFX_TEMPORAL)
-                || !capabilities.temporalProfile().diagnosticsSupported()) {
+        if (!capabilities.canAttemptTemporalWorkspace()) {
             return new Decision(false, Reason.TEMPORAL_UNSUPPORTED);
         }
-        if (!capabilities.frameInterpolationProfile().nativeProfileValidated()) {
+        if (!capabilities.canAttemptFixedTemporalFrameInterpolation()) {
             return new Decision(false, Reason.NATIVE_PROFILE_UNVALIDATED);
         }
         if (!displaySyncEnabled) {
             return new Decision(false, Reason.DISPLAY_SYNC_DISABLED);
         }
-        MetalCapabilities.DisplayCapabilities display = capabilities.displayCapabilities();
-        if (!display.refreshKnown() || display.maximumFramesPerSecond() < 60) {
+        if (displayRefreshHz < minimumDisplayRefreshHz) {
             return new Decision(false, Reason.DISPLAY_REFRESH_UNSUPPORTED);
         }
         return new Decision(true, Reason.ACTIVE);
     }
 
-    public static int applySourceLimit(final int ordinaryLimit, final boolean profileActive) {
-        return profileActive ? Math.min(Math.max(ordinaryLimit, 1), SOURCE_FRAME_LIMIT) : ordinaryLimit;
+    public static int applySourceLimit(final int ordinaryLimit, final boolean adaptiveSourceLimitActive) {
+        // This is a read-side override only. The Options value is never changed,
+        // so disabling FI or failing its bounded probation restores the exact
+        // limit selected by the user on the next tracker query.
+        // Adaptive FI observes and follows the configured source cadence; it
+        // must never change the user's source cap as a side effect.
+        return ordinaryLimit;
+    }
+
+    /** Applies a temporary profile-owned source ceiling without changing the saved game option. */
+    public static int applySourceLimit(final int ordinaryLimit, final int profileSourceLimitHz) {
+        if (profileSourceLimitHz <= 0) return ordinaryLimit;
+        return ordinaryLimit > 0 ? Math.min(ordinaryLimit, profileSourceLimitHz) : profileSourceLimitHz;
     }
 }

@@ -1,5 +1,6 @@
 package com.metallum.client.lighting;
 
+import com.metallum.client.lighting.shader.AdvancedDirectLightingShaderTests;
 import com.metallum.client.lighting.shader.VoxelShadowBindingAbi;
 import com.metallum.client.renderer.LightingPreset;
 import com.metallum.client.renderer.LocalVoxelShadowAtlasLayout;
@@ -51,6 +52,7 @@ public final class VoxelShadowContractTests {
         testPresetCapsAndAccounting();
         testExactBindingAbi();
         testProxySelectionAndLifecycle();
+        testRabbitSilhouetteAtActiveProxyCapacity();
         testPreFixEntityShadowFailures();
         testEntityShadowFilterSemantics();
         testShaderReceiverProxyScoping();
@@ -79,9 +81,11 @@ public final class VoxelShadowContractTests {
         testStaticDynamicDistanceParity();
         testVariableAtlasCubePages();
         testRelevantGeometrySurvivesClipmapScroll();
+        testScrollOnlyShadowTransition();
         testStableCubeLevelSelection();
         testDynamicCubeFallsBackToCompleteCoarserLevel();
         testCachedCubeReceiverSurfaceRecognition();
+        testCachedCubeLedge();
         testCachedCubeOverflowLayerTracksLatestHit();
         testCompactedEmitterDoesNotShadowItself();
         testLongDiagonalCoarsensBeforeStepCap();
@@ -124,7 +128,7 @@ public final class VoxelShadowContractTests {
                         && LocalVoxelShadowLayout.CACHE_LAYER_COUNT == 4
                         && LocalVoxelShadowLayout.CACHE_HIT_STRIDE_BYTES == 8,
                 "L6 compile or upload caps changed");
-        require(balanced.paramsRingBytes() == 768L && balanced.proxyRingBytes() == 52_224L
+        require(balanced.paramsRingBytes() == 768L && balanced.proxyRingBytes() == 52_992L
                         && balanced.shadowReferenceRingBytes() == 196_608L
                         && balanced.visibilityCacheBytes() == 67_108_864L
                         && balanced.dynamicShadows().heroSlots() == 2
@@ -133,7 +137,7 @@ public final class VoxelShadowContractTests {
                         && balanced.dynamicShadows().pageBytes() == 196_608L
                         && balanced.dynamicShadows().atlasBytes() == 1_179_648L
                         && balanced.totalVisibilityAtlasBytes() == 68_288_512L
-                        && balanced.totalDedicatedBytes() == 68_538_112L
+                        && balanced.totalDedicatedBytes() == 68_538_880L
                         && performance.visibilityCacheBytes() == 33_554_432L
                         && performance.dynamicShadows().heroSlots() == 1
                         && performance.dynamicShadows().pageEdge() == 16
@@ -894,6 +898,47 @@ public final class VoxelShadowContractTests {
         mirror.reset();
     }
 
+    private static void testScrollOnlyShadowTransition() {
+        VoxelShadowCacheMirror mirror = VoxelShadowCacheMirror.global();
+        mirror.reset();
+        var coarse = new VoxelClipmapSnapshot.Level(1, 2, 128, -2, -2, -2, 4);
+        var near = new VoxelClipmapSnapshot(VOXEL_WORLD, 11L,
+                List.of(new VoxelClipmapSnapshot.Level(0, 4, 128, -1, -2, -2, 4), coarse));
+        var far = new VoxelClipmapSnapshot(VOXEL_WORLD, 11L,
+                List.of(new VoxelClipmapSnapshot.Level(0, 4, 128, 0, -2, -2, 4), coarse));
+        var light = new AdvancedLight(81L, 1L, LightSourceKind.BLOCK,
+                0.5, 0.5, 0.5, 4.0f, 1.0f, 0.8f, 0.5f, 2.0f, 10);
+        require(VoxelShadowCacheBuilder.selectCacheLevel(near, light, 96) == 0
+                        && VoxelShadowCacheBuilder.selectCacheLevel(far, light, 96) == 1,
+                "test camera must cross the light's cache-level boundary");
+
+        mirror.acknowledge(new VoxelUploadBatch(1, VOXEL_WORLD, 11L, 1,
+                List.of(emptyCachePatchAt(-1, 0, 0, 4, 1),
+                        cacheWallPatch(2, VoxelMaterialClass.OPAQUE)),
+                0, 0, 0, 0, 0, 0, 42L), near);
+        var start = mirror.snapshot(near);
+        mirror.acknowledge(new VoxelUploadBatch(2, VOXEL_WORLD, 11L, 2,
+                List.of(emptyCachePatchAt(3, 0, 0, 4, 3)), 0, 0, 1, 0, 0, 0, 42L), far);
+        var away = mirror.snapshot(far);
+        mirror.acknowledge(new VoxelUploadBatch(3, VOXEL_WORLD, 11L, 3,
+                List.of(emptyCachePatchAt(-1, 0, 0, 4, 4)), 0, 0, 1, 0, 0, 0, 42L), near);
+        var back = mirror.snapshot(near);
+        require(away.scrolledWithoutEditsSince(start) && back.scrolledWithoutEditsSince(away),
+                "pure camera movement must retain the static shadow during either transition");
+        mirror.acknowledge(new VoxelUploadBatch(4, VOXEL_WORLD, 11L, 4,
+                List.of(emptyCachePatchAt(3, 0, 0, 4, 5)), 0, 0, 1, 0, 0, 0, 43L), far);
+        var edited = mirror.snapshot(far);
+        require(!edited.scrolledWithoutEditsSince(back),
+                "a newer terrain revision must invalidate the scroll exception");
+        mirror.acknowledge(new VoxelUploadBatch(5, VOXEL_WORLD, 11L, 5,
+                List.of(emptyCachePatchAt(-1, 0, 0, 4, 6),
+                        cacheWallPatch(7, VoxelMaterialClass.GLASS)),
+                0, 0, 1, 0, 0, 0, 43L), near);
+        require(!mirror.snapshot(near).scrolledWithoutEditsSince(edited),
+                "a delayed wall update must remain stale even within the same terrain revision");
+        mirror.reset();
+    }
+
     private static void testStableCubeLevelSelection() {
         VoxelClipmapSnapshot clipmap = new VoxelClipmapSnapshot(
                 VOXEL_WORLD, 11L,
@@ -1031,6 +1076,290 @@ public final class VoxelShadowContractTests {
                         sample.direction()
                 ),
                 "a caster four centimetres before the receiver plane lost its contact shadow");
+    }
+
+    private static void testCachedCubeLedge() {
+        VoxelShadowCacheMirror.Snapshot snapshot = ledgeSnapshot(Ledge.OPAQUE, 4);
+        AdvancedLight light = new AdvancedLight(
+                81L, 1L, LightSourceKind.BLOCK, 0.5, 1.5, 0.5, 6.4f,
+                1.0f, 1.0f, 1.0f, 1.0f, 1
+        );
+        // Shadow class is only an admission input for the CPU builder. It lets the fixture
+        // exercise the stock trace and the refined trace against exactly the same geometry.
+        AdvancedLight unrefined = new AdvancedLight(
+                81L, 1L, LightSourceKind.BLOCK, 0.5, 1.5, 0.5, 6.4f,
+                1.0f, 1.0f, 1.0f, 1.0f, 1, false,
+                ShadowEmitterFootprint.empty(), LocalShadowSourceClass.ENTITY_DYNAMIC
+        );
+        for (int edge : LocalVoxelShadowAtlasLayout.PAGE_EDGES) {
+            VoxelShadowCacheBuilder.PageResult page = VoxelShadowCacheBuilder.buildPage(
+                    snapshot, light, edge, 96
+            );
+            require(page.complete(), "ledge page was incomplete at " + edge);
+            ByteBuffer payload = ByteBuffer.wrap(page.payload()).order(ByteOrder.nativeOrder());
+            var baseline = VoxelShadowCacheBuilder.buildPage(snapshot, unrefined, edge, 96);
+            ByteBuffer baselinePayload = ByteBuffer.wrap(baseline.payload()).order(ByteOrder.nativeOrder());
+            int positive = (int) (0.775 * edge);
+            verifyLedgeTap(payload, baselinePayload, edge, 4, positive, positive, true);
+            verifyLedgeTap(payload, baselinePayload, edge, 5, edge - 1 - positive, positive, true);
+            for (int face = 0; face < 6; face++) {
+                for (int y = 0; y < edge; y++) {
+                    for (int x = 0; x < edge; x++) {
+                        if (x != y && x + y != edge - 1) {
+                            int offset = pageEntryOffset(face, x, y, 0, edge);
+                            int end = offset + LocalVoxelShadowAtlasLayout.LAYER_COUNT
+                                    * LocalVoxelShadowAtlasLayout.HIT_STRIDE_BYTES;
+                            require(Arrays.equals(page.payload(), offset, end, baseline.payload(), offset, end),
+                                    "refinement changed a non-diagonal ray");
+                        }
+                    }
+                }
+            }
+            LedgeMetrics before = ledgeMetrics(baselinePayload, edge);
+            LedgeMetrics after = ledgeMetrics(payload, edge);
+            System.out.printf("L6 ledge edge=%d before=%s after=%s%n", edge, before, after);
+            require(before.ripple() > 0.12 && before.edgeError() > 0.49,
+                    "the unrefined ledge no longer reproduces the staircase");
+            require(after.ripple() < before.ripple() / 4.0 && Math.abs(after.mean()) < 0.003
+                            && after.edgeError() <= 0.5 / 255.0 + 1.0e-7,
+                    "the refined ledge lost straight 50% visibility");
+            require(after.maxWidth() < 1.6 && after.seam() < 1.0e-5,
+                    "ledge transition became too wide or discontinuous at a cubemap seam");
+        }
+        int edge = 16;
+        int diagonal = 12;
+        for (Ledge variant : Ledge.values()) {
+            if (variant == Ledge.OPAQUE) {
+                continue;
+            }
+            var fixture = ledgeSnapshot(variant, 4);
+            var page = VoxelShadowCacheBuilder.buildPage(fixture, light, edge, 96);
+            var baseline = VoxelShadowCacheBuilder.buildPage(fixture, unrefined, edge, 96);
+            ByteBuffer payload = ByteBuffer.wrap(page.payload()).order(ByteOrder.nativeOrder());
+            ByteBuffer stock = ByteBuffer.wrap(baseline.payload()).order(ByteOrder.nativeOrder());
+            if (variant == Ledge.NO_FLOOR) {
+                verifyLedgeTap(payload, stock, edge, 4, diagonal, diagonal, false);
+            } else {
+                int offset = pageEntryOffset(4, diagonal, diagonal, 0, edge);
+                int end = offset + LocalVoxelShadowAtlasLayout.LAYER_COUNT
+                        * LocalVoxelShadowAtlasLayout.HIT_STRIDE_BYTES;
+                require(Arrays.equals(page.payload(), offset, end, baseline.payload(), offset, end),
+                        "an unproved edge changed the cached ray in " + variant);
+            }
+            if (variant == Ledge.SHAPE_PROXY) {
+                require(!VoxelShadowCacheBuilder.relevantGeometryEquals(snapshot, fixture, light, 0),
+                        "a shape-only change retained the old edge proof");
+            }
+        }
+        var coarse = ledgeSnapshot(Ledge.OPAQUE, 2);
+        require(Arrays.equals(VoxelShadowCacheBuilder.buildPage(coarse, light, edge, 96).payload(),
+                        VoxelShadowCacheBuilder.buildPage(coarse, unrefined, edge, 96).payload()),
+                "coarse occupancy was used to prove full-block geometry");
+        if ("1".equals(System.getenv("METALLUM_L6_BUILDER_PROBE"))) {
+            probeLedgeBuildTime(snapshot, light, unrefined);
+        }
+        VoxelShadowCacheMirror.global().reset();
+    }
+
+    private static void probeLedgeBuildTime(
+            final VoxelShadowCacheMirror.Snapshot snapshot, final AdvancedLight light,
+            final AdvancedLight unrefined
+    ) {
+        for (int edge : LocalVoxelShadowAtlasLayout.PAGE_EDGES) {
+            int pagesPerArm = 64 * 64 / (edge * edge) * 12;
+            long[] elapsed = new long[2];
+            for (int group = -2; group < 6; group++) {
+                for (int sequence = 0; sequence < 2; sequence++) {
+                    int arm = (group + sequence) & 1;
+                    long start = System.nanoTime();
+                    for (int page = 0; page < pagesPerArm; page++) {
+                        VoxelShadowCacheBuilder.buildPage(snapshot, arm == 0 ? unrefined : light, edge, 96);
+                    }
+                    if (group >= 0) {
+                        elapsed[arm] += System.nanoTime() - start;
+                    }
+                }
+            }
+            System.out.printf(java.util.Locale.ROOT, "L6 ledge CPU edge=%d stock=%.4fms refined=%.4fms%n",
+                    edge, elapsed[0] / (pagesPerArm * 6.0e6), elapsed[1] / (pagesPerArm * 6.0e6));
+        }
+    }
+
+    private static void verifyLedgeTap(
+            final ByteBuffer payload, final ByteBuffer stock,
+            final int edge, final int face, final int x, final int y, final boolean hasFloor
+    ) {
+        int hit = pageEntryOffset(face, x, y, 0, edge);
+        int next = pageEntryOffset(face, x, y, 1, edge);
+        Vector direction = texelDirection(face, x, y, edge);
+        double crossing = 0.5 / Math.abs(direction.y());
+        require(Math.abs(payload.getFloat(hit) - crossing) < 1.0e-5
+                        && packedRgb(payload, hit) == VoxelChromaticFilter.packRgbUnorm8(0.5f, 0.5f, 0.5f),
+                "the ray did not get half coverage at the upper edge");
+        require(Float.isFinite(stock.getFloat(hit)) == hasFloor
+                        && payload.getLong(next) == stock.getLong(hit),
+                "adding a partial hit failed to preserve the farther opaque hit or empty sentinel");
+        require(Math.abs(ledgeVisibility(payload, edge, pointAlong(direction, crossing * 0.9)) - 1.0) < 1.0e-7,
+                "edge coverage darkened a receiver in front of the contact");
+        if (hasFloor) {
+            require(isOpaqueRgb(packedRgb(payload, next)), "the lower floor stopped being fully opaque");
+            require(ledgeVisibility(payload, edge, pointAlong(direction, payload.getFloat(next) + 0.1)) < 1.0e-7,
+                    "edge coverage leaked light beyond the opaque floor");
+        }
+    }
+
+    private static double[] pointAlong(final Vector direction, final double distance) {
+        return new double[]{direction.x() * distance, direction.y() * distance, direction.z() * distance};
+    }
+
+    private static LedgeMetrics ledgeMetrics(final ByteBuffer payload, final int edge) {
+        double min = Double.POSITIVE_INFINITY;
+        double max = Double.NEGATIVE_INFINITY;
+        double mean = 0.0;
+        double maxWidth = 0.0;
+        double maxError = 0.0;
+        double maxSeam = 0.0;
+        for (int sample = 0; sample <= 64; sample++) {
+            // The shadow boundary on y=0 is x=2. On +Z it projects to u=v.
+            double along = (0.375 + 0.25 * sample / 64.0) * edge * 0.5 + edge * 0.5 - 0.5;
+            double offset = ledgeContour(payload, edge, along, 0.5);
+            min = Math.min(min, offset);
+            max = Math.max(max, offset);
+            mean += offset / 65;
+            maxWidth = Math.max(maxWidth, ledgeContour(payload, edge, along, 0.9)
+                    - ledgeContour(payload, edge, along, 0.1));
+            maxError = Math.max(maxError, Math.abs(ledgeVisibility(payload, edge,
+                    ledgeReceiver(edge, along, 0.0)) - 0.5));
+            double seamX = 1.5 * sample / 64.0;
+            maxSeam = Math.max(maxSeam, Math.abs(
+                    ledgeVisibility(payload, edge, new double[]{seamX, -1.5, 1.5 - 1.0e-8})
+                    - ledgeVisibility(payload, edge, new double[]{seamX, -1.5, 1.5 + 1.0e-8})));
+        }
+        return new LedgeMetrics(max - min, mean, maxWidth, maxError, maxSeam);
+    }
+
+    private record LedgeMetrics(double ripple, double mean, double maxWidth, double edgeError, double seam) {
+    }
+
+    private enum Ledge {
+        OPAQUE, NO_FLOOR, PAIRED_BLOCKERS, SLAB, GLASS, SHAPE_PROXY
+    }
+
+    private static VoxelShadowCacheMirror.Snapshot ledgeSnapshot(final Ledge variant, final int subdivision) {
+        VoxelShadowCacheMirror mirror = VoxelShadowCacheMirror.global();
+        mirror.reset();
+        VoxelClipmapSnapshot clipmap = new VoxelClipmapSnapshot(
+                VOXEL_WORLD, 11L,
+                List.of(new VoxelClipmapSnapshot.Level(0, subdivision, 64, -1, -1, -1, 2))
+        );
+        List<VoxelBrickPatch> patches = new ArrayList<>();
+        for (int z = -1; z <= 0; z++) {
+            for (int y = -1; y <= 0; y++) {
+                for (int x = -1; x <= 0; x++) {
+                    patches.add(ledgePatch(x, y, z, patches.size() + 1, variant, subdivision));
+                }
+            }
+        }
+        mirror.acknowledge(new VoxelUploadBatch(
+                81L, VOXEL_WORLD, 11L, 81L, patches, 0, 0L, 0, 0, 0L, 0L
+        ), clipmap);
+        VoxelShadowCacheMirror.Snapshot snapshot = mirror.snapshot(clipmap);
+        require(snapshot != null, "ledge fixture did not publish");
+        return snapshot;
+    }
+
+    private static VoxelBrickPatch ledgePatch(
+            final int brickX, final int brickY, final int brickZ, final int stamp,
+            final Ledge variant, final int subdivision
+    ) {
+        int brickEdge = VoxelBrickPatch.LOGICAL_EDGE;
+        int blockEdge = brickEdge / subdivision;
+        int[] occupancy = new int[VoxelBrickPatch.OCCUPANCY_WORDS];
+        byte[] optical = new byte[blockEdge * blockEdge * blockEdge];
+        short[] shapes = new short[optical.length];
+        byte opaque = (byte) VoxelMaterialDescriptor.defaults(VoxelMaterialClass.OPAQUE).packedUnsignedByte();
+        byte glass = (byte) VoxelMaterialDescriptor.defaults(VoxelMaterialClass.GLASS).packedUnsignedByte();
+        for (int z = 0; z < blockEdge; z++) {
+            for (int y = 0; y < blockEdge; y++) {
+                int worldY = brickY * blockEdge + y;
+                for (int x = 0; x < blockEdge; x++) {
+                    int worldX = brickX * blockEdge + x;
+                    boolean upper = worldY == 0 && worldX <= 0;
+                    boolean floor = worldY == -1 && variant != Ledge.NO_FLOOR;
+                    boolean opposite = variant == Ledge.PAIRED_BLOCKERS && worldY == 1 && worldX == 1;
+                    if (!upper && !floor && !opposite) {
+                        continue;
+                    }
+                    int index = (z * blockEdge + y) * blockEdge + x;
+                    optical[index] = upper && variant == Ledge.GLASS ? glass : opaque;
+                    if (upper && variant == Ledge.SHAPE_PROXY) {
+                        shapes[index] = 1;
+                    }
+                    int height = upper && variant == Ledge.SLAB ? subdivision / 2 : subdivision;
+                    for (int cellZ = z * subdivision; cellZ < (z + 1) * subdivision; cellZ++) {
+                        for (int cellY = y * subdivision; cellY < y * subdivision + height; cellY++) {
+                            occupancy[cellZ * brickEdge + cellY] |= ((1 << subdivision) - 1) << (x * subdivision);
+                        }
+                    }
+                }
+            }
+        }
+        return new VoxelBrickPatch(0, brickX & 1, brickY & 1, brickZ & 1,
+                brickX, brickY, brickZ, stamp, VOXEL_WORLD.generation(), 11L, occupancy, optical,
+                VoxelChromaticFilter.neutralPackedValues(optical.length), shapes);
+    }
+
+    private static double ledgeContour(
+            final ByteBuffer payload, final int edge, final double along, final double visibility
+    ) {
+        double low = -1.5;
+        double high = 1.5;
+        for (int step = 0; step < 20; step++) {
+            double mid = (low + high) * 0.5;
+            if (ledgeVisibility(payload, edge, ledgeReceiver(edge, along, mid)) < visibility) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        return (low + high) * 0.5;
+    }
+
+    private static double[] ledgeReceiver(final int edge, final double along, final double offset) {
+        double halfOffset = offset / Math.sqrt(2.0);
+        double u = (along + halfOffset + 0.5) * (2.0 / edge) - 1.0;
+        double v = (along - halfOffset + 0.5) * (2.0 / edge) - 1.0;
+        return new double[]{1.5 * u / v, -1.5, 1.5 / v};
+    }
+
+    private static double ledgeVisibility(final ByteBuffer payload, final int edge, final double[] receiver) {
+        double receiverDistance = Math.sqrt(receiver[0] * receiver[0]
+                + receiver[1] * receiver[1] + receiver[2] * receiver[2]);
+        double filtered = 0.0;
+        // tapProvesVisible is equivalent to the first distance guard below for valid pages.
+        for (var tap : AdvancedDirectLightingShaderTests.shadowWeights(edge, receiver).entrySet()) {
+            int face = tap.getKey() / (edge * edge);
+            int x = tap.getKey() % edge;
+            int y = tap.getKey() / edge % edge;
+            Vector direction = texelDirection(face, x, y, edge);
+            double planeDistance = receiver[1] / direction.y();
+            double visibility = 1.0;
+            for (int layer = 0; layer < LocalVoxelShadowAtlasLayout.LAYER_COUNT; layer++) {
+                int offset = pageEntryOffset(face, x, y, layer, edge);
+                float hitDistance = payload.getFloat(offset);
+                if (receiverDistance <= hitDistance + RECEIVER_COINCIDENCE_EPSILON
+                        || (planeDistance > 0.0 && Double.isFinite(planeDistance)
+                        && hitDistance + RECEIVER_COINCIDENCE_EPSILON >= planeDistance)) {
+                    break;
+                }
+                visibility = VoxelChromaticFilter.unpackRed(packedRgb(payload, offset));
+                if (visibility == 0.0) {
+                    break;
+                }
+            }
+            filtered += visibility * tap.getValue();
+        }
+        return filtered;
     }
 
     private static void testCachedCubeOverflowLayerTracksLatestHit() {
@@ -1481,6 +1810,10 @@ public final class VoxelShadowContractTests {
         int edge = LocalVoxelShadowLayout.CACHE_FACE_EDGE;
         int x = Math.max(0, Math.min(edge - 1, (int) Math.floor((u * 0.5 + 0.5) * edge)));
         int y = Math.max(0, Math.min(edge - 1, (int) Math.floor((v * 0.5 + 0.5) * edge)));
+        return new CubeSample(face, x, y, texelDirection(face, x, y, edge));
+    }
+
+    private static Vector texelDirection(final int face, final int x, final int y, final int edge) {
         double centreU = 2.0 * (x + 0.5) / edge - 1.0;
         double centreV = 2.0 * (y + 0.5) / edge - 1.0;
         Vector raw = switch (face) {
@@ -1493,9 +1826,7 @@ public final class VoxelShadowContractTests {
             default -> throw new IllegalStateException("invalid cube face");
         };
         double length = length(raw);
-        return new CubeSample(face, x, y, new Vector(
-                raw.x() / length, raw.y() / length, raw.z() / length
-        ));
+        return new Vector(raw.x() / length, raw.y() / length, raw.z() / length);
     }
 
     private static boolean receiverSurfaceHit(
@@ -1879,10 +2210,12 @@ public final class VoxelShadowContractTests {
         opt2[0] = 0x20;
         byte[] chr2 = VoxelChromaticFilter.neutralPackedValues(opt2.length);
         short[] shp2 = new short[opt2.length];
+        shp2[0] = 67;
         VoxelBrickPatch patch2 = new VoxelBrickPatch(
                 0, 1, 0, 0, -1, 0, 0, 51,
                 world.generation(), clipGen, occ2, opt2, chr2, shp2
         );
+        shp2[0] = 0;
 
         VoxelUploadBatch multiBatch = new VoxelUploadBatch(
                 50L, world, clipGen, 50L,
@@ -1896,8 +2229,45 @@ public final class VoxelShadowContractTests {
                 "Patch 1 missing from mirror snapshot");
         require(snap.bricks().containsKey(new VoxelShadowCacheMirror.Key(0, 1, 0, 0)),
                 "Patch 2 missing from mirror snapshot");
-        require(snap.bricks().get(new VoxelShadowCacheMirror.Key(0, 1, 0, 0)).contentStamp() == 51,
-                "Patch 2 contentStamp mismatch in mirror snapshot");
+        VoxelShadowCacheMirror.Brick brick = snap.bricks().get(new VoxelShadowCacheMirror.Key(0, 1, 0, 0));
+        require(brick.contentStamp() == 51, "Patch 2 contentStamp mismatch in mirror snapshot");
+        var shapeData = brick.shapeProxyIdsView();
+        require(shapeData.isReadOnly() && shapeData.heapBase().isEmpty(),
+                "Mirror shape view exposes writable patch storage");
+        brick.shapeProxyIds()[0] = 0;
+        require(brick.shapeProxyId(0) == 67
+                        && shapeData.getAtIndex(java.lang.foreign.ValueLayout.JAVA_SHORT, 0) == 67,
+                "Mirror shape payload lost its defensive ownership or changed the proxy ID");
+
+        var shapedKey = new VoxelShadowCacheMirror.Key(0, 1, 0, 0);
+        var shapes = snap.shapeProxies();
+        require(shapes.bricks().size() == 1 && shapes.bricks().get(shapedKey) == brick,
+                "Native shape snapshot must omit empty bricks");
+
+        int[] changedOccupancy = occ2.clone();
+        changedOccupancy[0] = 3;
+        VoxelBrickPatch unchangedShapes = new VoxelBrickPatch(
+                0, 1, 0, 0, -1, 0, 0, 52, world.generation(), clipGen,
+                changedOccupancy, opt2, chr2, brick.shapeProxyIds()
+        );
+        mirror.acknowledge(new VoxelUploadBatch(
+                51L, world, clipGen, 51L, List.of(unchangedShapes), 0, 0L, 0, 0, 0L, 0L
+        ), clipmap);
+        var changed = mirror.snapshot(clipmap);
+        require(changed.revision() > snap.revision() && changed.shapeProxies() == shapes,
+                "Occupancy-only update must not dirty the dynamic shape upload");
+
+        VoxelBrickPatch clearedShapes = new VoxelBrickPatch(
+                0, 1, 0, 0, -1, 0, 0, 53, world.generation(), clipGen,
+                changedOccupancy, opt2, chr2
+        );
+        mirror.acknowledge(new VoxelUploadBatch(
+                52L, world, clipGen, 52L, List.of(clearedShapes), 0, 0L, 0, 0, 0L, 0L
+        ), clipmap);
+        var cleared = mirror.snapshot(clipmap);
+        require(cleared.shapeProxies() != shapes && cleared.shapeProxies().bricks().isEmpty()
+                        && shapes.bricks().get(shapedKey).shapeProxyId(0) == 67,
+                "Removing a proxy must invalidate the upload and preserve older snapshots");
 
         mirror.reset();
     }
@@ -2340,6 +2710,43 @@ public final class VoxelShadowContractTests {
         List<EntityShadowProxy> finished = collector.finish();
         require(finished.size() == 16, "Collector must strictly enforce capacity of 16");
         require(collector.offered() == 40, "Offered count must record all 40 entities");
+    }
+
+    private static void testRabbitSilhouetteAtActiveProxyCapacity() {
+        EntityShadowProxy rabbit = EntityShadowProxy.fromAABB(
+                new AABB(-0.2, 0.0, 0.8, 0.2, 0.5, 1.2), 20L
+        );
+        EntityShadowProxy other = proxy(10L, 3.0, 0.5f);
+        for (List<EntityShadowSilhouette.Box> boxes :
+                List.of(EntityShadowSilhouette.RABBIT, EntityShadowSilhouette.BABY_RABBIT)) {
+            BoundedEntityShadowProxyCollector collector = new BoundedEntityShadowProxyCollector(
+                    WORLD, LocalVoxelShadowLayout.MAX_ENTITY_PROXIES, 0.0, 0.0, 0.0
+            );
+            collector.offer(rabbit, new EntityShadowSilhouette(boxes, 1.0f, 90.0f));
+            collector.offer(other);
+            EntityShadowProxySnapshot snapshot = collector.finishSnapshot(1L);
+            require(snapshot.withDetail(5).proxies().equals(List.of(rabbit, other)),
+                    "Insufficient spare slots must retain both casters as whole proxies");
+            List<EntityShadowProxy> detailed = snapshot.withDetail(6).proxies();
+            require(detailed.size() == 6 && detailed.getLast().equals(other),
+                    "A whole near silhouette must fit without displacing another caster");
+            require(detailed.subList(0, 5).stream().allMatch(part -> part.stableId() == rabbit.stableId()),
+                    "Every part must preserve the stable ID used to exclude the light owner");
+            EntityShadowProxy leftEar = detailed.get(2);
+            EntityShadowProxy rightEar = detailed.get(3);
+            require(leftEar.maxRelativeZ(0.0) < rightEar.minRelativeZ(0.0)
+                            && leftEar.centerX() < rabbit.centerX()
+                            && rightEar.centerX() < rabbit.centerX(),
+                    "The rotated ears must retain a light gap and follow the rabbit's facing");
+
+            for (int index = 0; index < 20; index++) {
+                collector.offer(proxy(100L + index, 14.0 + index, 0.5f));
+            }
+            List<EntityShadowProxy> fullBudget = collector.finishSnapshot(2L).withDetail(16).proxies();
+            require(fullBudget.size() == 16 && fullBudget.get(5).equals(other)
+                            && fullBudget.getLast().stableId() == 109L,
+                    "At the crowded cap, detail may replace only the farthest casters");
+        }
     }
 
     private static void testTerrainAndEntityShadowComposition() {

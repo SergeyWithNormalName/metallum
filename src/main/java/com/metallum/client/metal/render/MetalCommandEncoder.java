@@ -1,5 +1,6 @@
 package com.metallum.client.metal.render;
 
+import com.metallum.Metallum;
 import com.metallum.client.gi.semantic.GiSemanticDirectFieldView;
 import com.metallum.client.gi.semantic.GiSemanticTransportFieldView;
 import com.metallum.client.gi.source.GiDirectSourceCoordinator;
@@ -17,6 +18,8 @@ import com.metallum.client.hdr.MetallumMaterialPreflightGate;
 import com.metallum.client.hdr.SceneLinearClearColor;
 import com.metallum.client.lighting.AdvancedLightRegistry;
 import com.metallum.client.lighting.EnvironmentDescriptor;
+import com.metallum.client.lighting.shader.L6TemporalShadowExperiment;
+import com.metallum.client.lighting.shader.L6TemporalShadowExperimentConfig;
 import com.metallum.client.metal.render.bridge.MetalNativeBridge;
 import com.metallum.client.metal.render.mtl.*;
 import com.mojang.blaze3d.GpuFormat;
@@ -43,9 +46,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Environment(EnvType.CLIENT)
-final class MetalCommandEncoder implements CommandEncoderBackend {
+public final class MetalCommandEncoder implements CommandEncoderBackend {
+    private static final boolean PRESENT_FRESHNESS_DIAGNOSTIC_ENABLED =
+            "1".equals(System.getenv("METALLUM_PRESENT_FRESHNESS_DIAGNOSTIC"));
+    private static final AtomicBoolean PRESENT_FRESHNESS_CONFIG_LOGGED = new AtomicBoolean();
     public static final int MAX_SUBMITS_IN_FLIGHT = 3;
     private static final int COLOR_LOAD = 0;
     private static final int COLOR_CLEAR = 1;
@@ -53,7 +60,19 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     private static final long MAX_DYNAMIC_BACKING_POOL_BYTES = 64L * 1024L * 1024L;
     private static final int MAX_DYNAMIC_BACKINGS_PER_SIZE = 64;
     private final MetalDevice device;
+    @Nullable private SignedMetalLabFrame signedMetalLabFrame;
+    private final java.util.HashSet<Long> signedMetalLabDrawnScenes = new java.util.HashSet<>();
+    // Borrow these bindings only for the main depth attachment of this
+    // submission. Never reuse the last surface frame in a cave or a menu.
+    private long lodSubmit = Long.MIN_VALUE;
+    @Nullable private GpuTexture lodDestination;
+    @Nullable private MetalGpuTextureView lodDepth;
+    @Nullable private MetalGpuBuffer lodProjection;
+    private MemorySegment lodBacking = MemorySegment.NULL;
+    private long lodOffset;
+
     private long currentSubmitIndex = MAX_SUBMITS_IN_FLIGHT;
+    private long completedSubmitIndex = -1L;
     private final InFlight[] inFlight = new InFlight[MAX_SUBMITS_IN_FLIGHT];
     // Sodium owns and can replace its shared indirect-command ring while a frame is being
     // assembled. Keep a Metallum-owned private arena per in-flight submit so AGX sees an
@@ -66,12 +85,9 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     private final MemorySegment[] submitSemaphores = new MemorySegment[MAX_SUBMITS_IN_FLIGHT];
     private final MetalDestructionQueue destroyQueue = new MetalDestructionQueue(MAX_SUBMITS_IN_FLIGHT);
     private final MetalTransientMemory transientMemory;
-    private final MetalResourceBindingPacket resourceBindingPacket = new MetalResourceBindingPacket();
-    private final Arena sodiumLightPatchPacketArena = Arena.ofShared();
-    private final MemorySegment sodiumLightPatchPacket = this.sodiumLightPatchPacketArena.allocate(
-            SodiumLightLegacyPatchBatch.packetBytes(SodiumLightLegacyPatchBatch.MAX_PATCHES),
-            Long.BYTES
-    );
+    private final MetalResourceBindingPacket resourceBindingPacket;
+    private final Arena sodiumLightPatchPacketArena;
+    private final MemorySegment sodiumLightPatchPacket;
     private final Map<MetalGpuTexture, Vector4fc> pendingColorClears = new IdentityHashMap<>();
     private final Map<MetalGpuTexture, Double> pendingDepthClears = new IdentityHashMap<>();
     private final MemorySegment fence;
@@ -81,6 +97,10 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     private MetalRenderPass currentRenderPass;
     @Nullable
     private MTLCommandBuffer commandBuffer;
+    private FrameInterpolationCommitBoundary.Status lastInterpolationPublishStatus =
+            FrameInterpolationCommitBoundary.Status.BYPASS_DISABLED;
+    private FrameInterpolationCommitBoundary.Status lastInterpolationPreparationStatus =
+            FrameInterpolationCommitBoundary.Status.BYPASS_DISABLED;
     private long commandBufferRendererGenerationId = Long.MIN_VALUE;
     private long commandBufferMaterialCoverageEpoch = Long.MIN_VALUE;
     private boolean rendererGenerationFrameInvalidated;
@@ -88,11 +108,14 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     @Nullable
     private MTLCommandEncoder currentEncoder;
     private MemorySegment renderColorAttachment = MemorySegment.NULL;
+    private SparseSolidMissCapture renderSparseMiss;
+    private boolean renderSparseMissErase;
     private MemorySegment renderSemanticAttachment = MemorySegment.NULL;
     private MemorySegment renderDepthAttachment = MemorySegment.NULL;
     private final DynamicBackingPool<MemorySegment> dynamicBackingPool;
     private MetalGpuTimingStage gpuTimingStage = MetalGpuTimingStage.NONE;
     private long cpuRenderSubmissionStartNanos;
+    private boolean signedMetalLabPreHandDepthClearTag;
     private final PendingUiSeedState<PendingUiSeed> pendingUiSeeds = new PendingUiSeedState<>();
     // The boundary is installed only after a generation owns a fully-created
     // native workspace.  It never lets a native presenter run before this
@@ -108,14 +131,42 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         );
         this.workloadTelemetry = MetalGpuTiming.createJavaWorkloadTelemetry();
         this.transientMemory = new MetalTransientMemory(device, this, this.workloadTelemetry);
-        fence = MetalNativeBridge.metallum_create_fence(device.metalDeviceHandle());
-        if (MetalNativeBridge.isNullHandle(fence)) {
-            throw new IllegalStateException("Failed to allocate MTLFence");
+        MemorySegment pendingFence = MemorySegment.NULL;
+        this.sodiumLightPatchPacketArena = Arena.ofShared();
+        try {
+            pendingFence = MetalNativeBridge.metallum_create_fence(device.metalDeviceHandle());
+            if (MetalNativeBridge.isNullHandle(pendingFence)) {
+                throw new IllegalStateException("Failed to allocate MTLFence");
+            }
+            for (int slot = 0; slot < MAX_SUBMITS_IN_FLIGHT; slot++) {
+                submitSemaphores[slot] = MetalNativeBridge.metallum_create_semaphore();
+                if (MetalNativeBridge.isNullHandle(submitSemaphores[slot])) {
+                    throw new IllegalStateException("Failed to allocate submit semaphore");
+                }
+            }
+            this.sodiumLightPatchPacket = this.sodiumLightPatchPacketArena.allocate(
+                    SodiumLightLegacyPatchBatch.packetBytes(SodiumLightLegacyPatchBatch.MAX_PATCHES),
+                    Long.BYTES
+            );
+            this.resourceBindingPacket = new MetalResourceBindingPacket();
+        } catch (RuntimeException | Error failure) {
+            // The device does not own this encoder yet. No GPU work can reference these handles.
+            this.sodiumLightPatchPacketArena.close();
+            this.transientMemory.close();
+            releaseSubmitSemaphores();
+            if (!MetalNativeBridge.isNullHandle(pendingFence)) {
+                MetalNativeBridge.metallum_release_object(pendingFence);
+            }
+            throw failure;
         }
-        for (int slot = 0; slot < MAX_SUBMITS_IN_FLIGHT; slot++) {
-            submitSemaphores[slot] = MetalNativeBridge.metallum_create_semaphore();
-            if (MetalNativeBridge.isNullHandle(submitSemaphores[slot])) {
-                throw new IllegalStateException("Failed to allocate submit semaphore");
+        this.fence = pendingFence;
+    }
+
+    private void releaseSubmitSemaphores() {
+        for (int slot = 0; slot < submitSemaphores.length; slot++) {
+            if (!MetalNativeBridge.isNullHandle(submitSemaphores[slot])) {
+                MetalNativeBridge.metallum_release_object(submitSemaphores[slot]);
+                submitSemaphores[slot] = MemorySegment.NULL;
             }
         }
     }
@@ -135,12 +186,93 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         return commandBuffer;
     }
 
+    /** Generation owner starts the actual covering prefix before encoder selection. */
+    boolean beginSignedMetalLabCoverage(SignedMetalLabFrame frame, MemorySegment scene, MemorySegment depth) {
+        if (this.signedMetalLabFrame != null) return false;
+        endEncoder();
+        if (!frame.beginCoverage(commandBuffer().handle(), scene, depth)) return false;
+        this.signedMetalLabFrame = frame;
+        return true;
+    }
+
+    boolean sealSignedMetalLabBeforeNativeHdr(int sourceEncoding, int outputMode) {
+        if (this.signedMetalLabFrame == null) return false;
+        submitRenderPass();
+        endEncoder();
+        return this.signedMetalLabFrame.sealBeforeNativeHdr(sourceEncoding, outputMode);
+    }
+
+    void bindSignedMetalLabWriter(boolean writer) {
+        if (this.signedMetalLabFrame != null) this.signedMetalLabFrame.bindWriter(writer);
+    }
+
+    void checkSignedMetalLabDrawInputs(MetalRenderPass pass, SignedMetalLabWriterKind kind) {
+        if (this.signedMetalLabFrame != null) this.signedMetalLabFrame.checkDrawInputs(pass, kind);
+    }
+
+    boolean belongsTo(MetalDevice device) { return this.device == device; }
+
+    void noteSignedMetalLabSceneDraw(MetalGpuTexture scene) {
+        if (com.metallum.client.metal.render.bridge.SignedMetalLabNative.requested())
+            this.signedMetalLabDrawnScenes.add(scene.nativeHandle().address());
+    }
+    boolean hasSignedMetalLabFrame() { return this.signedMetalLabFrame != null; }
+
+    String signedMetalLabPrimaryPassContext() {
+        return this.currentRenderPass == null ? "NO_CURRENT_PASS"
+                : this.currentRenderPass.signedMetalLabPrimaryPassContext();
+    }
+
+    boolean hasSignedMetalLabSceneDraw(MetalGpuTexture scene) {
+        return this.signedMetalLabDrawnScenes.contains(scene.nativeHandle().address());
+    }
+    void cancelSignedMetalLabFrame(SignedMetalLabFrame frame, String reason) {
+        if (this.signedMetalLabFrame == frame) abandonSignedMetalLabFrame(reason);
+    }
+
+    /** Close the MRT encoder before ordinary PSO selection. Native completion still owns any
+     * earlier encoded sidecars/lease; detaching never releases or reuses their storage. */
+    private void abandonSignedMetalLabFrame(String reason) {
+        if (this.signedMetalLabFrame == null) return;
+        this.signedMetalLabFrame.cancel(reason);
+        endEncoder();
+        this.signedMetalLabFrame = null;
+    }
+
+    void detachRefusedSignedMetalLabFrame() {
+        if (this.signedMetalLabFrame != null && this.signedMetalLabFrame.refused())
+            abandonSignedMetalLabFrame("REFUSED_DETACH");
+    }
+
+    boolean hasOpenCommandBufferForResizeBoundary() {
+        return this.commandBuffer != null;
+    }
+
+    void invalidateFrameForResizeBoundary() {
+        this.rendererGenerationFrameInvalidated = true;
+        // Treat this frame as presentation-resolved even if no drawable was
+        // acquired, so submit clears this one-frame suppression bit.
+        this.rendererGenerationPresentationResolved = true;
+    }
+
+    private boolean geometryArrayUploadDiagnostic;
+
+    void noteGeometryArrayUploadDiagnostic() {
+        geometryArrayUploadDiagnostic = true;
+        Metallum.LOGGER.info("METALLUM_BENCHMARK EVENT=ENTITY_ARRAY_ENCODER phase=BEFORE_UPLOAD submit={} encoder={} pass_present={}",
+                currentSubmitIndex(), currentEncoder == null ? "none" : currentEncoder.getClass().getSimpleName(), currentRenderPass != null);
+    }
+
     MTLBlitCommandEncoder blitCommandEncoder() {
         if (currentEncoder instanceof MTLBlitCommandEncoder blitEncoder) {
             return blitEncoder;
         }
         endEncoder();
-        MTLBlitCommandEncoder encoder = commandBuffer().makeBlitCommandEncoder();
+        // Cached sun cascades can consist entirely of color/depth copies.
+        // Stage changes already close this encoder, so the samples stay scoped.
+        MTLBlitCommandEncoder encoder = MetalGpuTiming.isEnabled() && gpuTimingStage == MetalGpuTimingStage.SUN_SHADOW
+                ? commandBuffer().makeTimedBlitCommandEncoder(gpuTimingStage.nativeId())
+                : commandBuffer().makeBlitCommandEncoder();
         encoder.waitForFence(fence);
         currentEncoder = encoder;
         return encoder;
@@ -160,8 +292,112 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             currentEncoder = null;
         }
         renderColorAttachment = MemorySegment.NULL;
+        renderSparseMiss = null;
+        renderSparseMissErase = false;
         renderSemanticAttachment = MemorySegment.NULL;
         renderDepthAttachment = MemorySegment.NULL;
+    }
+
+    /** Synchronizes raw render encoders with the shared fence used by ordinary passes. */
+    void waitForExternalRenderEncoder(final MTLRenderCommandEncoder encoder) {
+        encoder.waitForFence(this.fence, MTLRenderStages.VertexAndFragment);
+    }
+
+    /** Publishes writes made by a raw render encoder and ends it before later passes use them. */
+    void endExternalRenderEncoder(final MTLRenderCommandEncoder encoder) {
+        try {
+            encoder.updateFence(this.fence, MTLRenderStages.VertexAndFragment);
+        } finally {
+            encoder.endEncoding();
+        }
+    }
+
+    void encodeSparseSolidMiss(SparseSolidMissCapture renderer) {
+        submitRenderPass();
+        endEncoder();
+        renderer.encode(commandBuffer().handle(), this.fence, currentSubmitIndex());
+    }
+
+    /** Closes any open encoder and renders the Style Editor's 3D voxel diorama directly into {@code targetTexture}. */
+    boolean encodeStylePreview(
+            final MetalGpuTexture targetTexture,
+            final MemorySegment uniforms,
+            final int uniformsLength,
+            final long baseLutKey,
+            final long draftLutKey,
+            @Nullable final MetalGpuTexture blockAtlas,
+            @Nullable final MemorySegment atlasRects,
+            final int atlasRectsLength
+    ) {
+        if (targetTexture == null || targetTexture.isClosed() || uniforms == null) {
+            return false;
+        }
+        this.pendingColorClears.remove(targetTexture);
+        this.pendingDepthClears.remove(targetTexture);
+        endEncoder();
+        MemorySegment cmdHandle = commandBuffer().handle();
+        if (MetalNativeBridge.isNullHandle(cmdHandle)) {
+            return false;
+        }
+        MemorySegment atlasHandle = (blockAtlas != null && !blockAtlas.isClosed() && blockAtlas.device() == this.device)
+                ? blockAtlas.nativeHandle()
+                : MemorySegment.NULL;
+        MemorySegment rectsHandle = atlasRects != null ? atlasRects : MemorySegment.NULL;
+        int status = MetalNativeBridge.metallum_render_style_preview_v1(
+                this.device.metalDeviceHandle(),
+                cmdHandle,
+                this.fence,
+                targetTexture.nativeHandle(),
+                uniforms,
+                uniformsLength,
+                baseLutKey,
+                draftLutKey,
+                atlasHandle,
+                rectsHandle,
+                atlasHandle.address() != 0L ? atlasRectsLength : 0
+        );
+        if (status == 1) {
+            targetTexture.markContentsDirty();
+            return true;
+        }
+        return false;
+    }
+
+    /** Captures a cropped 16:9 clean world frame directly into {@code destination} before menu blur / GUI. */
+    boolean encodeLiveWorldPreviewCapture(
+            final MetalGpuTexture source,
+            final MetalGpuTexture destination,
+            final boolean applyColorGrading,
+            final int sourceEncoding,
+            final float currentHeadroom
+    ) {
+        if (source == null || destination == null || source == destination
+                || source.isClosed() || destination.isClosed()) {
+            return false;
+        }
+        prepareTextureForRead(source);
+        this.pendingColorClears.remove(destination);
+        this.pendingDepthClears.remove(destination);
+        endEncoder();
+        MemorySegment cmdHandle = commandBuffer().handle();
+        if (MetalNativeBridge.isNullHandle(cmdHandle)) {
+            return false;
+        }
+        int status = MetalNativeBridge.metallum_capture_live_world_preview_v1(
+                this.device.metalDeviceHandle(),
+                cmdHandle,
+                this.fence,
+                source.nativeHandle(),
+                destination.nativeHandle(),
+                applyColorGrading,
+                sourceEncoding,
+                currentHeadroom
+        );
+        if (status == 1) {
+            destination.markContentsDirty();
+            return true;
+        }
+        return false;
     }
 
     @Override
@@ -182,12 +418,13 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
 
         submitRenderPass();
         materializePendingUiSeed();
+        this.device.syncColorGradingOnRenderThread();
         endEncoder();
         recordJavaWorkload();
 
         int slot = (int) (currentSubmitIndex % MAX_SUBMITS_IN_FLIGHT);
         MemorySegment completedSemaphore = submitSemaphores[slot];
-        commandBuffer.commitWithSignalAndPublishFrameInterpolation(
+        this.lastInterpolationPublishStatus = commandBuffer.commitWithSignalAndPublishFrameInterpolation(
                 completedSemaphore,
                 this.frameInterpolationCommitBoundary
         );
@@ -195,6 +432,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         InFlight toClose = inFlight[slot];
         inFlight[slot] = new InFlight(currentSubmitIndex, commandBuffer, completedSemaphore);
         commandBuffer = null;
+        this.signedMetalLabFrame = null;
         resetCommandBufferGenerationState();
         gpuTimingStage = MetalGpuTimingStage.NONE;
         currentSubmitIndex++;
@@ -209,6 +447,19 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
 
         transientMemory.rotate();
         destroyQueue.rotate();
+        this.device.afterSignedMetalLabSubmit();
+    }
+
+    boolean hasPreparedSourcePresentation() {
+        return this.frameInterpolationCommitBoundary.hasPendingTicket();
+    }
+
+    FrameInterpolationCommitBoundary.Status lastInterpolationPublishStatus() {
+        return this.lastInterpolationPublishStatus;
+    }
+
+    FrameInterpolationCommitBoundary.Status lastInterpolationPreparationStatus() {
+        return this.lastInterpolationPreparationStatus;
     }
 
     void invalidateRendererGenerationFrame() {
@@ -216,6 +467,8 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     }
 
     private void resetCommandBufferGenerationState() {
+        this.signedMetalLabDrawnScenes.clear();
+        clearLodDepth();
         this.commandBufferRendererGenerationId = Long.MIN_VALUE;
         this.commandBufferMaterialCoverageEpoch = Long.MIN_VALUE;
         if (this.rendererGenerationPresentationResolved) {
@@ -267,10 +520,17 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                     "Auxiliary fragment-output roles are inconsistent for one draw"
             );
         }
-        boolean auxiliaryOutput = semanticOutput || reactiveOutput || l6TemporalOutput;
+        SparseSolidMissCapture sparseMiss = currentRenderPass == null ? null : currentRenderPass.sparseMissAttachments();
+        boolean sparseErase = sparseMiss != null && currentRenderPass.sparseMissErase();
+        boolean auxiliaryOutput = semanticOutput || reactiveOutput || l6TemporalOutput || sparseMiss != null;
         MemorySegment colorAttachment = colorTextureView.nativeHandle();
+        RenderPass.RenderArea area = currentRenderPass.renderArea();
+        boolean hasClear = clearColorEnabled || clearDepthEnabled;
+        boolean regionalClear = hasClear && (area.x() != 0 || area.y() != 0
+                || area.width() != viewportWidth || area.height() != viewportHeight);
         PendingUiSeed seed = this.pendingUiSeeds.peek();
         boolean fusePendingSeed = seed != null
+                && !regionalClear
                 && currentEncoder == null
                 && seed.canFuse(
                         colorTextureView,
@@ -311,12 +571,22 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         // example Fabulous translucent terrain) must not erase opaque markers
         // already written by the main target.
         boolean clearSemantic = semanticAttachment != null && semanticAttachment.clear();
+        if (regionalClear && this.signedMetalLabFrame != null) {
+            if (clearColorEnabled) this.signedMetalLabFrame.outsideWrite(colorAttachment, "RENDER_AREA_COLOR_CLEAR");
+            if (clearDepthEnabled) this.signedMetalLabFrame.outsideWrite(depthAttachment, "RENDER_AREA_DEPTH_CLEAR");
+            detachRefusedSignedMetalLabFrame();
+        }
         if (currentEncoder instanceof MTLRenderCommandEncoder enc
+                && renderSparseMiss == sparseMiss
+                && renderSparseMissErase == sparseErase
                 && MetalPipelineSupport.sameHandle(renderColorAttachment, colorAttachment)
                 && MetalPipelineSupport.sameHandle(renderSemanticAttachment, semanticHandle)
                 && MetalPipelineSupport.sameHandle(renderDepthAttachment, depthAttachment)
-                && !clearSemantic) {
-            if (clearColorEnabled || clearDepthEnabled) {
+                && !clearSemantic
+                && !this.device.geometryReflectionModelsPending()
+                && !(enc.hasSignedMetalLabAttachments() && hasClear)
+                && !(regionalClear && auxiliaryOutput)) {
+            if (hasClear) {
                 enc.clearDraw(
                         colorAttachment,
                         depthAttachment,
@@ -328,33 +598,89 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                         clearColorBlue,
                         clearColorAlpha,
                         clearDepthEnabled,
-                        clearDepthValue
+                        clearDepthValue,
+                        area.x(), area.y(), area.width(), area.height()
                 );
+                // The native clear helper changes raster state on this reused
+                // encoder. Force the owning pass to rebind its cached state
+                // before its next draw (including scissor and raster modes).
+                currentRenderPass.invalidateEncoderState();
             }
             return enc;
         }
 
         endEncoder();
+        // Texture-array uploads use a blit encoder. Run them only after the previous
+        // render encoder has ended and before this pass creates its render encoder.
+        this.device.prepareGeometryReflectionEntityTextureArrayUploads(this);
+        if (geometryArrayUploadDiagnostic) Metallum.LOGGER.info("METALLUM_BENCHMARK EVENT=ENTITY_ARRAY_ENCODER phase=AFTER_UPLOAD submit={} encoder={}",
+                currentSubmitIndex(), currentEncoder == null ? "none" : currentEncoder.getClass().getSimpleName());
+        // Array preparation may have opened a blit encoder on this command buffer.
+        // End it before the render encoder is created below.
+        endEncoder();
         MTLCommandBuffer activeCommandBuffer = commandBuffer();
-        MTLRenderCommandEncoder encoder = activeCommandBuffer.makeRenderCommandEncoder(
+        boolean regionalClearEncoded = regionalClear && (auxiliaryOutput || this.signedMetalLabFrame != null);
+        if (regionalClearEncoded) {
+            // The clear pipeline writes only the game attachments.
+            MTLRenderCommandEncoder clearEncoder = activeCommandBuffer.makeRenderCommandEncoder(
+                    colorAttachment, MemorySegment.NULL, depthAttachment, viewportWidth, viewportHeight,
+                    COLOR_LOAD, 0.0F, 0.0F, 0.0F, 0.0F, 0, 0, 0.0, this.gpuTimingStage.nativeId());
+            clearEncoder.waitForFence(fence, MTLRenderStages.VertexAndFragment);
+            currentEncoder = clearEncoder;
+            clearEncoder.clearDraw(colorAttachment, depthAttachment, viewportWidth, viewportHeight,
+                    clearColorEnabled, clearColorRed, clearColorGreen, clearColorBlue, clearColorAlpha,
+                    clearDepthEnabled, clearDepthValue, area.x(), area.y(), area.width(), area.height());
+            endEncoder();
+        }
+        MTLRenderCommandEncoder encoder = null;
+        boolean loadClearColor = clearColorEnabled && !regionalClear;
+        boolean loadClearDepth = clearDepthEnabled && !regionalClear;
+        if (sparseMiss != null) {
+            encoder = sparseMiss.encoder(activeCommandBuffer.handle(), colorAttachment, semanticHandle, depthAttachment,
+                    viewportWidth, viewportHeight, loadClearColor ? COLOR_CLEAR : COLOR_LOAD,
+                    clearColorRed, clearColorGreen, clearColorBlue, clearColorAlpha,
+                    clearSemantic, loadClearDepth, clearDepthValue, sparseErase);
+        }
+        if (encoder == null && this.signedMetalLabFrame != null && this.signedMetalLabFrame.activeFor(activeCommandBuffer.handle())) {
+            if (this.signedMetalLabFrame.targets(colorAttachment)) {
+                if (fusePendingSeed) abandonSignedMetalLabFrame("UI_SEED_FUSION");
+                if (this.signedMetalLabFrame != null) encoder = this.signedMetalLabFrame.makeEncoder(activeCommandBuffer.handle(), colorAttachment,
+                        semanticHandle, depthAttachment, viewportWidth, viewportHeight,
+                        loadClearColor ? COLOR_CLEAR : COLOR_LOAD,
+                        clearColorRed,clearColorGreen,clearColorBlue,clearColorAlpha,
+                        clearSemantic ? 1 : 0,loadClearDepth ? 1 : 0,clearDepthValue,this.gpuTimingStage.nativeId());
+            } else if (!this.signedMetalLabFrame.sealed() && !SunShadowRenderer.isRendering()) {
+                // Offscreen/composite world targets have no destination provenance in this lab.
+                abandonSignedMetalLabFrame("OFFSCREEN_TARGET");
+            }
+        }
+        if (encoder == null) detachRefusedSignedMetalLabFrame();
+        if (encoder == null) encoder = activeCommandBuffer.makeRenderCommandEncoder(
                 colorAttachment,
                 semanticHandle,
                 depthAttachment,
                 viewportWidth,
                 viewportHeight,
-                fusePendingSeed ? COLOR_DONT_CARE : clearColorEnabled ? COLOR_CLEAR : COLOR_LOAD,
+                fusePendingSeed ? COLOR_DONT_CARE : loadClearColor ? COLOR_CLEAR : COLOR_LOAD,
                 clearColorRed,
                 clearColorGreen,
                 clearColorBlue,
                 clearColorAlpha,
                 clearSemantic ? 1 : 0,
-                clearDepthEnabled ? 1 : 0,
+                loadClearDepth ? 1 : 0,
                 clearDepthValue,
                 this.gpuTimingStage.nativeId()
         );
         encoder.waitForFence(fence, MTLRenderStages.VertexAndFragment);
         currentEncoder = encoder;
+        if (geometryArrayUploadDiagnostic) {
+            Metallum.LOGGER.info("METALLUM_BENCHMARK EVENT=ENTITY_ARRAY_ENCODER phase=RENDER_RESUME pid={} submit={} encoder={} color={} depth={}",
+                    ProcessHandle.current().pid(), currentSubmitIndex(), encoder.getClass().getSimpleName(), colorAttachment.address(), depthAttachment.address());
+            geometryArrayUploadDiagnostic = false;
+        }
         renderColorAttachment = colorAttachment;
+        renderSparseMiss = sparseMiss;
+        renderSparseMissErase = sparseErase;
         renderSemanticAttachment = semanticHandle;
         renderDepthAttachment = depthAttachment;
         if (fusePendingSeed && seed != null) {
@@ -380,13 +706,13 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                     depthAttachment,
                     viewportWidth,
                     viewportHeight,
-                    clearColorEnabled ? COLOR_CLEAR : COLOR_LOAD,
+                    loadClearColor ? COLOR_CLEAR : COLOR_LOAD,
                     clearColorRed,
                     clearColorGreen,
                     clearColorBlue,
                     clearColorAlpha,
                     clearSemantic ? 1 : 0,
-                    clearDepthEnabled ? 1 : 0,
+                    loadClearDepth ? 1 : 0,
                     clearDepthValue,
                     this.gpuTimingStage.nativeId()
             );
@@ -396,20 +722,27 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             renderSemanticAttachment = semanticHandle;
             renderDepthAttachment = depthAttachment;
         }
+        if (regionalClear && !regionalClearEncoded) {
+            encoder.clearDraw(colorAttachment, depthAttachment, viewportWidth, viewportHeight,
+                    clearColorEnabled, clearColorRed, clearColorGreen, clearColorBlue, clearColorAlpha,
+                    clearDepthEnabled, clearDepthValue, area.x(), area.y(), area.width(), area.height());
+            currentRenderPass.invalidateEncoderState();
+        }
         return encoder;
     }
 
     @Override
     public @NonNull RenderPassBackend createRenderPass(final RenderPassDescriptor descriptor) {
+        RenderPass.RenderArea renderArea = descriptor.renderArea;
         RenderPassDescriptor.Attachment<Optional<Vector4fc>> colorAttachment = descriptor.colorAttachments().getFirst();
         GpuTextureView colorTexture = colorAttachment.textureView();
         Optional<Vector4fc> colorClear = colorAttachment.clearValue();
         MetalGpuTexture colorTex = (MetalGpuTexture) colorTexture.texture();
         Vector4fc pendingColor = pendingColorClears.get(colorTex);
-        if (pendingColor != null && isFullTextureView(colorTexture) && colorClear.isEmpty()) {
+        if (pendingColor != null && isFullTextureView(colorTexture) && renderArea.fillsTexture(colorTexture) && colorClear.isEmpty()) {
             pendingColorClears.remove(colorTex);
             colorClear = Optional.of(pendingColor);
-        } else if (pendingColor != null && colorClear.isEmpty()) {
+        } else if (pendingColor != null && (colorClear.isEmpty() || !renderArea.fillsTexture(colorTexture))) {
             flushPendingClear(colorTex);
         } else {
             pendingColorClears.remove(colorTex);
@@ -422,10 +755,10 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         if (depthAttachment != null) {
             MetalGpuTexture metalDepth = (MetalGpuTexture) depthTexture.texture();
             Double pendingDepth = pendingDepthClears.get(metalDepth);
-            if (pendingDepth != null && isFullTextureView(depthTexture) && depthClear.isEmpty()) {
+            if (pendingDepth != null && isFullTextureView(depthTexture) && renderArea.fillsTexture(depthTexture) && depthClear.isEmpty()) {
                 pendingDepthClears.remove(metalDepth);
                 depthClear = OptionalDouble.of(pendingDepth);
-            } else if (pendingDepth != null && depthClear.isEmpty()) {
+            } else if (pendingDepth != null && (depthClear.isEmpty() || !renderArea.fillsTexture(depthTexture))) {
                 flushPendingClear(metalDepth);
             } else {
                 pendingDepthClears.remove(metalDepth);
@@ -433,8 +766,6 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             metalDepth.markContentsDirty();
         }
 
-        assert descriptor.renderArea != null;
-        RenderPass.RenderArea renderArea = descriptor.renderArea;
         MetalRenderPass renderPass = new MetalRenderPass(
                 device,
                 this,
@@ -470,6 +801,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         prepareTextureForRead(source);
         submitRenderPass();
         materializePendingUiSeed();
+        this.device.syncColorGradingOnRenderThread();
         endEncoder();
         MTLCommandBuffer commandBuffer = commandBuffer();
         this.rendererGenerationPresentationResolved = true;
@@ -480,6 +812,8 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                 this.commandBufferMaterialCoverageEpoch,
                 MetallumMaterialPreflightGate.epoch()
         )) {
+            this.lastInterpolationPreparationStatus =
+                    FrameInterpolationCommitBoundary.Status.BYPASS_GENERATION;
             return MTLCommandBuffer.PresentResult.STALE_GENERATION;
         }
         MetalDevice.HdrSceneInputs sceneInputs = this.device.consumeHdrSceneInputs(source);
@@ -511,6 +845,36 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                                         hdrConfig.bloomStrength()
                                 )
                         );
+        this.lastInterpolationPreparationStatus = interpolation;
+        if (PRESENT_FRESHNESS_DIAGNOSTIC_ENABLED
+                && PRESENT_FRESHNESS_CONFIG_LOGGED.compareAndSet(false, true)) {
+            String l6Property = System.getProperty(L6TemporalShadowExperiment.PROPERTY);
+            String l6Environment = System.getenv(L6TemporalShadowExperiment.ENVIRONMENT);
+            String l6Source = l6Property != null && !l6Property.isBlank()
+                    ? "jvm-property"
+                    : (l6Environment != null && !l6Environment.isBlank() ? "environment" : "saved-setting");
+            Metallum.LOGGER.info(
+                    "PRESENT_FRESHNESS_CONFIG cb={} submit={} mode={} spatial={} temporal={} fi_status={} fi_prepared={} source={}x{} source_encoding={} material_hdr={} scene_present={} ui_present={} l6_enabled={} l6_saved={} l6_source={} l6_property={} l6_environment={}",
+                    commandBuffer.handle().address(),
+                    this.currentSubmitIndex,
+                    outputMode,
+                    MetalFxUpscaling.isSpatialPathActive(),
+                    MetalFxTemporalScaling.isActive(),
+                    interpolation.name(),
+                    interpolation.prepared(),
+                    source.getWidth(0),
+                    source.getHeight(0),
+                    this.device.capturedFrameSourceEncoding(source),
+                    this.device.isMaterialGenerationActive(),
+                    !MetalNativeBridge.isNullHandle(sceneInputs.scene()),
+                    !MetalNativeBridge.isNullHandle(sceneInputs.ui()),
+                    L6TemporalShadowExperiment.enabled(),
+                    L6TemporalShadowExperimentConfig.isEnabled(),
+                    l6Source,
+                    l6Property == null ? "unset" : l6Property,
+                    l6Environment == null ? "unset" : l6Environment
+            );
+        }
         // A prepared ticket owns both generated and real presentation.  Do
         // not acquire a Java-side drawable here: that would create a second
         // presenter and break the coordinator's ordered fail-open schedule.
@@ -562,6 +926,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             final MetalGpuTexture destination,
             final int sourceEncoding,
             final MemorySegment sceneDepthTexture,
+            final MetalGpuTexture firstPersonDepth,
             final MemorySegment semanticTexture,
             final boolean hdrPrecomposeEnabled,
             final boolean perceptualScalingEnabled,
@@ -579,10 +944,30 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         pendingDepthClears.remove(destination);
         destination.markContentsDirty();
         endEncoder();
+        var worldOutput = this.device.admittedOutputExtent();
         boolean deferHdrUiSeed = (MetalFxUpscaling.isSpatialPathActive() || MetalFxTemporalScaling.isActive())
-                && hdrPrecomposeEnabled;
+                && hdrPrecomposeEnabled
+                && (worldOutput == null || (destination.getWidth(0) == worldOutput.width()
+                        && destination.getHeight(0) == worldOutput.height()));
         boolean materialGenerationActive = this.device.isMaterialGenerationActive();
-        int result = commandBuffer().encodeHdrUiBackdrop(
+        if (this.signedMetalLabFrame != null && this.signedMetalLabFrame.targets(source.nativeHandle())
+                && !this.signedMetalLabFrame.sealed()) {
+            // The finite r3 controller admits only the direct native actual-HDR precompose seam.
+            // Scaling, deferred UI seed and other readers need separate order proofs.
+            if (materialGenerationActive && sourceEncoding == 2 && hdrPrecomposeEnabled
+                    && !MetalFxUpscaling.isSpatialPathActive() && !MetalFxTemporalScaling.isActive()) {
+                this.signedMetalLabFrame.sealBeforeNativeHdr(sourceEncoding,this.device.hdrOutputMode().nativeValue());
+            } else {
+                this.signedMetalLabFrame.cancel("UNSUPPORTED_HDR_ROUTE");
+            }
+        }
+        MTLCommandBuffer activeCommandBuffer = commandBuffer();
+        if (firstPersonDepth != null && !firstPersonDepth.isClosed()) {
+            MetalNativeBridge.metallum_publish_temporal_first_person_depth(
+                    activeCommandBuffer.handle(), firstPersonDepth.nativeHandle()
+            );
+        }
+        int result = activeCommandBuffer.encodeHdrUiBackdrop(
                 source.nativeHandle(),
                 destination.nativeHandle(),
                 sceneDepthTexture,
@@ -598,6 +983,10 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                 hdrConfig.hdrStrength(),
                 hdrConfig.bloomStrength()
         );
+        this.device.observeSignedMetalLabHdr(source, result > 0 && materialGenerationActive
+                && sourceEncoding == 2 && hdrPrecomposeEnabled && !MetalFxUpscaling.isSpatialPathActive()
+                && !MetalFxTemporalScaling.isActive()
+                && (this.device.hdrOutputMode().nativeValue() == 1 || this.device.hdrOutputMode().nativeValue() == 2));
         if (result == 2 && deferHdrUiSeed) {
             this.pendingUiSeeds.arm(new PendingUiSeed(
                     source,
@@ -746,6 +1135,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     @Override
     public void clearColorTexture(final @NonNull GpuTexture colorTexture, final @NonNull Vector4fc clearColor) {
         MetalGpuTexture color = (MetalGpuTexture) colorTexture;
+        signedMetalLabOutsideWrite(color, "CLEAR_COLOR_TEXTURE");
         materializePendingUiSeedForRead(color);
         pendingColorClears.put(color, new Vector4f(clearColor));
     }
@@ -754,6 +1144,8 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     public void clearColorAndDepthTextures(final @NonNull GpuTexture colorTexture, final @NonNull Vector4fc clearColor, final @NonNull GpuTexture depthTexture, final double clearDepth) {
         MetalGpuTexture color = (MetalGpuTexture) colorTexture;
         MetalGpuTexture depth = (MetalGpuTexture) depthTexture;
+        signedMetalLabOutsideWrite(color, "CLEAR_COLOR_AND_DEPTH_COLOR");
+        signedMetalLabOutsideWrite(depth, "CLEAR_COLOR_AND_DEPTH_DEPTH");
         materializePendingUiSeedForRead(color);
         pendingColorClears.put(color, new Vector4f(clearColor));
         pendingDepthClears.put(depth, clearDepth);
@@ -772,6 +1164,8 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     ) {
         MetalGpuTexture color = (MetalGpuTexture) colorTexture;
         MetalGpuTexture depth = (MetalGpuTexture) depthTexture;
+        signedMetalLabOutsideWrite(color, "CLEAR_COLOR_AND_DEPTH_REGION_COLOR");
+        signedMetalLabOutsideWrite(depth, "CLEAR_COLOR_AND_DEPTH_REGION_DEPTH");
         materializePendingUiSeedForRead(color);
         Vector4fc clearColorCopy = new Vector4f(clearColor);
         if (isFullTextureRegion(color, depth, regionX, regionY, regionWidth, regionHeight)) {
@@ -802,7 +1196,53 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
 
     @Override
     public void clearDepthTexture(final @NonNull GpuTexture depthTexture, final double clearDepth) {
+        clearDepthTextureAtSite(depthTexture, clearDepth, this.signedMetalLabPreHandDepthClearTag
+                ? "GAME_RENDERER_RENDERLEVEL_PRE_HAND" : "CLEAR_DEPTH_TEXTURE");
+    }
+
+    /** Caller metadata only. The original Minecraft CommandEncoder wrapper still issues the
+     * ordinary clear; its validation/profiler/backend forwarding remain in place. */
+    public void tagSignedMetalLabPreHandDepthClear(boolean active) {
+        this.signedMetalLabPreHandDepthClearTag = active;
+    }
+
+    private void clearDepthTextureAtSite(final GpuTexture depthTexture, final double clearDepth, String writeSite) {
+        if (this.signedMetalLabPreHandDepthClearTag && this.signedMetalLabFrame != null) {
+            resolveSignedMetalLabBeforeHand((MetalGpuTexture) depthTexture);
+        }
+        signedMetalLabOutsideWrite((MetalGpuTexture) depthTexture, writeSite);
         pendingDepthClears.put((MetalGpuTexture) depthTexture, clearDepth);
+    }
+
+    /** Only the existing GameRenderer pre-hand hook may finish world coverage. Raster stores
+     * and fence update precede resolve; the original wrapper clear/hand/UI order then continues.
+     * No new scene/depth/packet resource, commit, wait or in-flight release. */
+    private void resolveSignedMetalLabBeforeHand(MetalGpuTexture actualDepth) {
+        SignedMetalLabFrame frame = this.signedMetalLabFrame;
+        if (frame == null) return;
+        if (this.commandBuffer == null || !frame.activeFor(this.commandBuffer.handle())
+                || !frame.matchesDepth(actualDepth.nativeHandle()) || !this.device.isMaterialWorldPassActive()
+                || !this.device.isMaterialHdrGenerationActive() || HdrSceneState.sourceEncoding().nativeValue() != 2
+                || MetalFxUpscaling.isSpatialPathActive() || MetalFxTemporalScaling.isActive()) {
+            abandonSignedMetalLabFrame("PRE_HAND_BOUNDARY_CONTRACT"); return;
+        }
+        submitRenderPass();
+        endEncoder();
+        if (this.commandBuffer == null || !frame.activeFor(this.commandBuffer.handle())) {
+            abandonSignedMetalLabFrame("PRE_HAND_COMMAND_BUFFER_CHANGED"); return;
+        }
+        try {
+            if (frame.sealBeforeNativeHdr(2, this.device.hdrOutputMode().nativeValue())
+                    && frame.resolveBeforeHand(this.fence)) {
+                // Success MUST detach without cancel: native frame/lease stay encoded and pinned
+                // to ordinary completion. Generation owner's attemptedSubmit prevents a restart.
+                this.signedMetalLabFrame = null;
+                return;
+            }
+        } catch (RuntimeException revokedSource) {
+            frame.cancel("PRE_HAND_RESOLVE_EXCEPTION");
+        }
+        abandonSignedMetalLabFrame("PRE_HAND_RESOLVE_REFUSED");
     }
 
     int encodeSodiumLightLegacyPatchBatch(final List<SodiumLightLegacyPatchBatch.Patch> patches) {
@@ -1023,6 +1463,42 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         copyTextureToBuffer(source, destination, offset, callback, mipLevel, 0, 0, source.getWidth(mipLevel), source.getHeight(mipLevel));
     }
 
+    /** Bounded explicit benchmark diagnostic; preserves actual native FP16 bits, without a wait. */
+    public static long copyGiVisualImageProbe(
+            final GpuTexture source, final GpuBuffer destination,
+            final int x, final int y, final int width, final int height,
+            final int rowBytes, final Runnable completion
+    ) {
+        if (!"1".equals(System.getenv("METALLUM_BENCHMARK"))
+                || !"1".equals(System.getenv("METALLUM_GI_VISUAL_IMAGE_PROBE"))) {
+            throw new IllegalStateException("GI image readback requires explicit benchmark isolation");
+        }
+        com.mojang.blaze3d.systems.RenderSystem.assertOnRenderThread();
+        if (!(source instanceof MetalGpuTexture texture)
+                || !(destination instanceof MetalGpuBuffer buffer)
+                || texture.isClosed() || buffer.isClosed()
+                || !buffer.hasCpuVisibleStorage()
+                || width <= 0 || width > 128 || height <= 0 || height > 128
+                || x < 0 || y < 0 || (long) x + width > source.getWidth(0)
+                || (long) y + height > source.getHeight(0)
+                || rowBytes < width * 8 || rowBytes > 1024 || rowBytes % 256 != 0
+                || (long) rowBytes * height > buffer.size()) {
+            throw new IllegalArgumentException("Invalid bounded GI FP16 image probe");
+        }
+        java.util.Objects.requireNonNull(completion, "completion");
+        MetalCommandEncoder encoder = MetalDevice.getInstance().createCommandEncoder();
+        encoder.submitRenderPass();
+        encoder.prepareTextureForRead(texture);
+        MTLBlitCommandEncoder blit = encoder.blitCommandEncoder();
+        int status = MetalNativeBridge.metallum_gi_visual_image_copy_v1(
+                encoder.commandBuffer().handle(), blit.handle(), texture.nativeHandle(), buffer.nativeHandle(),
+                x, y, width, height, rowBytes
+        );
+        if (status != 1) throw new IllegalStateException("Native GI image probe rejected: " + status);
+        encoder.queueForDestroy(completion);
+        return encoder.currentSubmitIndex;
+    }
+
     @Override
     public void copyTextureToBuffer(
             final @NonNull GpuTexture source,
@@ -1080,13 +1556,47 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                 srcTexture.nativeHandle(),
                 dstTexture.nativeHandle(),
                 mipLevel,
+                0L,
                 sourceX,
                 sourceY,
+                0L,
                 destX,
                 destY,
                 width,
                 height
         );
+    }
+
+    /** Slice-aware texture copy used only for immutable entity texture-array generation uploads. */
+    void copyTextureToTextureSlice(final GpuTexture source, final GpuTexture destination,
+            final int mipLevel, final int sourceSlice, final int destinationSlice) {
+        if (mipLevel < 0 || mipLevel >= source.getMipLevels() || mipLevel >= destination.getMipLevels()
+                || source.getWidth(mipLevel) != destination.getWidth(mipLevel)
+                || source.getHeight(mipLevel) != destination.getHeight(mipLevel)) {
+            throw new IllegalArgumentException("texture-array copy source/destination shape mismatch");
+        }
+        copyTextureToTextureSlice(source, destination, mipLevel, sourceSlice, destinationSlice,
+                source.getWidth(mipLevel), source.getHeight(mipLevel));
+    }
+
+    /** Copies a logical layer from the top-left of either a native image or an older padded array. */
+    void copyTextureToTextureSlice(final GpuTexture source, final GpuTexture destination,
+            final int mipLevel, final int sourceSlice, final int destinationSlice, final int width, final int height) {
+        if (mipLevel < 0 || mipLevel >= source.getMipLevels() || mipLevel >= destination.getMipLevels()
+                || sourceSlice < 0 || sourceSlice >= source.getDepthOrLayers()
+                || destinationSlice < 0 || destinationSlice >= destination.getDepthOrLayers()
+                || source.getFormat() != destination.getFormat() || width <= 0 || height <= 0
+                || width > source.getWidth(mipLevel) || width > destination.getWidth(mipLevel)
+                || height > source.getHeight(mipLevel) || height > destination.getHeight(mipLevel)) {
+            throw new IllegalArgumentException("texture-array copy extent or slice is outside the texture");
+        }
+        MetalGpuTexture srcTexture = (MetalGpuTexture) source;
+        MetalGpuTexture dstTexture = (MetalGpuTexture) destination;
+        prepareTextureForRead(srcTexture);
+        flushPendingClearForWrite(dstTexture);
+        MTLBlitCommandEncoder blit = blitCommandEncoder();
+        blit.copyFromTextureToTexture(srcTexture.nativeHandle(), dstTexture.nativeHandle(), mipLevel,
+                sourceSlice, 0L, 0L, destinationSlice, 0L, 0L, width, height);
     }
 
     @Override
@@ -1127,7 +1637,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         return snapshot;
     }
 
-    GpuBufferSlice snapshotSodiumIndexedIndirectCommands(
+    public GpuBufferSlice snapshotSodiumIndexedIndirectCommands(
             final long sourceAddress,
             final int byteLength
     ) {
@@ -1138,6 +1648,9 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                 (int) (currentSubmitIndex % MAX_SUBMITS_IN_FLIGHT)
         ];
         GpuBufferSlice snapshot = arena.allocate(device, currentSubmitIndex, byteLength);
+        if (this.workloadTelemetry != null) {
+            com.metallum.client.benchmark.TerrainBatchVolume.record(sourceAddress, byteLength, SunShadowRenderer.isRendering());
+        }
         GpuBufferSlice staging = transientMemory.uploadStagingFromAddress(
                 sourceAddress,
                 byteLength,
@@ -1162,15 +1675,24 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         }
         for (InFlight f : inFlight) {
             if (f != null && f.index == submitIndex) {
-                return MetalNativeBridge.metallum_semaphore_wait(f.completedSemaphore, Math.max(timeoutMs, 0L)) == 0;
+                boolean completed = MetalNativeBridge.metallum_semaphore_wait(
+                        f.completedSemaphore, Math.max(timeoutMs, 0L)) == 0;
+                if (completed) this.completedSubmitIndex = Math.max(this.completedSubmitIndex, submitIndex);
+                return completed;
             }
         }
+        this.completedSubmitIndex = Math.max(this.completedSubmitIndex, submitIndex);
         return true;
+    }
+
+    long completedSubmitIndex() {
+        return this.completedSubmitIndex;
     }
 
     void close() {
         submitRenderPass();
         materializePendingUiSeed();
+        this.device.syncColorGradingOnRenderThread();
         endEncoder();
         this.frameInterpolationCommitBoundary.close();
         for (int slot = 0; slot < inFlight.length; slot++) {
@@ -1180,12 +1702,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                 inFlight[slot] = null;
             }
         }
-        for (int slot = 0; slot < submitSemaphores.length; slot++) {
-            if (!MetalNativeBridge.isNullHandle(submitSemaphores[slot])) {
-                MetalNativeBridge.metallum_release_object(submitSemaphores[slot]);
-                submitSemaphores[slot] = MemorySegment.NULL;
-            }
-        }
+        releaseSubmitSemaphores();
         if (commandBuffer != null) {
             commandBuffer.close();
             commandBuffer = null;
@@ -1202,15 +1719,18 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     }
 
     void waitForSubmittedGpuWork() {
+        waitForSubmittedGpuWork(Long.MAX_VALUE);
+    }
+
+    boolean waitForSubmittedGpuWork(final long timeoutMs) {
         if (commandBuffer != null || currentRenderPass != null || currentEncoder != null) {
             submit();
         } else {
             endEncoder();
         }
         long latestSubmit = currentSubmitIndex - 1L;
-        if (latestSubmit >= MAX_SUBMITS_IN_FLIGHT) {
-            awaitSubmitCompletion(latestSubmit, Long.MAX_VALUE);
-        }
+        return latestSubmit < MAX_SUBMITS_IN_FLIGHT
+                || awaitSubmitCompletion(latestSubmit, timeoutMs);
     }
 
     void waitForPreviouslySubmittedGpuWork() {
@@ -1220,8 +1740,54 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         }
     }
 
+    boolean hasActiveRenderPass() {
+        return this.currentRenderPass != null;
+    }
+
     long currentSubmitIndex() {
         return this.currentSubmitIndex;
+    }
+
+    void captureLodDepth(GpuTexture destination, @Nullable GpuTextureView view, @Nullable GpuBufferSlice slice) {
+        clearLodDepth();
+        if (!(view instanceof MetalGpuTextureView depth) || depth.isClosed() || depth.texture() == destination
+                || depth.texture().getFormat() != GpuFormat.D32_FLOAT
+                || slice == null || slice.length() != 88 || !(slice.buffer() instanceof MetalGpuBuffer buffer)
+                || buffer.isClosed()) return;
+        lodDestination = destination;
+        lodDepth = depth;
+        lodProjection = buffer;
+        lodBacking = buffer.nativeHandle();
+        lodOffset = slice.offset();
+        lodSubmit = currentSubmitIndex();
+    }
+
+    private void clearLodDepth() {
+        lodSubmit = Long.MIN_VALUE;
+        lodDestination = null;
+        lodDepth = null;
+        lodProjection = null;
+        lodBacking = MemorySegment.NULL;
+    }
+
+    private boolean hasLodDepth(GpuTexture depth) {
+        return lodSubmit == currentSubmitIndex() && lodDestination == depth
+                && lodDepth != null && lodProjection != null
+                && !lodDepth.isClosed() && !lodDepth.texture().isClosed() && !lodProjection.isClosed()
+                && lodProjection.nativeHandle().address() == lodBacking.address();
+    }
+
+    private boolean matchesLodDepth(GpuTexture depth) {
+        return hasLodDepth(depth) && lodDepth.baseMipLevel() == 0
+                && lodDepth.texture().getWidth(0) == depth.getWidth(0)
+                && lodDepth.texture().getHeight(0) == depth.getHeight(0);
+    }
+
+    boolean bindCloudLod(MTLRenderCommandEncoder encoder, GpuTexture depth) {
+        if (!matchesLodDepth(depth)) return false;
+        encoder.setTexture(lodDepth.nativeHandle(), DistantCloudDepth.TEXTURE, MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+        encoder.setBuffer(lodBacking, lodOffset, DistantCloudDepth.BUFFER, MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+        return true;
     }
 
     int encodeTemporalDiagnostics(
@@ -1236,14 +1802,19 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         java.lang.foreign.MemorySegment reactiveHandle = outputs.reactive() != null
                 ? outputs.reactive().nativeHandle()
                 : java.lang.foreign.MemorySegment.NULL;
+        boolean useLod = hasLodDepth(depth);
         int status = commandBuffer().encodeTemporalDiagnostics(
                 depth.nativeHandle(),
                 outputs.motion().nativeHandle(),
                 reactiveHandle,
                 classificationHandle,
                 this.device.materialReactiveAvailableForCurrentSubmit(),
-                this.fence
+                this.fence,
+                useLod ? lodDepth.nativeHandle() : MemorySegment.NULL,
+                useLod ? lodBacking : MemorySegment.NULL,
+                useLod ? lodOffset : 0L
         );
+        clearLodDepth();
         if (status == 1) {
             outputs.motion().markContentsDirty();
             if (outputs.reactive() != null) {
@@ -1392,6 +1963,42 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         return resources.encode(commandBuffer(), voxels, atlas, this.fence, upload);
     }
 
+    boolean encodeWaterHiZ(MemorySegment workspace, MetalGpuTexture receiver, MetalGpuTexture color,
+                            MetalGpuTexture depth, MemorySegment view, int viewBytes,
+                            boolean resolveOpaque, boolean waterVisible, boolean glassVisible,
+                            MemorySegment directory, MemorySegment arena,
+                            MetalGpuTextureView blocks, MetalGpuTextureView chests, MemorySegment models,
+                            MetalGpuTexture modelTextures, MetalGpuSampler modelSampler,
+                            @Nullable SunShadowGpuResources environment) {
+        submitRenderPass();
+        prepareTextureForRead(receiver);
+        prepareTextureForRead(color);
+        prepareTextureForRead(depth);
+        if (blocks != null && blocks.texture() instanceof MetalGpuTexture texture) prepareTextureForRead(texture);
+        if (chests != null && chests != blocks && chests.texture() instanceof MetalGpuTexture texture) prepareTextureForRead(texture);
+        if (modelTextures != null) prepareTextureForRead(modelTextures);
+        endEncoder();
+        boolean useLod = matchesLodDepth(depth);
+        return MetalNativeBridge.metallum_reflection_hiz_encode_v7(workspace, commandBuffer().handle(),
+                receiver.nativeHandle(), color.nativeHandle(), depth.nativeHandle(), this.fence,
+                view, viewBytes, MetalGpuTiming.isEnabled() ? 1 : 0,
+                (resolveOpaque ? 1 : 0) | (waterVisible ? 2 : 0) | (glassVisible ? 4 : 0), directory, arena,
+                blocks == null ? MemorySegment.NULL : blocks.nativeHandle(),
+                chests == null ? MemorySegment.NULL : chests.nativeHandle(), models,
+                modelTextures == null ? MemorySegment.NULL : modelTextures.nativeHandle(),
+                modelSampler == null ? MemorySegment.NULL : modelSampler.nativeHandle(),
+                environment == null ? MemorySegment.NULL : environment.environmentBuffer().nativeHandle(),
+                environment == null ? 0 : environment.environmentOffset(currentSubmitIndex()),
+                environment == null ? MemorySegment.NULL : environment.cascadeDepth(0).nativeHandle(),
+                environment == null ? MemorySegment.NULL : environment.cascadeDepth(1).nativeHandle(),
+                environment == null ? MemorySegment.NULL : environment.cascadeDepth(2).nativeHandle(),
+                environment == null ? MemorySegment.NULL : environment.comparisonSampler().nativeHandle(),
+                useLod ? lodDepth.nativeHandle() : MemorySegment.NULL,
+                useLod ? lodBacking : MemorySegment.NULL,
+                useLod ? lodOffset : 0L,
+                (useLod ? device.reflectionFog() : device.inactiveColorSample()).nativeHandle()) == 1;
+    }
+
     void setGpuTimingStage(final MetalGpuTimingStage stage) {
         MetalGpuTimingStage next = stage == null ? MetalGpuTimingStage.NONE : stage;
         if (this.gpuTimingStage == next) {
@@ -1399,6 +2006,17 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         }
         submitRenderPass();
         endEncoder();
+        this.gpuTimingStage = next;
+    }
+
+    void selectOpaqueTerrainTiming(boolean cutout) {
+        if (!MetalGpuTiming.isEnabled()
+                || (this.gpuTimingStage != MetalGpuTimingStage.WORLD_OPAQUE
+                && this.gpuTimingStage != MetalGpuTimingStage.WORLD_CUTOUT)) return;
+        MetalGpuTimingStage next = cutout ? MetalGpuTimingStage.WORLD_CUTOUT : MetalGpuTimingStage.WORLD_OPAQUE;
+        if (this.gpuTimingStage == next) return;
+        endEncoder();
+        if (currentRenderPass != null) currentRenderPass.invalidateEncoderState();
         this.gpuTimingStage = next;
     }
 
@@ -1413,13 +2031,22 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         }
     }
 
+    private void signedMetalLabOutsideWrite(final MetalGpuTexture texture, String writeSite) {
+        if (this.signedMetalLabFrame != null) this.signedMetalLabFrame.outsideWrite(texture.nativeHandle(), writeSite);
+    }
+
     private void flushPendingClearForWrite(final MetalGpuTexture texture) {
+        signedMetalLabOutsideWrite(texture, "FLUSH_PENDING_CLEAR_FOR_WRITE");
         materializePendingUiSeedForRead(texture);
         flushPendingClear(texture);
         texture.markContentsDirty();
     }
 
     boolean prepareTextureForRead(final MetalGpuTexture texture) {
+        if (this.signedMetalLabFrame != null && this.signedMetalLabFrame.targets(texture.nativeHandle())) {
+            // Generic raster/copy/read paths are outside the native HDR correction seam.
+            this.signedMetalLabFrame.cancel("SCENE_READ_BEFORE_HDR");
+        }
         boolean restartedEncoder = materializePendingUiSeedForRead(texture);
         flushPendingClear(texture);
         return restartedEncoder;

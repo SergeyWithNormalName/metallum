@@ -1,5 +1,7 @@
 package com.metallum.client.voxel;
 
+import java.lang.foreign.MemorySegment;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -10,10 +12,16 @@ import java.util.Map;
 public final class VoxelShadowCacheMirror {
     private static final VoxelShadowCacheMirror GLOBAL = new VoxelShadowCacheMirror();
 
+    private static final ShapeProxies EMPTY_SHAPES = new ShapeProxies(Map.of());
+
     private final Map<Key, Brick> bricks = new HashMap<>();
+    private final Map<Key, Brick> shapedBricks = new HashMap<>();
+    private ShapeProxies publishedShapes = EMPTY_SHAPES;
     private long worldGeneration;
     private long clipmapGeneration;
     private long revision;
+    private long terrainRevision;
+    private long lastTerrainChange;
     /**
      * Exact origin contract captured for the most recently native-accepted batch. This lets L6
      * publish partial, logically tagged coverage after a scroll without interpreting a batch
@@ -32,9 +40,13 @@ public final class VoxelShadowCacheMirror {
 
     public synchronized void reset() {
         this.bricks.clear();
+        this.shapedBricks.clear();
+        this.publishedShapes = EMPTY_SHAPES;
         this.worldGeneration = 0L;
         this.clipmapGeneration = 0L;
         this.revision = 0L;
+        this.terrainRevision = 0L;
+        this.lastTerrainChange = 0L;
         this.acceptedClipmap = null;
         this.publishedBricks = null;
         this.publishedSnapshot = null;
@@ -49,6 +61,8 @@ public final class VoxelShadowCacheMirror {
                 || batch.clipmapGeneration() != this.clipmapGeneration;
         if (generationChanged) {
             this.bricks.clear();
+            this.shapedBricks.clear();
+            this.publishedShapes = EMPTY_SHAPES;
             this.worldGeneration = batch.world().generation();
             this.clipmapGeneration = batch.clipmapGeneration();
             this.revision = 0L;
@@ -56,19 +70,39 @@ public final class VoxelShadowCacheMirror {
             this.publishedBricks = null;
             this.publishedSnapshot = null;
         }
+        // Camera scroll changes logical tags. A patch for the same logical brick may
+        // instead be a deferred block edit from an earlier batch of this revision.
+        boolean terrainChanged = generationChanged || batch.terrainRevision() == 0L
+                || batch.terrainRevision() == Long.MAX_VALUE
+                || this.terrainRevision != batch.terrainRevision();
         for (VoxelBrickPatch patch : batch.patches()) {
-            this.bricks.put(
-                    new Key(
-                            patch.level(),
-                            patch.destinationBrickX(),
-                            patch.destinationBrickY(),
-                            patch.destinationBrickZ()
-                    ),
-                    Brick.fromPatch(patch)
+            Key key = new Key(
+                    patch.level(), patch.destinationBrickX(), patch.destinationBrickY(),
+                    patch.destinationBrickZ()
             );
+            Brick brick = Brick.fromPatch(patch);
+            Brick replaced = this.bricks.put(key, brick);
+            if (replaced != null && replaced.logicalX() == brick.logicalX()
+                    && replaced.logicalY() == brick.logicalY()
+                    && replaced.logicalZ() == brick.logicalZ()) {
+                terrainChanged = true;
+            }
+            if (!brick.hasShapeProxies()) {
+                if (this.shapedBricks.remove(key) != null) {
+                    this.publishedShapes = null;
+                }
+                continue;
+            }
+            Brick previous = this.shapedBricks.get(key);
+            if (previous == null || !Arrays.equals(previous.shapeProxyIds, brick.shapeProxyIds)) {
+                this.shapedBricks.put(key, brick);
+                this.publishedShapes = null;
+            }
         }
         this.acceptedClipmap = clipmap;
         this.revision = Math.incrementExact(this.revision);
+        this.terrainRevision = batch.terrainRevision();
+        if (terrainChanged) this.lastTerrainChange = this.revision;
         this.publishedBricks = null;
         this.publishedSnapshot = null;
     }
@@ -90,7 +124,8 @@ public final class VoxelShadowCacheMirror {
             this.publishedBricks = Map.copyOf(this.bricks);
         }
         this.publishedSnapshot = new Snapshot(
-                clipmap, this.revision, this.publishedBricks, true
+                clipmap, this.revision, this.publishedBricks, true, publishShapes(),
+                this.lastTerrainChange
         );
         return this.publishedSnapshot;
     }
@@ -119,9 +154,18 @@ public final class VoxelShadowCacheMirror {
             this.publishedBricks = Map.copyOf(this.bricks);
         }
         this.publishedSnapshot = new Snapshot(
-                this.acceptedClipmap, this.revision, this.publishedBricks, true
+                this.acceptedClipmap, this.revision, this.publishedBricks, true, publishShapes(),
+                this.lastTerrainChange
         );
         return this.publishedSnapshot;
+    }
+
+    private ShapeProxies publishShapes() {
+        if (this.publishedShapes == null) {
+            this.publishedShapes = this.shapedBricks.isEmpty()
+                    ? EMPTY_SHAPES : new ShapeProxies(this.shapedBricks);
+        }
+        return this.publishedShapes;
     }
 
     public static void validateBatchContract(
@@ -173,6 +217,7 @@ public final class VoxelShadowCacheMirror {
         private final byte[] optical;
         private final byte[] chromatic;
         private final short[] shapeProxyIds;
+        private final MemorySegment shapeProxyIdsView;
 
         private Brick(
                 final int logicalX,
@@ -190,8 +235,7 @@ public final class VoxelShadowCacheMirror {
                     || ownedChromatic == null
                     || ownedChromatic.length != VoxelChromaticFilter.packedBytesFor(
                     ownedOptical.length)
-                    || ownedShapeProxyIds == null
-                    || ownedShapeProxyIds.length != ownedOptical.length) {
+                    || (ownedShapeProxyIds != null && ownedShapeProxyIds.length != ownedOptical.length)) {
                 throw new IllegalArgumentException("Invalid L6 cache-mirror brick");
             }
             this.logicalX = logicalX;
@@ -202,6 +246,8 @@ public final class VoxelShadowCacheMirror {
             this.optical = ownedOptical;
             this.chromatic = ownedChromatic;
             this.shapeProxyIds = ownedShapeProxyIds;
+            this.shapeProxyIdsView = ownedShapeProxyIds == null
+                    ? null : MemorySegment.ofArray(ownedShapeProxyIds).asReadOnly();
         }
 
         private static Brick fromPatch(final VoxelBrickPatch patch) {
@@ -213,7 +259,7 @@ public final class VoxelShadowCacheMirror {
                     patch.occupancyWords(),
                     patch.opticalPayload(),
                     patch.chromaticPayload(),
-                    patch.shapeProxyIds()
+                    patch.sharedShapeProxyIds()
             );
         }
 
@@ -246,14 +292,54 @@ public final class VoxelShadowCacheMirror {
         }
 
         public short[] shapeProxyIds() {
-            return this.shapeProxyIds;
+            return this.shapeProxyIds == null ? new short[this.optical.length] : this.shapeProxyIds.clone();
+        }
+
+        public MemorySegment shapeProxyIdsView() {
+            return this.shapeProxyIdsView == null
+                    ? MemorySegment.ofArray(new short[this.optical.length]).asReadOnly()
+                    : this.shapeProxyIdsView;
+        }
+
+        private boolean hasShapeProxies() {
+            return this.shapeProxyIds != null;
+        }
+
+        boolean sameShapeProxies(final Brick other) {
+            return Arrays.equals(this.shapeProxyIds, other.shapeProxyIds);
         }
 
         public short shapeProxyId(final int blockIndex) {
-            if (blockIndex < 0 || blockIndex >= this.shapeProxyIds.length) {
+            if (this.shapeProxyIds == null || blockIndex < 0 || blockIndex >= this.shapeProxyIds.length) {
                 return 0;
             }
             return this.shapeProxyIds[blockIndex];
+        }
+    }
+
+    /** Toroidal shape payloads only. Identity stays stable until an accepted shape changes. */
+    public static final class ShapeProxies {
+        private final Map<Key, Brick> bricks;
+
+        private ShapeProxies(final Map<Key, Brick> bricks) {
+            this.bricks = Map.copyOf(bricks);
+        }
+
+        public Map<Key, Brick> bricks() {
+            return this.bricks;
+        }
+
+        private static ShapeProxies fromBricks(final Map<Key, Brick> bricks) {
+            if (bricks == null) {
+                throw new IllegalArgumentException("Invalid L6 cache-mirror bricks");
+            }
+            Map<Key, Brick> shaped = new HashMap<>();
+            bricks.forEach((key, brick) -> {
+                if (brick.hasShapeProxies()) {
+                    shaped.put(key, brick);
+                }
+            });
+            return shaped.isEmpty() ? EMPTY_SHAPES : new ShapeProxies(shaped);
         }
     }
 
@@ -261,10 +347,29 @@ public final class VoxelShadowCacheMirror {
             VoxelClipmapSnapshot clipmap,
             long revision,
             Map<Key, Brick> bricks,
-            boolean current
+            boolean current,
+            ShapeProxies shapeProxies,
+            long lastTerrainChange
     ) {
+        public Snapshot(
+                final VoxelClipmapSnapshot clipmap, final long revision,
+                final Map<Key, Brick> bricks, final boolean current
+        ) {
+            this(clipmap, revision, bricks, current, ShapeProxies.fromBricks(bricks), 0L);
+        }
+
+        /** Only a clipmap scroll can change the selected level without changing the scene. */
+        public boolean scrolledWithoutEditsSince(final Snapshot previous) {
+            return previous != null && current && previous.current
+                    && revision > previous.revision && lastTerrainChange > 0L
+                    && lastTerrainChange == previous.lastTerrainChange
+                    && clipmap.clipmapGeneration() == previous.clipmap.clipmapGeneration()
+                    && clipmap.world().equals(previous.clipmap.world())
+                    && !clipmap.levels().equals(previous.clipmap.levels());
+        }
+
         public Snapshot {
-            if (clipmap == null || revision <= 0L || bricks == null) {
+            if (clipmap == null || revision <= 0L || bricks == null || shapeProxies == null) {
                 throw new IllegalArgumentException("Invalid L6 cache-mirror snapshot");
             }
             bricks = Map.copyOf(bricks);

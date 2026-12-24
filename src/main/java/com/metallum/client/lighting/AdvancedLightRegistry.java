@@ -1,19 +1,31 @@
 package com.metallum.client.lighting;
 
+import com.metallum.Metallum;
 import com.metallum.client.gi.source.GiDirectSourceLayout;
 import com.metallum.client.gi.source.GiStaticSourceSnapshot;
 import com.metallum.client.gi.source.GiStaticSourceState;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2LongMap;
+import it.unimi.dsi.fastutil.longs.Long2LongMaps;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.objects.ObjectIterator;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.PriorityQueue;
-import java.util.Set;
+import java.util.RandomAccess;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongPredicate;
 
 import org.jspecify.annotations.Nullable;
 
@@ -25,8 +37,10 @@ public final class AdvancedLightRegistry {
     // already irrecoverably lost. The cached effective list remains compact for dense fluids.
     public static final int MAX_LIGHTS_PER_SECTION = StaticLightSectionScanner.BLOCKS_PER_SECTION;
     public static final int MAX_RESIDENT_SECTIONS = 8192;
+    private static final int SECTION_PREFILTER_MINIMUM_LIGHTS = 4;
     public static final int MAX_DYNAMIC_LIGHTS = 512;
     public static final int MAX_FRAME_LIGHTS = 4096;
+    public static final int GI_REDUCTION_HISTORY_LIMIT = 32;
     static final double RETAINED_ADMISSION_CAMERA_CUT_DISTANCE = 32.0;
 
     private static final double RETAINED_ADMISSION_CAMERA_CUT_DISTANCE_SQUARED =
@@ -54,12 +68,15 @@ public final class AdvancedLightRegistry {
             | Hook.WORLD_LIFECYCLE.bit
             | Hook.RESOURCE_RELOAD.bit;
     private static final AdvancedLightRegistry GLOBAL = new AdvancedLightRegistry();
+    private static final SectionSnapshot[] EMPTY_SECTION_SNAPSHOTS = new SectionSnapshot[0];
+    private static final ThreadLocal<FrameScratch> FRAME_SCRATCH =
+            ThreadLocal.withInitial(FrameScratch::new);
 
     private final AtomicInteger observedHookMask = new AtomicInteger();
     private final int maxResidentSections;
     private long nextWorldGeneration;
     private long nextOwnerToken;
-    private WorldState activeWorld;
+    private volatile WorldState activeWorld;
     private RetiredWorld retiredWorld;
 
     private long worldTransitions;
@@ -78,6 +95,8 @@ public final class AdvancedLightRegistry {
     private long sectionLightOverflows;
     private long frameLightOverflows;
     private long directVisibilityCulls;
+    private long sodiumVisibilityFrames;
+    private long distantMergeFrames;
     private long protectedFrameLightOverflows;
     private long registryFailures;
     private long admissionGeneration;
@@ -249,71 +268,145 @@ public final class AdvancedLightRegistry {
     }
 
     /** Transfers one accepted output into the registry. Returns false for stale/duplicate owners. */
-    public synchronized boolean publishAccepted(final LightSectionCandidate candidate) {
+    public boolean publishAccepted(final LightSectionCandidate candidate) {
         if (candidate == null || !candidate.claimForPublication()) {
-            this.stalePublications++;
+            synchronized (this) {
+                this.stalePublications++;
+            }
             return false;
         }
         LightSectionTask task = candidate.task();
-        if (this.activeWorld == null || !this.activeWorld.token.equals(task.world())) {
-            this.stalePublications++;
-            return false;
-        }
-
-        WorldState world = this.activeWorld;
-        SectionState current = world.sections.get(task.sectionKey());
-        if (current != null && task.ownerToken() <= current.ownerToken) {
-            this.stalePublications++;
-            return false;
-        }
-        Map<Integer, AdvancedLight> nextBase = new HashMap<>();
-        for (LightSectionCandidate.Entry entry : candidate.entries()) {
-            if (nextBase.put(entry.localIndex(), entry.light()) != null) {
-                throw new IllegalStateException("Static candidate contains duplicate local indices");
+        List<LightSectionCandidate.Entry> entries = candidate.entries();
+        final Int2ObjectMap<AdvancedLight> observedBase;
+        final boolean skipPrecompact;
+        synchronized (this) {
+            if (this.activeWorld == null || !this.activeWorld.token.equals(task.world())) {
+                this.stalePublications++;
+                return false;
             }
-        }
-        if (current == null) {
-            if (nextBase.isEmpty()) {
+            WorldState world = this.activeWorld;
+            SectionState current = world.sections.get(task.sectionKey());
+            if (current != null && task.ownerToken() <= current.ownerToken) {
+                this.stalePublications++;
+                return false;
+            }
+            if (current == null && entries.isEmpty()) {
                 world.epoch++;
                 this.acceptedPublications++;
                 return true;
             }
-            if (world.sections.size() >= this.maxResidentSections) {
-                this.residentSectionCapacityDrops++;
-                this.sectionLightOverflows += nextBase.size();
+            observedBase = current == null ? Int2ObjectMaps.emptyMap() : current.base;
+            skipPrecompact = current != null && current.hasSurvivingOverrides(task.baseEpoch());
+        }
+
+        // Build nextBase and (when no surviving overrides exist) precompute clean compaction
+        // outside the registry monitor so workers never stall frame snapshots.
+        final Int2ObjectMap<AdvancedLight> nextBase;
+        final List<AdvancedLight> precompactedLights;
+        final DirectLightFrustum.Bounds precompactedBounds;
+        if (entries.isEmpty()) {
+            nextBase = Int2ObjectMaps.emptyMap();
+            precompactedLights = List.of();
+            precompactedBounds = null;
+        } else {
+            int entryCount = entries.size();
+            Int2ObjectOpenHashMap<AdvancedLight> builtBase = new Int2ObjectOpenHashMap<>(entryCount);
+            ArrayList<AdvancedLight> rawLights = skipPrecompact ? null : new ArrayList<>(entryCount);
+            for (int i = 0; i < entryCount; i++) {
+                LightSectionCandidate.Entry entry = entries.get(i);
+                if (builtBase.put(entry.localIndex(), entry.light()) != null) {
+                    throw new IllegalStateException("Static candidate contains duplicate local indices");
+                }
+                if (rawLights != null) {
+                    rawLights.add(entry.light());
+                }
+            }
+            nextBase = builtBase;
+            if (rawLights != null) {
+                long startCompaction = BENCHMARK_TELEMETRY_ENABLED ? System.nanoTime() : 0L;
+                precompactedLights = DenseBlockLightCompactor.compact(
+                        task.world().dimensionId(),
+                        rawLights
+                ).lights();
+                precompactedBounds = precompactedLights.size() < SECTION_PREFILTER_MINIMUM_LIGHTS
+                        ? null
+                        : DirectLightFrustum.boundsOf(precompactedLights);
+                if (BENCHMARK_TELEMETRY_ENABLED) {
+                    AdvancedLightRegistry.global().recordCompactionTime(System.nanoTime() - startCompaction);
+                }
+            } else {
+                precompactedLights = null;
+                precompactedBounds = null;
+            }
+        }
+
+        // Published base maps are replaced, never mutated. Reuse this comparison if
+        // no newer base was installed while the candidate was being compacted.
+        final boolean observedBaseChanged = !sameStaticBase(observedBase, nextBase);
+        synchronized (this) {
+            if (this.activeWorld == null || !this.activeWorld.token.equals(task.world())) {
+                this.stalePublications++;
                 return false;
             }
-            current = new SectionState();
-            world.sections.put(task.sectionKey(), current);
+            WorldState world = this.activeWorld;
+            SectionState current = world.sections.get(task.sectionKey());
+            if (current != null && task.ownerToken() <= current.ownerToken) {
+                this.stalePublications++;
+                return false;
+            }
+            if (current == null) {
+                if (nextBase.isEmpty()) {
+                    world.epoch++;
+                    this.acceptedPublications++;
+                    return true;
+                }
+                if (world.sections.size() >= this.maxResidentSections) {
+                    this.residentSectionCapacityDrops++;
+                    this.sectionLightOverflows += nextBase.size();
+                    return false;
+                }
+                current = new SectionState(task.sectionKey());
+                world.sections.put(task.sectionKey(), current);
+            }
+            boolean staticContentChanged = (current.base == observedBase ? observedBaseChanged
+                            : !sameStaticBase(current.base, nextBase))
+                    || current.hasSourceOverrides();
+            current.base = nextBase;
+            current.baseEpoch = task.baseEpoch();
+            current.ownerToken = task.ownerToken();
+            current.pruneOverridesAtOrBefore(task.baseEpoch());
+            if (current.base.isEmpty() && !current.hasOverrides()) {
+                world.sections.remove(task.sectionKey());
+                world.snapshotsDirty = true;
+            } else if (!current.hasOverrides() && precompactedLights != null) {
+                // Even when the physical inputs match, consumers of the frame and
+                // static queries must see the generation of the newly accepted mesh.
+                current.installCleanCompaction(precompactedLights, precompactedBounds);
+                world.snapshotsDirty = true;
+            } else {
+                current.invalidateCompaction();
+                current.compactedLights(world.token.dimensionId());
+                world.snapshotsDirty = true;
+            }
+            world.epoch++;
+            if (staticContentChanged) {
+                world.staticEpoch++;
+            }
+            this.acceptedPublications++;
+            return true;
         }
-        boolean staticContentChanged = !current.overrides.isEmpty()
-                || !sameStaticBase(current.base, nextBase);
-        current.base = nextBase;
-        current.baseEpoch = task.baseEpoch();
-        current.ownerToken = task.ownerToken();
-        current.overrides.entrySet().removeIf(entry -> entry.getValue().epoch <= task.baseEpoch());
-        current.invalidateCompaction();
-        if (current.base.isEmpty() && current.overrides.isEmpty()) {
-            world.sections.remove(task.sectionKey());
-        }
-        world.epoch++;
-        if (staticContentChanged) {
-            world.staticEpoch++;
-        }
-        this.acceptedPublications++;
-        return true;
     }
 
     /** Generation is lifecycle metadata; G3 changes only when physical light inputs change. */
     private static boolean sameStaticBase(
-            final Map<Integer, AdvancedLight> first,
-            final Map<Integer, AdvancedLight> second
+            final Int2ObjectMap<AdvancedLight> first,
+            final Int2ObjectMap<AdvancedLight> second
     ) {
         if (first.size() != second.size()) {
             return false;
         }
-        for (Map.Entry<Integer, AdvancedLight> entry : first.entrySet()) {
-            AdvancedLight other = second.get(entry.getKey());
+        for (Int2ObjectMap.Entry<AdvancedLight> entry : Int2ObjectMaps.fastIterable(first)) {
+            AdvancedLight other = second.get(entry.getIntKey());
             if (other == null || !sameStaticLight(entry.getValue(), other)) {
                 return false;
             }
@@ -358,6 +451,36 @@ public final class AdvancedLightRegistry {
             final long stableId,
             final LightTemplate replacement
     ) {
+        // Without the previous emission profile a null replacement is a possible removal.
+        applyBlockChange(worldIdentity, dimensionId, sectionKey, localIndex, stableId,
+                replacement, false, false);
+    }
+
+    public synchronized void recordBlockChange(
+            final Object worldIdentity,
+            final String dimensionId,
+            final long sectionKey,
+            final int localIndex,
+            final long stableId,
+            final LightTemplate replacement,
+            final boolean reducesEmission
+    ) {
+        // The committed-state hook uses MinecraftLightPolicy for BOTH block and fluid light.
+        // No replacement and no reduction together prove both states were non-emitting.
+        applyBlockChange(worldIdentity, dimensionId, sectionKey, localIndex, stableId,
+                replacement, reducesEmission, replacement == null && !reducesEmission);
+    }
+
+    private void applyBlockChange(
+            final Object worldIdentity,
+            final String dimensionId,
+            final long sectionKey,
+            final int localIndex,
+            final long stableId,
+            final LightTemplate replacement,
+            final boolean reducesEmission,
+            final boolean unlitTransition
+    ) {
         if (localIndex < 0 || localIndex >= StaticLightSectionScanner.BLOCKS_PER_SECTION) {
             throw new IllegalArgumentException("localIndex is outside a 16^3 section");
         }
@@ -367,8 +490,13 @@ public final class AdvancedLightRegistry {
         LightWorldToken token = this.openWorld(worldIdentity, dimensionId);
         WorldState world = requireActive(token);
         long mutationEpoch = ++world.epoch;
-        world.staticEpoch++;
         SectionState section = world.sections.get(sectionKey);
+        // Always publish a tombstone so an earlier worker cannot resurrect an emitter.
+        // An already dark slot has no light input to recompact or rehash across all G3
+        // cascades. Geometry invalidation follows its own G2 and L5 paths.
+        boolean sourceChange = !unlitTransition || (section != null && section.hasSourceAt(localIndex));
+        if (sourceChange) world.staticEpoch++;
+        if (reducesEmission) world.recordLightReduction(sectionKey);
         if (section == null) {
             if (world.sections.size() >= this.maxResidentSections) {
                 this.residentSectionCapacityDrops++;
@@ -382,14 +510,17 @@ public final class AdvancedLightRegistry {
                 }
                 return;
             }
-            section = new SectionState();
+            section = new SectionState(sectionKey);
             world.sections.put(sectionKey, section);
         }
         AdvancedLight light = replacement == null
                 ? null
                 : replacement.materialize(stableId, mutationEpoch);
-        section.overrides.put(localIndex, new Override(mutationEpoch, light));
-        section.invalidateCompaction();
+        section.putOverride(localIndex, new BlockOverride(mutationEpoch, light, sourceChange));
+        if (sourceChange) {
+            section.invalidateCompaction();
+            world.snapshotsDirty = true;
+        }
         this.blockOverrides++;
     }
 
@@ -418,12 +549,13 @@ public final class AdvancedLightRegistry {
             this.activeWorld.sections.remove(sectionKey);
             this.activeWorld.epoch++;
             this.activeWorld.staticEpoch++;
+            this.activeWorld.snapshotsDirty = true;
             this.sectionUnloads++;
             return true;
         }
         if (this.retiredWorld != null && this.retiredWorld.identity == worldIdentity) {
-            Long currentOwner = this.retiredWorld.owners.get(sectionKey);
-            if (currentOwner == null || currentOwner != ownerToken) {
+            long currentOwner = this.retiredWorld.owners.get(sectionKey);
+            if (currentOwner == 0L || currentOwner != ownerToken) {
                 return false;
             }
             this.retiredWorld.owners.remove(sectionKey);
@@ -457,7 +589,7 @@ public final class AdvancedLightRegistry {
     }
 
     /** Produces a camera-relative top-K view without a retained native-admission prefix. */
-    public synchronized LightFrameSnapshot snapshotForFrame(
+    public LightFrameSnapshot snapshotForFrame(
             final double cameraX,
             final double cameraY,
             final double cameraZ,
@@ -471,7 +603,7 @@ public final class AdvancedLightRegistry {
      * whole-light admission consumes that camera-independent prefix before the remaining
      * camera-relative candidates.
      */
-    public synchronized LightFrameSnapshot snapshotForFrame(
+    public LightFrameSnapshot snapshotForFrame(
             final double cameraX,
             final double cameraY,
             final double cameraZ,
@@ -485,18 +617,20 @@ public final class AdvancedLightRegistry {
                 maxLights,
                 admissionLimit
         );
-        return snapshotForFrameLocked(
+        return this.collectFrameSnapshot(
                 cameraX,
                 cameraY,
                 cameraZ,
                 maxLights,
                 admissionLimit,
-                null
+                null,
+                null,
+                false
         );
     }
 
     /** Produces a direct-light frame whose bounded membership is conservative-view aware. */
-    public synchronized LightFrameSnapshot snapshotForFrame(
+    public LightFrameSnapshot snapshotForFrame(
             final DirectLightFrustum frustum,
             final int maxLights,
             final int admissionLimit
@@ -511,13 +645,15 @@ public final class AdvancedLightRegistry {
                 maxLights,
                 admissionLimit
         );
-        return snapshotForFrameLocked(
+        return this.collectFrameSnapshot(
                 frustum.cameraX(),
                 frustum.cameraY(),
                 frustum.cameraZ(),
                 maxLights,
                 admissionLimit,
-                frustum
+                frustum,
+                null,
+                false
         );
     }
 
@@ -526,7 +662,7 @@ public final class AdvancedLightRegistry {
      * means the caller must resolve a Vanilla generation instead of publishing an empty
      * Advanced-lighting frame.
      */
-    public synchronized @Nullable LightFrameSnapshot snapshotForFrameIfHealthy(
+    public @Nullable LightFrameSnapshot snapshotForFrameIfHealthy(
             final double cameraX,
             final double cameraY,
             final double cameraZ,
@@ -581,6 +717,32 @@ public final class AdvancedLightRegistry {
         return this.healthy && this.activeWorld != null
                 && this.activeWorld.token.equals(expectedWorld)
                 && this.activeWorld.staticEpoch == expectedEpoch;
+    }
+
+    /** Latest committed removal or reduction of a placed light in this exact world. */
+    public synchronized long blockLightReductionEpochForGi(final LightWorldToken world) {
+        return this.activeWorld != null && this.activeWorld.token.equals(world)
+                ? this.activeWorld.blockLightReductionEpoch : 0L;
+    }
+
+    /**
+     * Copies the sections of all reductions still unacknowledged by the GI receiver.
+     * A lost journal prefix cannot prove which parts of old lighting are still valid.
+     */
+    public synchronized int copyBlockLightReductionSectionsForGi(
+            final LightWorldToken world, final long afterEpoch, final long[] sections
+    ) {
+        if (this.activeWorld == null || !this.activeWorld.token.equals(world)
+                || afterEpoch < this.activeWorld.overwrittenReductionEpoch) {
+            return -1;
+        }
+        int count = 0;
+        for (int index = 0; index < GI_REDUCTION_HISTORY_LIMIT; index++) {
+            if (this.activeWorld.reductionEpochs[index] <= afterEpoch) continue;
+            if (count == sections.length) return -1;
+            sections[count++] = this.activeWorld.reductionSections[index];
+        }
+        return count;
     }
 
     public synchronized GiStaticSourceSnapshot queryStaticSourcesForGi(
@@ -643,9 +805,19 @@ public final class AdvancedLightRegistry {
             throw new IllegalArgumentException("G3 static-source destination is invalid");
         }
         WorldState world = requireActive(expectedWorld);
+        if (maxSources == 0) return 0;
         int selected = 0;
         for (SectionState section : world.sections.values()) {
-            for (AdvancedLight source : section.compactedLights(world.token.dimensionId())) {
+            List<AdvancedLight> lights = section.compactedLights(world.token.dimensionId());
+            if (!sectionMayIntersectGiQuery(section.compactedBounds,
+                    minX, minY, minZ, maxX, maxY, maxZ)) continue;
+            for (AdvancedLight source : lights) {
+                // Compaction orders this list by the same comparator as the output.
+                // Once a source cannot enter a full result, neither can the rest of the section.
+                if (selected == maxSources && AdvancedLight.PRIORITY_ORDER.compare(
+                        destination[destinationOffset + selected - 1], source) <= 0) {
+                    break;
+                }
                 if (!GiStaticSourceSnapshot.isStaticSource(source)
                         || !intersectsSphere(source, minX, minY, minZ, maxX, maxY, maxZ)) {
                     continue;
@@ -673,6 +845,126 @@ public final class AdvancedLightRegistry {
         return selected;
     }
 
+    /**
+     * One current-owner traversal for a fixed G3 sixteen-brick XY plane. Caller-owned flat
+     * scratch is temporary: it confers no source/publication authority and retains no cache.
+     * Every selected source still passes the original exact sphere predicate and top-K order.
+     */
+    public synchronized void copyStaticSourcesForGiPlane(
+            final LightWorldToken expectedWorld,
+            final int[] origins,
+            final int cascade,
+            final int brickZ,
+            final AdvancedLight[] destination,
+            final int[] counts
+    ) {
+        if (!this.healthy) {
+            throw new IllegalStateException("Advanced light registry is unhealthy for G3 static sources");
+        }
+        if (origins == null || origins.length < GiDirectSourceLayout.CASCADE_COUNT * 3
+                || brickZ < 0 || brickZ >= GiDirectSourceLayout.BRICKS_PER_AXIS
+                || destination == null
+                || destination.length < GiDirectSourceLayout.STATIC_QUERY_BATCH_SOURCE_COUNT
+                || counts == null || counts.length < GiDirectSourceLayout.STATIC_QUERY_BATCH_BRICKS) {
+            throw new IllegalArgumentException("G3 static-source plane scratch is invalid");
+        }
+        int span = GiDirectSourceLayout.BRICK_EDGE_CELLS
+                * GiDirectSourceLayout.cellSizeBlocks(cascade);
+        int originX = origins[cascade * 3];
+        int originY = origins[cascade * 3 + 1];
+        int minZ = Math.addExact(origins[cascade * 3 + 2], Math.multiplyExact(brickZ, span));
+        // Match brickMinWorldBlock's checked integer origin, including extreme-world rejection.
+        Math.addExact(originX, (GiDirectSourceLayout.BRICKS_PER_AXIS - 1) * span);
+        Math.addExact(originY, (GiDirectSourceLayout.BRICKS_PER_AXIS - 1) * span);
+        WorldState world = requireActive(expectedWorld);
+        Arrays.fill(destination, 0, GiDirectSourceLayout.STATIC_QUERY_BATCH_SOURCE_COUNT, null);
+        Arrays.fill(counts, 0, GiDirectSourceLayout.STATIC_QUERY_BATCH_BRICKS, 0);
+        double maxZ = (double) minZ + span;
+        double planeMaxX = (double) originX + GiDirectSourceLayout.BRICKS_PER_AXIS * span;
+        double planeMaxY = (double) originY + GiDirectSourceLayout.BRICKS_PER_AXIS * span;
+        for (SectionState section : world.sections.values()) {
+            List<AdvancedLight> lights = section.compactedLights(world.token.dimensionId());
+            if (!sectionMayIntersectGiQuery(section.compactedBounds,
+                    originX, originY, minZ, planeMaxX, planeMaxY, maxZ)) continue;
+            for (AdvancedLight source : lights) {
+                if (!GiStaticSourceSnapshot.isStaticSource(source)) continue;
+                double radiusSquared = (double) source.radius() * source.radius();
+                // A necessary component of the unchanged exact predicate. Checking the four
+                // finite brick intervals avoids outward floor/saturation/tangency shortcuts.
+                if (!sphereAxisIntersects(source.z(), radiusSquared, minZ, maxZ)) continue;
+                int xMask = 0;
+                int yMask = 0;
+                for (int axisBrick = 0; axisBrick < GiDirectSourceLayout.BRICKS_PER_AXIS; axisBrick++) {
+                    double minX = (double) originX + axisBrick * span;
+                    double minY = (double) originY + axisBrick * span;
+                    if (sphereAxisIntersects(source.x(), radiusSquared, minX, minX + span)) {
+                        xMask |= 1 << axisBrick;
+                    }
+                    if (sphereAxisIntersects(source.y(), radiusSquared, minY, minY + span)) {
+                        yMask |= 1 << axisBrick;
+                    }
+                }
+                for (int y = 0; y < GiDirectSourceLayout.BRICKS_PER_AXIS; y++) {
+                    if ((yMask & (1 << y)) == 0) continue;
+                    double minY = (double) originY + y * span;
+                    for (int x = 0; x < GiDirectSourceLayout.BRICKS_PER_AXIS; x++) {
+                        if ((xMask & (1 << x)) == 0) continue;
+                        int row = y * GiDirectSourceLayout.BRICKS_PER_AXIS + x;
+                        int offset = row * GiDirectSourceLayout.MAX_STATIC_SOURCES_PER_BRICK;
+                        int selected = counts[row];
+                        // Sorted top-K cannot accept an equal-or-lower ranked source;
+                        // skip the unchanged sphere predicate only for that proven case.
+                        if (selected == GiDirectSourceLayout.MAX_STATIC_SOURCES_PER_BRICK
+                                && AdvancedLight.PRIORITY_ORDER.compare(
+                                destination[offset + selected - 1], source) <= 0) continue;
+                        double minX = (double) originX + x * span;
+                        if (!intersectsSphere(source, minX, minY, minZ,
+                                minX + span, minY + span, maxZ)) continue;
+                        int insertion = 0;
+                        while (insertion < selected && AdvancedLight.PRIORITY_ORDER.compare(
+                                destination[offset + insertion], source) <= 0) {
+                            insertion++;
+                        }
+                        if (insertion >= GiDirectSourceLayout.MAX_STATIC_SOURCES_PER_BRICK) continue;
+                        int copyCount = Math.min(selected,
+                                GiDirectSourceLayout.MAX_STATIC_SOURCES_PER_BRICK - 1) - insertion;
+                        if (copyCount > 0) {
+                            System.arraycopy(destination, offset + insertion,
+                                    destination, offset + insertion + 1, copyCount);
+                        }
+                        destination[offset + insertion] = source;
+                        counts[row] = Math.min(GiDirectSourceLayout.MAX_STATIC_SOURCES_PER_BRICK,
+                                selected + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean sectionMayIntersectGiQuery(
+            final DirectLightFrustum.@Nullable Bounds bounds,
+            final double minX, final double minY, final double minZ,
+            final double maxX, final double maxY, final double maxZ
+    ) {
+        if (bounds == null) return true;
+        // The distance between the two boxes is a lower bound on the distance
+        // from each source center to the query. The cached radius is the maximum
+        // of all radii in the same immutable list. Keep tangencies for the exact filter.
+        double dx = Math.max(0.0, Math.max(bounds.minX() - maxX, minX - bounds.maxX()));
+        double dy = Math.max(0.0, Math.max(bounds.minY() - maxY, minY - bounds.maxY()));
+        double dz = Math.max(0.0, Math.max(bounds.minZ() - maxZ, minZ - bounds.maxZ()));
+        return dx * dx + dy * dy + dz * dz
+                <= bounds.maximumRadius() * bounds.maximumRadius();
+    }
+
+    private static boolean sphereAxisIntersects(
+            final double center, final double radiusSquared,
+            final double minimum, final double maximum
+    ) {
+        double delta = Math.max(minimum, Math.min(maximum, center)) - center;
+        return delta * delta <= radiusSquared;
+    }
+
     private static boolean intersectsSphere(
             final AdvancedLight source,
             final double minX, final double minY, final double minZ,
@@ -684,7 +976,7 @@ public final class AdvancedLightRegistry {
         return dx * dx + dy * dy + dz * dz <= (double) source.radius() * source.radius();
     }
 
-    public synchronized @Nullable LightFrameSnapshot snapshotForFrameIfHealthy(
+    public @Nullable LightFrameSnapshot snapshotForFrameIfHealthy(
             final double cameraX,
             final double cameraY,
             final double cameraZ,
@@ -698,22 +990,31 @@ public final class AdvancedLightRegistry {
                 maxLights,
                 admissionLimit
         );
-        return this.healthy
-                ? snapshotForFrameLocked(
-                        cameraX,
-                        cameraY,
-                        cameraZ,
-                        maxLights,
-                        admissionLimit,
-                        null
-                )
-                : null;
+        return this.collectFrameSnapshot(
+                cameraX,
+                cameraY,
+                cameraZ,
+                maxLights,
+                admissionLimit,
+                null,
+                null,
+                true
+        );
     }
 
-    public synchronized @Nullable LightFrameSnapshot snapshotForFrameIfHealthy(
+    public @Nullable LightFrameSnapshot snapshotForFrameIfHealthy(
             final DirectLightFrustum frustum,
             final int maxLights,
             final int admissionLimit
+    ) {
+        return this.snapshotForFrameIfHealthy(frustum, maxLights, admissionLimit, null);
+    }
+
+    public @Nullable LightFrameSnapshot snapshotForFrameIfHealthy(
+            final DirectLightFrustum frustum,
+            final int maxLights,
+            final int admissionLimit,
+            final @Nullable DenseStaticShadowGroups distantGroups
     ) {
         if (frustum == null) {
             throw new NullPointerException("frustum");
@@ -725,84 +1026,175 @@ public final class AdvancedLightRegistry {
                 maxLights,
                 admissionLimit
         );
-        return this.healthy
-                ? snapshotForFrameLocked(
-                        frustum.cameraX(),
-                        frustum.cameraY(),
-                        frustum.cameraZ(),
-                        maxLights,
-                        admissionLimit,
-                        frustum
-                )
-                : null;
+        return this.collectFrameSnapshot(
+                frustum.cameraX(),
+                frustum.cameraY(),
+                frustum.cameraZ(),
+                maxLights,
+                admissionLimit,
+                frustum,
+                distantGroups,
+                true
+        );
     }
 
-    private LightFrameSnapshot snapshotForFrameLocked(
+    private @Nullable LightFrameSnapshot collectFrameSnapshot(
             final double cameraX,
             final double cameraY,
             final double cameraZ,
             final int maxLights,
             final int admissionLimit,
-            final @Nullable DirectLightFrustum frustum
+            final @Nullable DirectLightFrustum frustum,
+            final @Nullable DenseStaticShadowGroups distantGroups,
+            final boolean requireHealthy
     ) {
-        if (this.activeWorld == null) {
-            return LightFrameSnapshot.empty();
+        final FrameScratch scratch = FRAME_SCRATCH.get();
+        final boolean directVisibility = frustum != null;
+        final WorldState capturedWorld;
+        final Object worldIdentity;
+        final LightWorldToken token;
+        final long capturedEpoch;
+        final long capturedAdmissionGeneration;
+        final SectionSnapshot[] sectionSnapshots;
+        final List<AdvancedLight> dynamicLights;
+        final boolean resetAdmission;
+        final int previousRetainedCount;
+        final long capturedSodiumFrame;
+        final long capturedDistantMergeFrame;
+
+        synchronized (this) {
+            if (requireHealthy && !this.healthy) {
+                return null;
+            }
+            if (this.activeWorld == null) {
+                return LightFrameSnapshot.empty();
+            }
+            capturedWorld = this.activeWorld;
+            worldIdentity = capturedWorld.identity;
+            token = capturedWorld.token;
+            capturedEpoch = capturedWorld.epoch;
+            capturedAdmissionGeneration = this.admissionGeneration;
+            sectionSnapshots = capturedWorld.ensureSnapshots();
+            dynamicLights = capturedWorld.dynamicLights;
+            capturedSodiumFrame = this.sodiumVisibilityFrames;
+            capturedDistantMergeFrame = this.distantMergeFrames;
+            if (directVisibility) {
+                resetAdmission = true;
+                previousRetainedCount = 0;
+            } else {
+                RetainedAdmissionState admission = capturedWorld.retainedAdmission;
+                resetAdmission = admission.requiresReset(
+                        maxLights,
+                        admissionLimit,
+                        cameraX,
+                        cameraY,
+                        cameraZ
+                );
+                if (!resetAdmission && admission.lightCount > 0) {
+                    previousRetainedCount = admission.lightCount;
+                    System.arraycopy(
+                            admission.lightIds,
+                            0,
+                            scratch.previousRetainedOrder,
+                            0,
+                            previousRetainedCount
+                    );
+                } else {
+                    previousRetainedCount = 0;
+                }
+            }
         }
 
-        WorldState world = this.activeWorld;
-        RetainedAdmissionState admission = world.retainedAdmission;
-        boolean directVisibility = frustum != null;
-        boolean resetAdmission = admission.requiresReset(
-                maxLights,
-                admissionLimit,
-                cameraX,
-                cameraY,
-                cameraZ
-        );
-        Set<Long> previousRetainedIds = directVisibility || resetAdmission
-                ? Set.of()
-                : new HashSet<>(admission.lightIds);
-        Map<Long, AdvancedLight> currentRetained = new HashMap<>(
-                Math.max(1, previousRetainedIds.size())
-        );
-        boolean productionFullPool = maxLights == MAX_FRAME_LIGHTS
-                && admissionLimit == maxLights;
-        // Direct snapshots preserve camera relevance all the way through upload: the cluster
-        // builder resolves its local cap by ascending upload index. A camera-independent re-sort
-        // here would therefore undo visibility-aware selection inside dense overlapping clusters.
-        Comparator<AdvancedLight> materialOrder = directVisibility
-                ? FrameLightOrder.directComparator(cameraX, cameraY, cameraZ)
-                : !productionFullPool
-                        ? FrameLightOrder.comparator(cameraX, cameraY, cameraZ)
-                        : FrameLightOrder.admissionComparator();
-        Comparator<FrameCandidate> selectionOrder = (left, right) -> {
-            boolean leftHeld = left.light.shadowSourceClass()
-                    == LocalShadowSourceClass.CAMERA_HELD;
-            boolean rightHeld = right.light.shadowSourceClass()
-                    == LocalShadowSourceClass.CAMERA_HELD;
-            if (leftHeld != rightHeld) {
-                return leftHeld ? -1 : 1;
+        try {
+            if (!directVisibility && previousRetainedCount > 0) {
+                for (int i = 0; i < previousRetainedCount; i++) {
+                    scratch.previousRetainedIds.add(scratch.previousRetainedOrder[i]);
+                }
             }
-            int visibilityOrder = left.tier.compareTo(right.tier);
-            return visibilityOrder != 0
-                    ? visibilityOrder
-                    : materialOrder.compare(left.light, right.light);
-        };
-        PriorityQueue<FrameCandidate> selected = new PriorityQueue<>(
-                Math.max(1, maxLights),
-                selectionOrder.reversed()
-        );
-        int eligibleTotal = 0;
-        int visibilityCulled = 0;
-        int protectedCandidates = 0;
-        for (SectionState section : world.sections.values()) {
-            List<AdvancedLight> staticLights = section.compactedLights(
-                    world.token.dimensionId()
+
+            boolean productionFullPool = maxLights == MAX_FRAME_LIGHTS
+                    && admissionLimit == maxLights;
+            // Direct snapshots preserve camera relevance all the way through upload: the cluster
+            // builder resolves its local cap by ascending upload index. A camera-independent re-sort
+            // here would therefore undo visibility-aware selection inside dense overlapping clusters.
+            Comparator<AdvancedLight> materialOrder = scratch.resolveMaterialOrder(
+                    directVisibility,
+                    productionFullPool,
+                    cameraX,
+                    cameraY,
+                    cameraZ
             );
-            for (AdvancedLight light : staticLights) {
-                DirectLightFrustum.Tier tier = frustum == null
-                        ? DirectLightFrustum.Tier.INTERSECTING
-                        : frustum.classify(light);
+            scratch.candidateComparator.materialOrder = materialOrder;
+
+            int eligibleTotal = 0;
+            int visibilityCulled = 0;
+            int protectedCandidates = 0;
+            TerrainLightVisibility receiverVisibility = directVisibility
+                    ? TerrainLightVisibility.forFrame(worldIdentity, frustum)
+                    : null;
+            int sodiumChecked = 0;
+            int sodiumExcluded = 0;
+
+            for (int sectionIndex = 0; sectionIndex < sectionSnapshots.length; sectionIndex++) {
+                SectionSnapshot section = sectionSnapshots[sectionIndex];
+                List<AdvancedLight> staticLights = section.compactedLights();
+                int sectionLightCount = staticLights.size();
+                if (directVisibility && sectionLightCount >= SECTION_PREFILTER_MINIMUM_LIGHTS) {
+                    DirectLightFrustum.Bounds sectionBounds = section.compactedBounds();
+                    if (!frustum.mayIntersect(sectionBounds)) {
+                        // Every light in the cached section bound is provably background, including its
+                        // one-block guard band. Preserve the exact culled-source count while skipping
+                        // the per-light iterator body and frustum classification.
+                        visibilityCulled += sectionLightCount;
+                        continue;
+                    }
+                    if (receiverVisibility != null
+                            && !receiverVisibility.mayReceiveBounds(
+                                    section.sectionKey(),
+                                    sectionBounds,
+                                    frustum
+                            )) {
+                        visibilityCulled += sectionLightCount;
+                        sodiumChecked += sectionLightCount;
+                        sodiumExcluded += sectionLightCount;
+                        continue;
+                    }
+                }
+                for (int i = 0; i < sectionLightCount; i++) {
+                    AdvancedLight light = staticLights.get(i);
+                    DirectLightFrustum.Tier tier = directVisibility
+                            ? frustum.classify(light)
+                            : DirectLightFrustum.Tier.INTERSECTING;
+                    if (directVisibility && tier == DirectLightFrustum.Tier.BACKGROUND) {
+                        visibilityCulled++;
+                        continue;
+                    }
+                    if (receiverVisibility != null
+                            && mayEnterFrame(scratch, light, tier, maxLights, materialOrder)) {
+                        sodiumChecked++;
+                        if (!receiverVisibility.mayReceive(light, frustum)) {
+                            sodiumExcluded++;
+                            visibilityCulled++;
+                            continue;
+                        }
+                    }
+                    eligibleTotal++;
+                    if (directVisibility && tier == DirectLightFrustum.Tier.INTERSECTING) {
+                        protectedCandidates++;
+                    }
+                    offerFrameCandidate(scratch, light, tier, maxLights, materialOrder);
+                    if (!directVisibility) {
+                        captureRetainedLight(scratch, light);
+                    }
+                }
+            }
+
+            int dynamicCount = dynamicLights.size();
+            for (int i = 0; i < dynamicCount; i++) {
+                AdvancedLight light = dynamicLights.get(i);
+                DirectLightFrustum.Tier tier = directVisibility
+                        ? frustum.classify(light)
+                        : DirectLightFrustum.Tier.INTERSECTING;
                 if (directVisibility && tier == DirectLightFrustum.Tier.BACKGROUND) {
                     visibilityCulled++;
                     continue;
@@ -811,131 +1203,194 @@ public final class AdvancedLightRegistry {
                 if (directVisibility && tier == DirectLightFrustum.Tier.INTERSECTING) {
                     protectedCandidates++;
                 }
-                offerTopK(
-                        selected,
-                        new FrameCandidate(light, tier),
-                        maxLights,
-                        selectionOrder
-                );
+                offerFrameCandidate(scratch, light, tier, maxLights, materialOrder);
                 if (!directVisibility) {
-                    captureRetainedLight(currentRetained, previousRetainedIds, light);
+                    captureRetainedLight(scratch, light);
                 }
             }
-        }
-        for (AdvancedLight light : world.dynamicLights) {
-            DirectLightFrustum.Tier tier = frustum == null
-                    ? DirectLightFrustum.Tier.INTERSECTING
-                    : frustum.classify(light);
-            if (directVisibility && tier == DirectLightFrustum.Tier.BACKGROUND) {
-                visibilityCulled++;
-                continue;
-            }
-            eligibleTotal++;
-            if (directVisibility && tier == DirectLightFrustum.Tier.INTERSECTING) {
-                protectedCandidates++;
-            }
-            offerTopK(
-                    selected,
-                    new FrameCandidate(light, tier),
-                    maxLights,
-                    selectionOrder
-            );
-            if (!directVisibility) {
-                captureRetainedLight(currentRetained, previousRetainedIds, light);
-            }
-        }
 
-        List<FrameCandidate> selectedCandidates = new ArrayList<>(selected);
-        selectedCandidates.sort(selectionOrder);
-        List<AdvancedLight> candidates = selectedCandidates.stream()
-                .map(FrameCandidate::light)
-                .toList();
-        if (directVisibility) {
-            // Retention must never let an off-frustum incumbent displace a currently intersecting
-            // source after a camera rotation. Keep both the visibility-selected set and its
-            // deterministic camera-relevance order through upload so local cluster overflow does
-            // not reverse that decision.
-            admission.update(
-                    maxLights,
-                    admissionLimit,
-                    cameraX,
-                    cameraY,
-                    cameraZ,
-                    List.of()
+            int heapSize = scratch.heapSize;
+            if (heapSize > 24) {
+                scratch.sortTempUsed = (heapSize >>> 1) + 1;
+            }
+            int actualSortTempUsed = sortWithScratch(
+                    scratch.heap,
+                    scratch.sortTemp,
+                    heapSize,
+                    scratch.candidateComparator
             );
-            int selectedProtected = (int) selectedCandidates.stream()
-                    .filter(candidate -> candidate.tier == DirectLightFrustum.Tier.INTERSECTING)
-                    .count();
-            return snapshot(
-                    world,
-                    eligibleTotal,
-                    candidates,
-                    protectedCandidates - selectedProtected,
-                    visibilityCulled
-            );
-        }
-        List<AdvancedLight> retainedPrefix = retainAdmissionPrefix(
-                admission,
-                resetAdmission,
-                currentRetained,
-                candidates,
-                admissionLimit,
-                cameraX,
-                cameraY,
-                cameraZ,
-                materialOrder
-        );
-        Set<Long> retainedIds = new HashSet<>(Math.max(1, retainedPrefix.size()));
-        List<AdvancedLight> ordered = new ArrayList<>(maxLights);
-        for (AdvancedLight retained : retainedPrefix) {
-            if (retainedIds.add(retained.stableId())) {
-                ordered.add(retained);
-            }
-        }
-        for (AdvancedLight candidate : candidates) {
-            if (ordered.size() >= maxLights) {
-                break;
-            }
-            if (retainedIds.add(candidate.stableId())) {
-                ordered.add(candidate);
-            }
-        }
-        admission.update(
-                maxLights,
-                admissionLimit,
-                cameraX,
-                cameraY,
-                cameraZ,
-                retainedPrefix.stream().map(AdvancedLight::stableId).toList()
-        );
+            scratch.sortTempUsed = Math.max(scratch.sortTempUsed, actualSortTempUsed);
 
-        return snapshot(world, eligibleTotal, ordered, 0, 0);
+            int selectedProtected = 0;
+            for (int i = 0; i < heapSize; i++) {
+                FrameCandidate candidate = scratch.heap[i];
+                scratch.sortedLights[i] = candidate.light;
+                if (directVisibility && candidate.tier == DirectLightFrustum.Tier.INTERSECTING) {
+                    selectedProtected++;
+                }
+                candidate.light = null;
+                candidate.tier = null;
+            }
+            scratch.heapSize = 0;
+            scratch.sortedCount = heapSize;
+
+            boolean recordedSodiumTelemetry = false;
+            if (receiverVisibility != null && BENCHMARK_TELEMETRY_ENABLED) {
+                receiverVisibility.record(sodiumChecked, sodiumExcluded, heapSize, capturedSodiumFrame);
+                recordedSodiumTelemetry = true;
+            }
+
+            final LightFrameSnapshot finalSnapshot;
+            final int dropped;
+            final int protectedDropped;
+            final int finalVisibilityCulled;
+            final int retainedCount;
+            boolean recordedDistantMergeTelemetry = false;
+
+            if (directVisibility) {
+                dropped = eligibleTotal - heapSize;
+                protectedDropped = protectedCandidates - selectedProtected;
+                finalVisibilityCulled = visibilityCulled;
+                retainedCount = 0;
+                LightFrameSnapshot snapshot = buildFrameSnapshot(
+                        token,
+                        capturedEpoch,
+                        scratch,
+                        scratch.sortedLights,
+                        heapSize,
+                        dropped
+                );
+                if (distantGroups == null) {
+                    finalSnapshot = snapshot;
+                } else {
+                    LongPredicate sectionEnclosed = receiverVisibility == null ? null
+                            : section -> receiverVisibility.sourceSectionEnclosed(section, frustum);
+                    LightFrameSnapshot merged = distantGroups.mergeBroadDistant(
+                            snapshot,
+                            frustum,
+                            sectionEnclosed
+                    );
+                    if (BENCHMARK_TELEMETRY_ENABLED && distantGroups.distantGroups() > 0) {
+                        recordedDistantMergeTelemetry = true;
+                        if (capturedDistantMergeFrame % 120L == 0L) {
+                            Metallum.LOGGER.info(
+                                    "METALLUM_DISTANT_LIGHT_MERGE source={} upload={} distant_groups={} enclosure_weighted_groups={} parallel_groups={} widened_groups={}",
+                                    snapshot.lights().size(), merged.lights().size(),
+                                    distantGroups.distantGroups(), distantGroups.enclosedGroups(),
+                                    distantGroups.parallelGroups(), distantGroups.widenedGroups());
+                        }
+                    }
+                    finalSnapshot = merged;
+                }
+            } else {
+                retainedCount = retainAdmissionPrefix(
+                        scratch,
+                        resetAdmission,
+                        previousRetainedCount,
+                        heapSize,
+                        admissionLimit,
+                        cameraX,
+                        cameraY,
+                        cameraZ,
+                        materialOrder
+                );
+                if (!scratch.retainedIds.isEmpty()) {
+                    scratch.retainedIds.clear();
+                }
+                int orderedCount = 0;
+                for (int i = 0; i < retainedCount; i++) {
+                    AdvancedLight retained = scratch.retainedLights[i];
+                    long stableId = retained.stableId();
+                    if (scratch.retainedIds.add(stableId)) {
+                        scratch.orderedLights[orderedCount++] = retained;
+                    }
+                    scratch.retainedOrderOut[i] = stableId;
+                }
+                for (int i = 0; i < heapSize && orderedCount < maxLights; i++) {
+                    AdvancedLight candidate = scratch.sortedLights[i];
+                    if (scratch.retainedIds.add(candidate.stableId())) {
+                        scratch.orderedLights[orderedCount++] = candidate;
+                    }
+                }
+                scratch.orderedCount = orderedCount;
+                dropped = eligibleTotal - orderedCount;
+                protectedDropped = 0;
+                finalVisibilityCulled = 0;
+                finalSnapshot = buildFrameSnapshot(
+                        token,
+                        capturedEpoch,
+                        scratch,
+                        scratch.orderedLights,
+                        orderedCount,
+                        dropped
+                );
+            }
+
+            synchronized (this) {
+                if (requireHealthy
+                        && (!this.healthy || this.admissionGeneration != capturedAdmissionGeneration)) {
+                    return null;
+                }
+                this.frameLightOverflows += dropped;
+                this.directVisibilityCulls += finalVisibilityCulled;
+                this.protectedFrameLightOverflows += protectedDropped;
+                if (recordedSodiumTelemetry) {
+                    this.sodiumVisibilityFrames++;
+                }
+                if (recordedDistantMergeTelemetry) {
+                    this.distantMergeFrames++;
+                }
+                if (this.activeWorld == capturedWorld) {
+                    RetainedAdmissionState admission = capturedWorld.retainedAdmission;
+                    if (directVisibility) {
+                        // Retention must never let an off-frustum incumbent displace a currently intersecting
+                        // source after a camera rotation. Keep both the visibility-selected set and its
+                        // deterministic camera-relevance order through upload so local cluster overflow does
+                        // not reverse that decision.
+                        admission.clearIds(maxLights, admissionLimit, cameraX, cameraY, cameraZ);
+                    } else {
+                        admission.updateFromScratch(
+                                maxLights,
+                                admissionLimit,
+                                cameraX,
+                                cameraY,
+                                cameraZ,
+                                scratch.retainedOrderOut,
+                                retainedCount
+                        );
+                    }
+                }
+                return finalSnapshot;
+            }
+        } finally {
+            scratch.reset();
+        }
     }
 
-    private LightFrameSnapshot snapshot(
-            final WorldState world,
-            final int total,
-            final List<AdvancedLight> ordered,
-            final int protectedDropped,
-            final int visibilityCulled
+    private static LightFrameSnapshot buildFrameSnapshot(
+            final LightWorldToken token,
+            final long epoch,
+            final FrameScratch scratch,
+            final AdvancedLight[] lightsArray,
+            final int count,
+            final int dropped
     ) {
         int staticCount = 0;
-        for (AdvancedLight light : ordered) {
-            if (light.kind() == LightSourceKind.BLOCK) {
+        for (int i = 0; i < count; i++) {
+            if (lightsArray[i].kind() == LightSourceKind.BLOCK) {
                 staticCount++;
             }
         }
-        int dropped = total - ordered.size();
-        this.frameLightOverflows += dropped;
-        this.directVisibilityCulls += visibilityCulled;
-        this.protectedFrameLightOverflows += protectedDropped;
+        List<AdvancedLight> ordered = count == 0
+                ? List.of()
+                : scratch.resultView.wrap(lightsArray, count);
         return new LightFrameSnapshot(
                 LightFrameSnapshot.CURRENT_VERSION,
-                world.token,
-                world.epoch,
+                token,
+                epoch,
                 ordered,
                 staticCount,
-                ordered.size() - staticCount,
+                count - staticCount,
                 dropped
         );
     }
@@ -959,68 +1414,73 @@ public final class AdvancedLightRegistry {
     }
 
     private static void captureRetainedLight(
-            final Map<Long, AdvancedLight> currentRetained,
-            final Set<Long> previousRetainedIds,
+            final FrameScratch scratch,
             final AdvancedLight light
     ) {
-        if (!previousRetainedIds.contains(light.stableId())) {
+        long stableId = light.stableId();
+        if (!scratch.previousRetainedIds.contains(stableId)) {
             return;
         }
-        currentRetained.merge(
-                light.stableId(),
-                light,
-                (left, right) -> FrameLightOrder.admissionComparator().compare(left, right) <= 0
-                        ? left
-                        : right
-        );
+        AdvancedLight existing = scratch.currentRetained.get(stableId);
+        if (existing == null || FrameLightOrder.admissionComparator().compare(light, existing) < 0) {
+            scratch.currentRetained.put(stableId, light);
+        }
     }
 
-    private static List<AdvancedLight> retainAdmissionPrefix(
-            final RetainedAdmissionState admission,
+    private static int retainAdmissionPrefix(
+            final FrameScratch scratch,
             final boolean resetAdmission,
-            final Map<Long, AdvancedLight> currentRetained,
-            final List<AdvancedLight> candidates,
+            final int previousRetainedCount,
+            final int candidateCount,
             final int admissionLimit,
             final double cameraX,
             final double cameraY,
             final double cameraZ,
             final Comparator<AdvancedLight> frameOrder
     ) {
-        if (admissionLimit == 0 || (candidates.isEmpty() && currentRetained.isEmpty())) {
-            return List.of();
+        if (admissionLimit == 0 || (candidateCount == 0 && scratch.currentRetained.isEmpty())) {
+            return 0;
         }
 
-        List<AdvancedLight> retained = new ArrayList<>(admissionLimit);
-        Set<Long> retainedIds = new HashSet<>(Math.max(1, admissionLimit));
+        if (!scratch.retainedIds.isEmpty()) {
+            scratch.retainedIds.clear();
+        }
+        int retainedCount = 0;
         if (!resetAdmission) {
-            for (long stableId : admission.lightIds) {
-                AdvancedLight current = currentRetained.get(stableId);
-                if (current != null && retained.size() < admissionLimit
-                        && retainedIds.add(current.stableId())) {
-                    retained.add(current);
+            for (int i = 0; i < previousRetainedCount; i++) {
+                long stableId = scratch.previousRetainedOrder[i];
+                AdvancedLight current = scratch.currentRetained.get(stableId);
+                if (current != null && retainedCount < admissionLimit
+                        && scratch.retainedIds.add(current.stableId())) {
+                    scratch.retainedLights[retainedCount++] = current;
                 }
             }
         }
+        scratch.retainedCount = retainedCount;
 
-        List<AdvancedLight> challengers = new ArrayList<>(candidates.size());
-        for (AdvancedLight candidate : candidates) {
-            if (!retainedIds.contains(candidate.stableId())) {
-                challengers.add(candidate);
+        int challengerCount = 0;
+        for (int i = 0; i < candidateCount; i++) {
+            AdvancedLight candidate = scratch.sortedLights[i];
+            if (!scratch.retainedIds.contains(candidate.stableId())) {
+                scratch.challengers[challengerCount++] = candidate;
             }
         }
+        scratch.challengerCount = challengerCount;
 
         int challengerIndex = 0;
-        while (retained.size() < admissionLimit && challengerIndex < challengers.size()) {
-            AdvancedLight challenger = challengers.get(challengerIndex++);
-            if (retainedIds.add(challenger.stableId())) {
-                retained.add(challenger);
+        while (retainedCount < admissionLimit && challengerIndex < challengerCount) {
+            AdvancedLight challenger = scratch.challengers[challengerIndex++];
+            if (scratch.retainedIds.add(challenger.stableId())) {
+                scratch.retainedLights[retainedCount++] = challenger;
+                scratch.retainedCount = retainedCount;
             }
         }
-        while (challengerIndex < challengers.size()) {
-            AdvancedLight challenger = challengers.get(challengerIndex++);
+        while (challengerIndex < challengerCount) {
+            AdvancedLight challenger = scratch.challengers[challengerIndex++];
             int replacement = replacementIndex(
                     challenger,
-                    retained,
+                    scratch.retainedLights,
+                    retainedCount,
                     cameraX,
                     cameraY,
                     cameraZ,
@@ -1029,26 +1489,37 @@ public final class AdvancedLightRegistry {
             if (replacement < 0) {
                 continue;
             }
-            AdvancedLight displaced = retained.set(replacement, challenger);
-            retainedIds.remove(displaced.stableId());
-            retainedIds.add(challenger.stableId());
+            AdvancedLight displaced = scratch.retainedLights[replacement];
+            scratch.retainedLights[replacement] = challenger;
+            scratch.retainedIds.remove(displaced.stableId());
+            scratch.retainedIds.add(challenger.stableId());
         }
 
-        retained.sort(FrameLightOrder.admissionComparator());
-        return List.copyOf(retained);
+        if (retainedCount > 24) {
+            scratch.sortLightsTempUsed = (retainedCount >>> 1) + 1;
+        }
+        int actualLightsScratch = sortWithScratch(
+                scratch.retainedLights,
+                scratch.sortLightsTemp,
+                retainedCount,
+                FrameLightOrder.admissionComparator()
+        );
+        scratch.sortLightsTempUsed = Math.max(scratch.sortLightsTempUsed, actualLightsScratch);
+        return retainedCount;
     }
 
     private static int replacementIndex(
             final AdvancedLight challenger,
-            final List<AdvancedLight> retained,
+            final AdvancedLight[] retained,
+            final int retainedCount,
             final double cameraX,
             final double cameraY,
             final double cameraZ,
             final Comparator<AdvancedLight> frameOrder
     ) {
         int replacement = -1;
-        for (int index = 0; index < retained.size(); index++) {
-            AdvancedLight incumbent = retained.get(index);
+        for (int index = 0; index < retainedCount; index++) {
+            AdvancedLight incumbent = retained[index];
             if (!FrameLightOrder.materiallyOutranks(
                     challenger,
                     incumbent,
@@ -1059,7 +1530,7 @@ public final class AdvancedLightRegistry {
                 continue;
             }
             if (replacement < 0
-                    || frameOrder.compare(incumbent, retained.get(replacement)) > 0) {
+                    || frameOrder.compare(incumbent, retained[replacement]) > 0) {
                 replacement = index;
             }
         }
@@ -1113,10 +1584,347 @@ public final class AdvancedLightRegistry {
         }
     }
 
-    private record FrameCandidate(
-            AdvancedLight light,
-            DirectLightFrustum.Tier tier
+    private static int compareFrameCandidates(
+            final AdvancedLight leftLight,
+            final DirectLightFrustum.Tier leftTier,
+            final AdvancedLight rightLight,
+            final DirectLightFrustum.Tier rightTier,
+            final Comparator<AdvancedLight> materialOrder
     ) {
+        boolean leftHeld = leftLight.shadowSourceClass() == LocalShadowSourceClass.CAMERA_HELD;
+        boolean rightHeld = rightLight.shadowSourceClass() == LocalShadowSourceClass.CAMERA_HELD;
+        if (leftHeld != rightHeld) {
+            return leftHeld ? -1 : 1;
+        }
+        int visibilityOrder = leftTier.compareTo(rightTier);
+        return visibilityOrder != 0
+                ? visibilityOrder
+                : materialOrder.compare(leftLight, rightLight);
+    }
+
+    private static boolean mayEnterFrame(
+            final FrameScratch scratch,
+            final AdvancedLight light,
+            final DirectLightFrustum.Tier tier,
+            final int maxLights,
+            final Comparator<AdvancedLight> materialOrder
+    ) {
+        if (maxLights == 0) {
+            return false;
+        }
+        if (scratch.heapSize < maxLights) {
+            return true;
+        }
+        FrameCandidate worst = scratch.heap[0];
+        return compareFrameCandidates(light, tier, worst.light, worst.tier, materialOrder) < 0;
+    }
+
+    private static void offerFrameCandidate(
+            final FrameScratch scratch,
+            final AdvancedLight light,
+            final DirectLightFrustum.Tier tier,
+            final int maxLights,
+            final Comparator<AdvancedLight> materialOrder
+    ) {
+        if (maxLights == 0) {
+            return;
+        }
+        FrameCandidate[] heap = scratch.heap;
+        int size = scratch.heapSize;
+        if (size < maxLights) {
+            FrameCandidate candidate = heap[size];
+            candidate.light = light;
+            candidate.tier = tier;
+            siftUpCandidate(heap, size, candidate, materialOrder);
+            scratch.heapSize = size + 1;
+            return;
+        }
+        FrameCandidate worst = heap[0];
+        if (compareFrameCandidates(light, tier, worst.light, worst.tier, materialOrder) < 0) {
+            worst.light = light;
+            worst.tier = tier;
+            siftDownCandidate(heap, 0, size, worst, materialOrder);
+        }
+    }
+
+    private static void siftUpCandidate(
+            final FrameCandidate[] heap,
+            int index,
+            final FrameCandidate target,
+            final Comparator<AdvancedLight> materialOrder
+    ) {
+        while (index > 0) {
+            int parent = (index - 1) >>> 1;
+            FrameCandidate parentCandidate = heap[parent];
+            // Max-heap by selectionOrder: parent stays >= child (worse or equal).
+            if (compareFrameCandidates(
+                    target.light, target.tier,
+                    parentCandidate.light, parentCandidate.tier,
+                    materialOrder
+            ) <= 0) {
+                break;
+            }
+            heap[index] = parentCandidate;
+            index = parent;
+        }
+        heap[index] = target;
+    }
+
+    private static void siftDownCandidate(
+            final FrameCandidate[] heap,
+            int index,
+            final int heapSize,
+            final FrameCandidate target,
+            final Comparator<AdvancedLight> materialOrder
+    ) {
+        int half = heapSize >>> 1;
+        while (index < half) {
+            int child = (index << 1) + 1;
+            FrameCandidate worstChild = heap[child];
+            int right = child + 1;
+            if (right < heapSize && compareFrameCandidates(
+                    heap[right].light, heap[right].tier,
+                    worstChild.light, worstChild.tier,
+                    materialOrder
+            ) > 0) {
+                child = right;
+                worstChild = heap[right];
+            }
+            if (compareFrameCandidates(
+                    target.light, target.tier,
+                    worstChild.light, worstChild.tier,
+                    materialOrder
+            ) >= 0) {
+                break;
+            }
+            heap[index] = worstChild;
+            index = child;
+        }
+        heap[index] = target;
+    }
+
+    private static <T> int sortWithScratch(
+            final T[] array,
+            final T[] scratch,
+            final int count,
+            final Comparator<? super T> comparator
+    ) {
+        if (count <= 1) {
+            return 0;
+        }
+        return mergeSortWithScratch(array, scratch, 0, count, comparator);
+    }
+
+    private static <T> int mergeSortWithScratch(
+            final T[] array,
+            final T[] scratch,
+            final int from,
+            final int to,
+            final Comparator<? super T> comparator
+    ) {
+        int len = to - from;
+        if (len <= 24) {
+            for (int i = from + 1; i < to; i++) {
+                T key = array[i];
+                int j = i - 1;
+                while (j >= from && comparator.compare(array[j], key) > 0) {
+                    array[j + 1] = array[j];
+                    j--;
+                }
+                array[j + 1] = key;
+            }
+            return 0;
+        }
+        int mid = (from + to) >>> 1;
+        int maxScratch = mergeSortWithScratch(array, scratch, from, mid, comparator);
+        maxScratch = Math.max(maxScratch, mergeSortWithScratch(array, scratch, mid, to, comparator));
+        if (comparator.compare(array[mid - 1], array[mid]) <= 0) {
+            return maxScratch;
+        }
+        int leftLen = mid - from;
+        System.arraycopy(array, from, scratch, 0, leftLen);
+        int left = 0;
+        int right = mid;
+        int out = from;
+        while (left < leftLen && right < to) {
+            if (comparator.compare(scratch[left], array[right]) <= 0) {
+                array[out++] = scratch[left++];
+            } else {
+                array[out++] = array[right++];
+            }
+        }
+        if (left < leftLen) {
+            System.arraycopy(scratch, left, array, out, leftLen - left);
+        }
+        return Math.max(maxScratch, leftLen);
+    }
+
+    private static final class FrameCandidate {
+        private AdvancedLight light;
+        private DirectLightFrustum.Tier tier;
+    }
+
+    private static final class CandidateComparator implements Comparator<FrameCandidate> {
+        private Comparator<AdvancedLight> materialOrder;
+
+        @Override
+        public int compare(final FrameCandidate left, final FrameCandidate right) {
+            return compareFrameCandidates(
+                    left.light, left.tier,
+                    right.light, right.tier,
+                    this.materialOrder
+            );
+        }
+    }
+
+    private static final class ScratchListView extends AbstractList<AdvancedLight> implements RandomAccess {
+        private AdvancedLight[] elements;
+        private int size;
+
+        private ScratchListView wrap(final AdvancedLight[] elements, final int size) {
+            this.elements = elements;
+            this.size = size;
+            return this;
+        }
+
+        private void reset() {
+            this.elements = null;
+            this.size = 0;
+        }
+
+        @Override
+        public AdvancedLight get(final int index) {
+            if (index < 0 || index >= this.size) {
+                throw new IndexOutOfBoundsException(index);
+            }
+            return this.elements[index];
+        }
+
+        @Override
+        public int size() {
+            return this.size;
+        }
+
+        @Override
+        public Object[] toArray() {
+            return Arrays.copyOf(this.elements, this.size, Object[].class);
+        }
+    }
+
+    private static final class FrameScratch {
+        private final FrameCandidate[] heap = new FrameCandidate[MAX_FRAME_LIGHTS];
+        private final FrameCandidate[] sortTemp = new FrameCandidate[MAX_FRAME_LIGHTS];
+        private final AdvancedLight[] sortedLights = new AdvancedLight[MAX_FRAME_LIGHTS];
+        private final AdvancedLight[] retainedLights = new AdvancedLight[MAX_FRAME_LIGHTS];
+        private final AdvancedLight[] challengers = new AdvancedLight[MAX_FRAME_LIGHTS];
+        private final AdvancedLight[] orderedLights = new AdvancedLight[MAX_FRAME_LIGHTS];
+        private final AdvancedLight[] sortLightsTemp = new AdvancedLight[MAX_FRAME_LIGHTS];
+        private final long[] previousRetainedOrder = new long[MAX_FRAME_LIGHTS];
+        private final long[] retainedOrderOut = new long[MAX_FRAME_LIGHTS];
+        private final LongOpenHashSet previousRetainedIds = new LongOpenHashSet(MAX_FRAME_LIGHTS);
+        private final LongOpenHashSet retainedIds = new LongOpenHashSet(MAX_FRAME_LIGHTS);
+        private final Long2ObjectOpenHashMap<AdvancedLight> currentRetained =
+                new Long2ObjectOpenHashMap<>(MAX_FRAME_LIGHTS);
+        private final CandidateComparator candidateComparator = new CandidateComparator();
+        private final ScratchListView resultView = new ScratchListView();
+
+        private int heapSize;
+        private int sortedCount;
+        private int retainedCount;
+        private int challengerCount;
+        private int orderedCount;
+        private int sortTempUsed;
+        private int sortLightsTempUsed;
+
+        private int cachedOrderMode = -1;
+        private double cachedCameraX = Double.NaN;
+        private double cachedCameraY = Double.NaN;
+        private double cachedCameraZ = Double.NaN;
+        private Comparator<AdvancedLight> cachedMaterialOrder;
+
+        private FrameScratch() {
+            for (int i = 0; i < MAX_FRAME_LIGHTS; i++) {
+                this.heap[i] = new FrameCandidate();
+            }
+        }
+
+        private Comparator<AdvancedLight> resolveMaterialOrder(
+                final boolean directVisibility,
+                final boolean productionFullPool,
+                final double cameraX,
+                final double cameraY,
+                final double cameraZ
+        ) {
+            int mode = directVisibility ? 0 : (!productionFullPool ? 1 : 2);
+            if (mode == 2) {
+                return FrameLightOrder.admissionComparator();
+            }
+            if (this.cachedOrderMode == mode
+                    && Double.compare(this.cachedCameraX, cameraX) == 0
+                    && Double.compare(this.cachedCameraY, cameraY) == 0
+                    && Double.compare(this.cachedCameraZ, cameraZ) == 0) {
+                return this.cachedMaterialOrder;
+            }
+            Comparator<AdvancedLight> order = mode == 0
+                    ? FrameLightOrder.directComparator(cameraX, cameraY, cameraZ)
+                    : FrameLightOrder.comparator(cameraX, cameraY, cameraZ);
+            this.cachedOrderMode = mode;
+            this.cachedCameraX = cameraX;
+            this.cachedCameraY = cameraY;
+            this.cachedCameraZ = cameraZ;
+            this.cachedMaterialOrder = order;
+            return order;
+        }
+
+        private void reset() {
+            if (this.heapSize > 0) {
+                for (int i = 0; i < this.heapSize; i++) {
+                    this.heap[i].light = null;
+                    this.heap[i].tier = null;
+                }
+                this.heapSize = 0;
+            }
+            if (this.sortTempUsed > 0) {
+                Arrays.fill(this.sortTemp, 0, Math.min(this.sortTempUsed, this.sortTemp.length), null);
+                this.sortTempUsed = 0;
+            }
+            if (this.sortedCount > 0) {
+                Arrays.fill(this.sortedLights, 0, this.sortedCount, null);
+                this.sortedCount = 0;
+            }
+            if (this.retainedCount > 0) {
+                Arrays.fill(this.retainedLights, 0, this.retainedCount, null);
+                this.retainedCount = 0;
+            }
+            if (this.challengerCount > 0) {
+                Arrays.fill(this.challengers, 0, this.challengerCount, null);
+                this.challengerCount = 0;
+            }
+            if (this.orderedCount > 0) {
+                Arrays.fill(this.orderedLights, 0, this.orderedCount, null);
+                this.orderedCount = 0;
+            }
+            if (this.sortLightsTempUsed > 0) {
+                Arrays.fill(
+                        this.sortLightsTemp,
+                        0,
+                        Math.min(this.sortLightsTempUsed, this.sortLightsTemp.length),
+                        null
+                );
+                this.sortLightsTempUsed = 0;
+            }
+            this.resultView.reset();
+            this.candidateComparator.materialOrder = null;
+            if (!this.previousRetainedIds.isEmpty()) {
+                this.previousRetainedIds.clear();
+            }
+            if (!this.retainedIds.isEmpty()) {
+                this.retainedIds.clear();
+            }
+            if (!this.currentRetained.isEmpty()) {
+                this.currentRetained.clear();
+            }
+        }
     }
 
     private void retireActiveWorld() {
@@ -1124,10 +1932,11 @@ public final class AdvancedLightRegistry {
         if (world == null) {
             return;
         }
-        LinkedHashMap<Long, Long> owners = new LinkedHashMap<>();
-        for (Map.Entry<Long, SectionState> entry : world.sections.entrySet()) {
+        Long2LongOpenHashMap owners = new Long2LongOpenHashMap();
+        owners.defaultReturnValue(0L);
+        for (Long2ObjectMap.Entry<SectionState> entry : Long2ObjectMaps.fastIterable(world.sections)) {
             if (entry.getValue().ownerToken != 0L) {
-                owners.put(entry.getKey(), entry.getValue().ownerToken);
+                owners.put(entry.getLongKey(), entry.getValue().ownerToken);
             }
         }
         this.retiredWorld = owners.isEmpty()
@@ -1144,10 +1953,10 @@ public final class AdvancedLightRegistry {
                 || !retired.dimensionId.equals(target.token.dimensionId())) {
             return;
         }
-        for (Map.Entry<Long, Long> entry : retired.owners.entrySet()) {
-            SectionState section = new SectionState();
-            section.ownerToken = entry.getValue();
-            target.sections.put(entry.getKey(), section);
+        for (Long2LongMap.Entry entry : Long2LongMaps.fastIterable(retired.owners)) {
+            SectionState section = new SectionState(entry.getLongKey());
+            section.ownerToken = entry.getLongValue();
+            target.sections.put(entry.getLongKey(), section);
         }
     }
 
@@ -1155,12 +1964,12 @@ public final class AdvancedLightRegistry {
             final WorldState source,
             final WorldState target
     ) {
-        for (Map.Entry<Long, SectionState> entry : source.sections.entrySet()) {
+        for (Long2ObjectMap.Entry<SectionState> entry : Long2ObjectMaps.fastIterable(source.sections)) {
             long ownerToken = entry.getValue().ownerToken;
             if (ownerToken != 0L) {
-                SectionState section = new SectionState();
+                SectionState section = new SectionState(entry.getLongKey());
                 section.ownerToken = ownerToken;
-                target.sections.put(entry.getKey(), section);
+                target.sections.put(entry.getLongKey(), section);
             }
         }
     }
@@ -1191,13 +2000,16 @@ public final class AdvancedLightRegistry {
     }
 
     private static final class RetainedAdmissionState {
+        private static final long[] EMPTY_IDS = new long[0];
+
         private boolean initialized;
         private int maxLights;
         private int admissionLimit;
         private double cameraX;
         private double cameraY;
         private double cameraZ;
-        private List<Long> lightIds = List.of();
+        private long[] lightIds = EMPTY_IDS;
+        private int lightCount;
 
         private boolean requiresReset(
                 final int nextMaxLights,
@@ -1218,13 +2030,12 @@ public final class AdvancedLightRegistry {
                     > RETAINED_ADMISSION_CAMERA_CUT_DISTANCE_SQUARED;
         }
 
-        private void update(
+        private void clearIds(
                 final int nextMaxLights,
                 final int nextAdmissionLimit,
                 final double nextCameraX,
                 final double nextCameraY,
-                final double nextCameraZ,
-                final List<Long> nextLightIds
+                final double nextCameraZ
         ) {
             this.initialized = true;
             this.maxLights = nextMaxLights;
@@ -1232,67 +2043,223 @@ public final class AdvancedLightRegistry {
             this.cameraX = nextCameraX;
             this.cameraY = nextCameraY;
             this.cameraZ = nextCameraZ;
-            this.lightIds = List.copyOf(nextLightIds);
+            this.lightCount = 0;
         }
+
+        private void updateFromScratch(
+                final int nextMaxLights,
+                final int nextAdmissionLimit,
+                final double nextCameraX,
+                final double nextCameraY,
+                final double nextCameraZ,
+                final long[] ids,
+                final int count
+        ) {
+            this.initialized = true;
+            this.maxLights = nextMaxLights;
+            this.admissionLimit = nextAdmissionLimit;
+            this.cameraX = nextCameraX;
+            this.cameraY = nextCameraY;
+            this.cameraZ = nextCameraZ;
+            if (count > 0) {
+                if (this.lightIds.length < count) {
+                    int nextCapacity = Math.min(
+                            MAX_FRAME_LIGHTS,
+                            Math.max(count, Math.max(64, this.lightIds.length << 1))
+                    );
+                    this.lightIds = new long[nextCapacity];
+                }
+                System.arraycopy(ids, 0, this.lightIds, 0, count);
+            }
+            this.lightCount = count;
+        }
+    }
+
+    private record SectionSnapshot(
+            long sectionKey,
+            List<AdvancedLight> compactedLights,
+            DirectLightFrustum.@Nullable Bounds compactedBounds
+    ) {
     }
 
     private static final class WorldState {
         private final Object identity;
         private final LightWorldToken token;
-        private final LinkedHashMap<Long, SectionState> sections = new LinkedHashMap<>();
+        private final Long2ObjectLinkedOpenHashMap<SectionState> sections =
+                new Long2ObjectLinkedOpenHashMap<>();
         private final RetainedAdmissionState retainedAdmission = new RetainedAdmissionState();
         private long epoch = 1L;
         /** Camera-independent BLOCK/STATIC_CACHE mutation epoch; dynamic frames cannot advance it. */
         private long staticEpoch = 1L;
+        private long blockLightReductionEpoch;
+        private final long[] reductionEpochs = new long[GI_REDUCTION_HISTORY_LIMIT];
+        private final long[] reductionSections = new long[GI_REDUCTION_HISTORY_LIMIT];
+        private int nextReduction;
+        private long overwrittenReductionEpoch;
         private List<AdvancedLight> dynamicLights = List.of();
+        private SectionSnapshot[] cachedSnapshots = EMPTY_SECTION_SNAPSHOTS;
+        private boolean snapshotsDirty;
 
         private WorldState(final Object identity, final LightWorldToken token) {
             this.identity = identity;
             this.token = token;
         }
+
+        private void recordLightReduction(final long sectionKey) {
+            this.overwrittenReductionEpoch = this.reductionEpochs[this.nextReduction];
+            this.reductionEpochs[this.nextReduction] = this.staticEpoch;
+            this.reductionSections[this.nextReduction] = sectionKey;
+            this.blockLightReductionEpoch = this.staticEpoch;
+            this.nextReduction = (this.nextReduction + 1) % GI_REDUCTION_HISTORY_LIMIT;
+        }
+
+        private SectionSnapshot[] ensureSnapshots() {
+            if (!this.snapshotsDirty) {
+                return this.cachedSnapshots;
+            }
+            if (this.sections.isEmpty()) {
+                this.cachedSnapshots = EMPTY_SECTION_SNAPSHOTS;
+                this.snapshotsDirty = false;
+                return this.cachedSnapshots;
+            }
+            String dimensionId = this.token.dimensionId();
+            SectionSnapshot[] built = new SectionSnapshot[this.sections.size()];
+            int count = 0;
+            for (SectionState section : this.sections.values()) {
+                SectionSnapshot snapshot = section.snapshot(dimensionId);
+                if (!snapshot.compactedLights().isEmpty()) {
+                    built[count++] = snapshot;
+                }
+            }
+            this.cachedSnapshots = count == built.length ? built : Arrays.copyOf(built, count);
+            this.snapshotsDirty = false;
+            return this.cachedSnapshots;
+        }
     }
 
     private static final class SectionState {
-        private Map<Integer, AdvancedLight> base = Map.of();
-        private final Map<Integer, Override> overrides = new HashMap<>();
+        private final long sectionKey;
+        private Int2ObjectMap<AdvancedLight> base = Int2ObjectMaps.emptyMap();
+        private @Nullable Int2ObjectOpenHashMap<BlockOverride> overrides;
         private List<AdvancedLight> compactedLights = List.of();
+        private DirectLightFrustum.@Nullable Bounds compactedBounds;
+        private @Nullable SectionSnapshot snapshot;
         private boolean compactionDirty = true;
         private long baseEpoch;
         private long ownerToken;
 
-        private List<AdvancedLight> compactedLights(final String dimensionId) {
-            if (!this.compactionDirty) {
-                return this.compactedLights;
+        private SectionState(final long sectionKey) {
+            this.sectionKey = sectionKey;
+        }
+
+        private boolean hasSourceAt(int localIndex) {
+            BlockOverride override = this.overrides == null ? null : this.overrides.get(localIndex);
+            return override == null ? this.base.containsKey(localIndex) : override.light != null;
+        }
+
+        private boolean hasSourceOverrides() {
+            if (!hasOverrides()) return false;
+            // A late base may contain a source under a previously dark tombstone.
+            // Pruning it on a subsequent publication can expose that source.
+            for (Int2ObjectMap.Entry<BlockOverride> entry : Int2ObjectMaps.fastIterable(this.overrides)) {
+                if (entry.getValue().sourceChange || this.base.containsKey(entry.getIntKey())) return true;
             }
-            List<AdvancedLight> effective = new ArrayList<>(
-                    this.base.size() + this.overrides.size()
-            );
-            for (Map.Entry<Integer, AdvancedLight> entry : this.base.entrySet()) {
-                Override override = this.overrides.get(entry.getKey());
-                AdvancedLight light = override == null ? entry.getValue() : override.light;
-                if (light != null) {
-                    effective.add(light);
+            return false;
+        }
+
+        private boolean hasOverrides() {
+            return this.overrides != null && !this.overrides.isEmpty();
+        }
+
+        private boolean hasSurvivingOverrides(final long taskBaseEpoch) {
+            if (this.overrides == null || this.overrides.isEmpty()) {
+                return false;
+            }
+            for (BlockOverride override : this.overrides.values()) {
+                if (override.epoch > taskBaseEpoch) {
+                    return true;
                 }
             }
-            for (Map.Entry<Integer, Override> entry : this.overrides.entrySet()) {
-                if (!this.base.containsKey(entry.getKey()) && entry.getValue().light != null) {
-                    effective.add(entry.getValue().light);
+            return false;
+        }
+
+        private void pruneOverridesAtOrBefore(final long taskBaseEpoch) {
+            if (this.overrides == null || this.overrides.isEmpty()) {
+                return;
+            }
+            ObjectIterator<Int2ObjectMap.Entry<BlockOverride>> iterator =
+                    this.overrides.int2ObjectEntrySet().fastIterator();
+            while (iterator.hasNext()) {
+                if (iterator.next().getValue().epoch <= taskBaseEpoch) {
+                    iterator.remove();
+                }
+            }
+        }
+
+        private void putOverride(final int localIndex, final BlockOverride override) {
+            if (this.overrides == null) {
+                this.overrides = new Int2ObjectOpenHashMap<>(4);
+            }
+            this.overrides.put(localIndex, override);
+        }
+
+        private SectionSnapshot snapshot(final String dimensionId) {
+            if (this.compactionDirty || this.snapshot == null) {
+                this.compactedLights(dimensionId);
+            }
+            return this.snapshot;
+        }
+
+        private List<AdvancedLight> compactedLights(final String dimensionId) {
+            if (!this.compactionDirty && this.snapshot != null) {
+                return this.compactedLights;
+            }
+            int overrideSize = this.overrides == null ? 0 : this.overrides.size();
+            List<AdvancedLight> effective = new ArrayList<>(this.base.size() + overrideSize);
+            if (!this.base.isEmpty()) {
+                for (Int2ObjectMap.Entry<AdvancedLight> entry : Int2ObjectMaps.fastIterable(this.base)) {
+                    BlockOverride override = this.overrides == null ? null : this.overrides.get(entry.getIntKey());
+                    AdvancedLight light = override == null ? entry.getValue() : override.light;
+                    if (light != null) {
+                        effective.add(light);
+                    }
+                }
+            }
+            if (overrideSize > 0) {
+                for (Int2ObjectMap.Entry<BlockOverride> entry : Int2ObjectMaps.fastIterable(this.overrides)) {
+                    if (!this.base.containsKey(entry.getIntKey()) && entry.getValue().light != null) {
+                        effective.add(entry.getValue().light);
+                    }
                 }
             }
             long startCompaction = BENCHMARK_TELEMETRY_ENABLED ? System.nanoTime() : 0L;
-            this.compactedLights = DenseBlockLightCompactor.compact(
-                    dimensionId,
-                    effective
-            ).lights();
+            List<AdvancedLight> compacted = effective.isEmpty()
+                    ? List.of()
+                    : DenseBlockLightCompactor.compact(dimensionId, effective).lights();
+            DirectLightFrustum.Bounds bounds = compacted.size() < SECTION_PREFILTER_MINIMUM_LIGHTS
+                    ? null
+                    : DirectLightFrustum.boundsOf(compacted);
             if (BENCHMARK_TELEMETRY_ENABLED) {
                 AdvancedLightRegistry.global().recordCompactionTime(System.nanoTime() - startCompaction);
             }
-            this.compactionDirty = false;
+            this.installCleanCompaction(compacted, bounds);
             return this.compactedLights;
+        }
+
+        private void installCleanCompaction(
+                final List<AdvancedLight> lights,
+                final DirectLightFrustum.@Nullable Bounds bounds
+        ) {
+            this.compactedLights = lights;
+            this.compactedBounds = bounds;
+            this.snapshot = new SectionSnapshot(this.sectionKey, lights, bounds);
+            this.compactionDirty = false;
         }
 
         private void invalidateCompaction() {
             this.compactedLights = List.of();
+            this.compactedBounds = null;
+            this.snapshot = null;
             this.compactionDirty = true;
         }
     }
@@ -1300,12 +2267,12 @@ public final class AdvancedLightRegistry {
     private static final class RetiredWorld {
         private final Object identity;
         private final String dimensionId;
-        private final LinkedHashMap<Long, Long> owners;
+        private final Long2LongOpenHashMap owners;
 
         private RetiredWorld(
                 final Object identity,
                 final String dimensionId,
-                final LinkedHashMap<Long, Long> owners
+                final Long2LongOpenHashMap owners
         ) {
             this.identity = identity;
             this.dimensionId = dimensionId;
@@ -1313,7 +2280,7 @@ public final class AdvancedLightRegistry {
         }
     }
 
-    private record Override(long epoch, AdvancedLight light) {
+    private record BlockOverride(long epoch, AdvancedLight light, boolean sourceChange) {
     }
 
     private static final Object telemetryLock = new Object();
@@ -1347,22 +2314,24 @@ public final class AdvancedLightRegistry {
         if (!BENCHMARK_TELEMETRY_ENABLED) {
             return;
         }
+        long rawCount = 0;
+        long compactedCount = 0;
+        synchronized (this) {
+            if (this.activeWorld != null) {
+                for (SectionState section : this.activeWorld.sections.values()) {
+                    rawCount += section.base.size() + (section.overrides == null ? 0 : section.overrides.size());
+                    compactedCount += section.compactedLights.size();
+                }
+                rawCount += this.activeWorld.dynamicLights.size();
+                compactedCount += this.activeWorld.dynamicLights.size();
+            }
+        }
         synchronized (telemetryLock) {
             accumSnapshotBuildNanos += buildDurationNanos;
             if (buildDurationNanos > maxSnapshotBuildNanos) {
                 maxSnapshotBuildNanos = buildDurationNanos;
             }
             telemetryFrameCount++;
-            long rawCount = 0;
-            long compactedCount = 0;
-            if (this.activeWorld != null) {
-                for (SectionState section : this.activeWorld.sections.values()) {
-                    rawCount += section.base.size() + section.overrides.size();
-                    compactedCount += section.compactedLights.size();
-                }
-                rawCount += this.activeWorld.dynamicLights.size();
-                compactedCount += this.activeWorld.dynamicLights.size();
-            }
             accumRawLights += rawCount;
             accumCompactedLights += compactedCount;
             accumUploadedLights += snapshot.lights().size();

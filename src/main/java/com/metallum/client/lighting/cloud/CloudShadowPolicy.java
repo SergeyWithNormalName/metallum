@@ -20,11 +20,11 @@ public final class CloudShadowPolicy {
     /** Vanilla cloud Z-offset anchor. */
     public static final float VANILLA_Z_OFFSET = 3.9600000381469727f;
 
-    /** Maximum direct-light attenuation for fully opaque flat clouds (e.g. 90% attenuation = 0.10 min transmittance). */
-    public static final float FLAT_SHADOW_MAX_ATTENUATION = 0.90f;
+    /** Maximum direct-light attenuation for fully opaque flat clouds (78% attenuation = 0.22 min transmittance). */
+    public static final float FLAT_SHADOW_MAX_ATTENUATION = 0.78f;
 
-    /** Maximum direct-light attenuation for fully opaque thick volumetric clouds (e.g. 95% attenuation = 0.05 min transmittance). */
-    public static final float VOLUMETRIC_SHADOW_MAX_ATTENUATION = 0.95f;
+    /** Maximum direct-light attenuation for fully opaque thick volumetric clouds (83% attenuation = 0.17 min transmittance). */
+    public static final float VOLUMETRIC_SHADOW_MAX_ATTENUATION = 0.83f;
 
     /** Near-horizon elevation threshold where shadow projection starts fading to unshadowed (Ly <= 0.04). */
     public static final float HORIZON_LOW_ELEVATION = 0.04f;

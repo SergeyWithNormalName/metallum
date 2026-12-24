@@ -14,6 +14,7 @@ public enum HdrShaderFlavor {
     SCENE_POST_LINEAR,
     METALLUM,
     METALLUM_ADVANCED,
+    METALLUM_ADVANCED_ZERO_SKY,
     /** Opaque Sodium terrain only: color(1) carries RGBA16F L6 temporal history. */
     METALLUM_ADVANCED_L6_TEMPORAL,
     METALLUM_ADVANCED_REACTIVE,

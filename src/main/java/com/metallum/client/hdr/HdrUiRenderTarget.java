@@ -54,9 +54,18 @@ public final class HdrUiRenderTarget {
         lastUiFinished = false;
         lastUiSource = null;
         backdropBlurredThisFrame = false;
-        spatialActiveThisFrame = MetalFxUpscaling.isActive();
-        spatialHdrPrecomposedThisFrame = false;
         Minecraft minecraft = Minecraft.getInstance();
+        var window = minecraft.gameRenderer.gameRenderState().windowRenderState;
+        int displayWidth = window.width;
+        int displayHeight = window.height;
+        // Sodium Apply can change the requested mode before the pre-acquire
+        // boundary can replace an already captured scaled MainTarget. GUI layout
+        // still uses display pixels, so the actual target extent owns this choice.
+        spatialActiveThisFrame = requiresDisplaySizedUi(
+                MetalFxUpscaling.isActive(), mainTarget.width, mainTarget.height,
+                displayWidth, displayHeight
+        );
+        spatialHdrPrecomposedThisFrame = false;
         boolean loadingSurfaceActive = minecraft.gui.screen() instanceof LevelLoadingScreen
                 || minecraft.gui.screen() instanceof ProgressScreen
                 || minecraft.gui.overlay() instanceof LoadingOverlay;
@@ -78,12 +87,12 @@ public final class HdrUiRenderTarget {
             int targetWidth = uiTargetDimension(
                     spatialActiveThisFrame,
                     mainTarget.width,
-                    MetalFxUpscaling.configuredDisplayWidth(mainTarget.width)
+                    displayWidth
             );
             int targetHeight = uiTargetDimension(
                     spatialActiveThisFrame,
                     mainTarget.height,
-                    MetalFxUpscaling.configuredDisplayHeight(mainTarget.height)
+                    displayHeight
             );
             ensureUiTarget(mainTarget, targetWidth, targetHeight);
             if (!MetalHdrFrame.isSceneReadyForUi(mainTarget.getColorTextureView())) {
@@ -96,7 +105,7 @@ public final class HdrUiRenderTarget {
                     target.getColorTextureView(),
                     shouldPrecomposeHdrBackdrop(loadingTransitionThisFrame)
             )) {
-                throw new IllegalStateException("Metal rejected the SDR UI backdrop");
+                return fallbackWithoutScaledMainTarget(mainTarget);
             }
             spatialHdrPrecomposedThisFrame = MetalHdrFrame.isSpatialHdrPrecomposed(
                     mainTarget.getColorTextureView()
@@ -224,6 +233,14 @@ public final class HdrUiRenderTarget {
         return upscalingActive && fullResolutionUiTargetAvailable;
     }
 
+    static boolean requiresDisplaySizedUi(
+            final boolean upscalingActive,
+            final int mainWidth, final int mainHeight,
+            final int displayWidth, final int displayHeight
+    ) {
+        return upscalingActive || mainWidth < displayWidth || mainHeight < displayHeight;
+    }
+
     /** Chooses display dimensions for GUI, which retains display-coordinate scissors. */
     static int uiTargetDimension(
             final boolean upscalingActive,
@@ -231,9 +248,9 @@ public final class HdrUiRenderTarget {
             final int displayDimension
     ) {
         int safeMainTargetDimension = Math.max(mainTargetDimension, 1);
-        return upscalingActive
-                ? Math.max(displayDimension, safeMainTargetDimension)
-                : safeMainTargetDimension;
+        // Never let a newly selected Native/Temporal-standby policy shrink a
+        // GUI target while its source is still the previous scaled world image.
+        return Math.max(Math.max(displayDimension, 1), safeMainTargetDimension);
     }
 
     /** Blurs the composed FP16 world and the pre-blur GUI into matching HDR/SDR outputs. */
@@ -264,7 +281,7 @@ public final class HdrUiRenderTarget {
                 && source == lastUiSource
                 && source != target;
         RenderTarget screenshotSource = available ? target : source;
-        if (available && lastSpatialHdrPrecomposed) {
+        if (available && lastSpatialHdrPrecomposed && MetalFxUpscaling.isSpatialPathActive()) {
             try {
                 if (screenshotTarget == null
                         || screenshotTarget.width != target.width

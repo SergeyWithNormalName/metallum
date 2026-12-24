@@ -21,6 +21,7 @@ public final class GiLiveLatencyTracker {
 
     private final long[][] histograms = new long[GiLiveUpdateClass.values().length][OVERFLOW_BIN + 1];
     private final long[] sampleCounts = new long[GiLiveUpdateClass.values().length];
+    private final Snapshot[] snapshots = new Snapshot[GiLiveUpdateClass.values().length];
     @Nullable private GiLiveUpdateClass pendingClassification;
     private long pendingFirstAffectedSubmitIndex = -1L;
 
@@ -93,21 +94,26 @@ public final class GiLiveLatencyTracker {
         int classIndex = classification.ordinal();
         this.histograms[classIndex][bin] = Math.incrementExact(this.histograms[classIndex][bin]);
         this.sampleCounts[classIndex] = Math.incrementExact(this.sampleCounts[classIndex]);
+        this.snapshots[classIndex] = null;
     }
 
     public Snapshot snapshot(final GiLiveUpdateClass classification) {
         Objects.requireNonNull(classification, "classification");
         int classIndex = classification.ordinal();
+        Snapshot cached = this.snapshots[classIndex];
+        if (cached != null) return cached;
         long samples = this.sampleCounts[classIndex];
         int p95 = percentile(classIndex, samples, 95);
         int p99 = percentile(classIndex, samples, 99);
         boolean meets = samples > 0L
                 && p95 <= classification.p95SubmitLimit()
                 && p99 <= classification.p99SubmitLimit();
-        return new Snapshot(
+        Snapshot updated = new Snapshot(
                 classification, samples, p95, p99,
                 this.histograms[classIndex][OVERFLOW_BIN], meets
         );
+        this.snapshots[classIndex] = updated;
+        return updated;
     }
 
     public long sampleCount(final GiLiveUpdateClass classification) {
@@ -116,22 +122,15 @@ public final class GiLiveLatencyTracker {
     }
 
     public int p95Submits(final GiLiveUpdateClass classification) {
-        Objects.requireNonNull(classification, "classification");
-        int index = classification.ordinal();
-        return percentile(index, this.sampleCounts[index], 95);
+        return snapshot(classification).p95Submits();
     }
 
     public int p99Submits(final GiLiveUpdateClass classification) {
-        Objects.requireNonNull(classification, "classification");
-        int index = classification.ordinal();
-        return percentile(index, this.sampleCounts[index], 99);
+        return snapshot(classification).p99Submits();
     }
 
     public boolean meetsSla(final GiLiveUpdateClass classification) {
-        long samples = sampleCount(classification);
-        return samples > 0L
-                && p95Submits(classification) <= classification.p95SubmitLimit()
-                && p99Submits(classification) <= classification.p99SubmitLimit();
+        return snapshot(classification).meetsSla();
     }
 
     private int percentile(final int classIndex, final long samples, final int numerator) {

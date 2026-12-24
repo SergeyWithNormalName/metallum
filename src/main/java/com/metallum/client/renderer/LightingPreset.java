@@ -6,7 +6,9 @@ import java.util.Locale;
 public enum LightingPreset {
     PERFORMANCE,
     BALANCED,
-    ULTRA;
+    ULTRA,
+    /** Adds a moderate sun-shadow resolution step while retaining Balanced work budgets. */
+    HIGH;
 
     public static LightingPreset parse(final String value) {
         if (value == null || value.isBlank()) {

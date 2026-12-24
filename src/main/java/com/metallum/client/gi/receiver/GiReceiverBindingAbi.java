@@ -84,7 +84,8 @@ public final class GiReceiverBindingAbi {
         List<String> fragmentSamplerSymbols = SAMPLERS.stream()
                 .filter(name -> fragmentMsl.contains("texture3d<float> " + name)
                         || fragmentMsl.contains("sampler " + name + "Smplr")
-                        || fragmentMsl.contains(name + ".sample("))
+                        || fragmentMsl.contains(name + ".sample(")
+                        || fragmentMsl.contains(name + ".read("))
                 .toList();
         boolean fragmentParams = fragmentMsl.contains(PARAMS_BLOCK);
         boolean fragmentContainsResources = !fragmentSamplerSymbols.isEmpty() || fragmentParams;
@@ -96,17 +97,26 @@ public final class GiReceiverBindingAbi {
             return;
         }
 
+        boolean packedFaces = expectedSamplesPerTexture == 3
+                && vertexMsl.contains("metallumGiPackedFaceWord");
         for (int index = 0; index < SAMPLERS.size(); index++) {
             String name = SAMPLERS.get(index);
             int slot = TEXTURE_SLOTS[index];
+            String access = packedFaces ? ".read(" : ".sample(";
             if (countOccurrences(vertexMsl, name) < 2
-                    || countOccurrences(vertexMsl, name + ".sample(")
-                    != expectedSamplesPerTexture
+                    || countOccurrences(vertexMsl, name + access) != expectedSamplesPerTexture
                     || countOccurrences(vertexMsl, "[[texture(" + slot + ")]]") != 1
                     || countOccurrences(vertexMsl, "[[sampler(" + slot + ")]]") != 1) {
-                throw new IllegalStateException(
-                        "G5 emitted vertex MSL lost sampler " + name + " at slot " + slot
-                );
+                throw new IllegalStateException("GI vertex receiver lost texture " + name + " at slot " + slot);
+            }
+        }
+        if (packedFaces && vertexMsl.contains("metallumGiFineTopologyC1")) {
+            for (int slot : new int[]{28, 29}) {
+                if (countOccurrences(vertexMsl, "[[buffer(" + slot + ")]]") != 1
+                        || fragmentMsl.contains("metallumGiFineTopologyC1")
+                        || fragmentMsl.contains("metallumGiFineTopologyC2")) {
+                    throw new IllegalStateException("GI fine topology lost its vertex-only slot " + slot);
+                }
             }
         }
         int paramsBindings = countOccurrences(vertexMsl,

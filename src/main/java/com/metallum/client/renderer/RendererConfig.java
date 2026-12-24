@@ -1,6 +1,8 @@
 package com.metallum.client.renderer;
 
 import com.metallum.Metallum;
+import com.metallum.client.renderer.interpolation.FrameRateMode;
+import com.metallum.client.renderer.interpolation.FrameRateModeSettings;
 import com.metallum.client.renderer.style.VisualStyle;
 import net.fabricmc.loader.api.FabricLoader;
 
@@ -21,9 +23,12 @@ public record RendererConfig(
         boolean frameInterpolation,
         boolean voxelDebugChecksum,
         VisualStyle visualStyle,
-        GlobalIlluminationMode globalIllumination
+        GlobalIlluminationMode globalIllumination,
+        boolean celestialGodRays,
+        boolean dynamicShadows,
+        boolean heatHaze
 ) {
-    public static final int SCHEMA_VERSION = 5;
+    public static final int SCHEMA_VERSION = 6;
     private static final String FILE_NAME = "metallum-renderer.properties";
 
     /** Disk-load provenance: defaults are safe for an interactive client but invalidate a benchmark. */
@@ -34,6 +39,7 @@ public record RendererConfig(
         MIGRATED_V2,
         MIGRATED_V3,
         MIGRATED_V4,
+        MIGRATED_V5,
         FALLBACK_IO,
         FALLBACK_UNKNOWN_SCHEMA,
         FALLBACK_MALFORMED
@@ -67,13 +73,37 @@ public record RendererConfig(
         }
     }
 
+    public RendererConfig(
+            final boolean improvedLighting, final LightingPreset lightingPreset, final boolean frameInterpolation,
+            final boolean voxelDebugChecksum, final VisualStyle visualStyle,
+            final GlobalIlluminationMode globalIllumination, final boolean celestialGodRays
+    ) {
+        this(improvedLighting, lightingPreset, frameInterpolation, voxelDebugChecksum,
+                visualStyle, globalIllumination, celestialGodRays, lightingPreset != LightingPreset.PERFORMANCE);
+    }
+
+    public RendererConfig(
+            final boolean improvedLighting, final LightingPreset lightingPreset, final boolean frameInterpolation,
+            final boolean voxelDebugChecksum, final VisualStyle visualStyle,
+            final GlobalIlluminationMode globalIllumination, final boolean celestialGodRays,
+            final boolean dynamicShadows
+    ) {
+        this(improvedLighting, lightingPreset, frameInterpolation, voxelDebugChecksum, visualStyle,
+                globalIllumination, celestialGodRays, dynamicShadows, HeatHazeConfig.defaultFor(lightingPreset));
+    }
+
     private static volatile RendererConfig activeConfig;
+    private static volatile Path freshStartupDirectory;
 
     public static RendererConfig defaults() {
         return new RendererConfig(
                 false, LightingPreset.BALANCED, false, false,
-                VisualStyle.VANILLA, GlobalIlluminationMode.OFF
+                VisualStyle.VANILLA, GlobalIlluminationMode.OFF, false
         );
+    }
+
+    private static RendererConfig freshProfileDefaults() {
+        return GraphicsPreset.MEDIUM.quality().configure(defaults().withVisualStyle(VisualStyle.REALISM));
     }
 
     public static RendererConfig load() {
@@ -84,6 +114,18 @@ public record RendererConfig(
         try {
             Path configDirectory = FabricLoader.getInstance().getConfigDir();
             if (configDirectory != null) {
+                if (configDirectory.equals(freshStartupDirectory)
+                        || FrameRateModeSettings.isFreshProfile(configDirectory)) {
+                    RendererConfig initial = freshProfileDefaults();
+                    if (initial.save(configDirectory.resolve(FILE_NAME))) {
+                        GraphicsPresetSelectionStore.save(GraphicsPreset.MEDIUM);
+                        FrameRateModeSettings.setMode(FrameRateMode.BALANCE);
+                    }
+                    freshStartupDirectory = null;
+                    lastLoadStatus = new LoadStatus("missing", true, LoadDisposition.CREATED_DEFAULTS);
+                    activeConfig = initial;
+                    return initial;
+                }
                 RendererConfig loaded = load(configDirectory.resolve(FILE_NAME));
                 activeConfig = loaded;
                 return loaded;
@@ -97,6 +139,7 @@ public record RendererConfig(
 
     public static void resetForTesting() {
         activeConfig = null;
+        freshStartupDirectory = null;
     }
 
     /**
@@ -110,9 +153,13 @@ public record RendererConfig(
         // startup supplies the directory before mixin selection.
         try {
             Path configDirectory = FabricLoader.getInstance().getConfigDir();
-            return configDirectory == null
-                    ? defaults()
-                    : loadForStartupGate(configDirectory.resolve(FILE_NAME));
+            if (configDirectory == null) return defaults();
+            if (configDirectory.equals(freshStartupDirectory)
+                    || FrameRateModeSettings.isFreshProfile(configDirectory)) {
+                freshStartupDirectory = configDirectory;
+                return freshProfileDefaults();
+            }
+            return loadForStartupGate(configDirectory.resolve(FILE_NAME));
         } catch (RuntimeException | LinkageError unavailableLoader) {
             return defaults();
         }
@@ -240,6 +287,24 @@ public record RendererConfig(
             }
             return loaded(migrated, "4", false, LoadDisposition.MIGRATED_V4);
         }
+        if ("5".equals(normalizedVersion)) {
+            RendererConfig migrated = parseV5(properties);
+            if (migrated == null) {
+                Metallum.LOGGER.warn(
+                        "Malformed renderer config schema 5 at {}; using defaults without rewriting it",
+                        path
+                );
+                return loaded(defaults(), normalizedVersion, true, LoadDisposition.FALLBACK_MALFORMED);
+            }
+            if (migrated.save(path)) {
+                Metallum.LOGGER.info(
+                        "Migrated renderer config {} from schema 5 to {}; celestial God Rays default to Off",
+                        path,
+                        SCHEMA_VERSION
+                );
+            }
+            return loaded(migrated, "5", false, LoadDisposition.MIGRATED_V5);
+        }
         if (!Integer.toString(SCHEMA_VERSION).equals(normalizedVersion)) {
             Metallum.LOGGER.warn(
                     "Unknown renderer config schema '{}' at {}; using defaults without rewriting it",
@@ -248,7 +313,7 @@ public record RendererConfig(
             );
             return loaded(defaults(), normalizedVersion, true, LoadDisposition.FALLBACK_UNKNOWN_SCHEMA);
         }
-        RendererConfig parsed = parseV5(properties);
+        RendererConfig parsed = parseV6(properties);
         if (parsed == null) {
             Metallum.LOGGER.warn(
                     "Malformed renderer config schema {} at {}; using defaults without rewriting it",
@@ -272,58 +337,112 @@ public record RendererConfig(
     public RendererConfig withImprovedLighting(final boolean enabled) {
         return new RendererConfig(
                 enabled, this.lightingPreset, this.frameInterpolation, this.voxelDebugChecksum,
-                this.visualStyle, this.globalIllumination
+                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, this.heatHaze
         );
     }
 
     public RendererConfig withLightingPreset(final LightingPreset preset) {
         return new RendererConfig(
                 this.improvedLighting, preset, this.frameInterpolation, this.voxelDebugChecksum,
-                this.visualStyle, this.globalIllumination
+                this.visualStyle,
+                this.globalIllumination,
+                this.celestialGodRays, this.dynamicShadows, this.heatHaze
         );
     }
 
     public RendererConfig withFrameInterpolation(final boolean enabled) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, enabled, this.voxelDebugChecksum,
-                this.visualStyle, this.globalIllumination
+                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, this.heatHaze
         );
     }
 
     public RendererConfig withVoxelDebugChecksum(final boolean enabled) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, this.frameInterpolation, enabled,
-                this.visualStyle, this.globalIllumination
+                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, this.heatHaze
         );
     }
 
     public RendererConfig withVisualStyle(final VisualStyle style) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, this.frameInterpolation,
-                this.voxelDebugChecksum, style, this.globalIllumination
+                this.voxelDebugChecksum, style, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, this.heatHaze
         );
     }
 
     public RendererConfig withGlobalIllumination(final GlobalIlluminationMode mode) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, this.frameInterpolation,
-                this.voxelDebugChecksum, this.visualStyle, mode
+                this.voxelDebugChecksum, this.visualStyle, mode, this.celestialGodRays, this.dynamicShadows, this.heatHaze
         );
     }
 
+    public RendererConfig withCelestialGodRays(final boolean enabled) {
+        return new RendererConfig(
+                this.improvedLighting, this.lightingPreset, this.frameInterpolation,
+                this.voxelDebugChecksum, this.visualStyle, this.globalIllumination, enabled, this.dynamicShadows, this.heatHaze
+        );
+    }
+
+    public RendererConfig withDynamicShadows(final boolean enabled) {
+        return new RendererConfig(
+                this.improvedLighting, this.lightingPreset, this.frameInterpolation, this.voxelDebugChecksum,
+                this.visualStyle, this.globalIllumination, this.celestialGodRays, enabled, this.heatHaze
+        );
+    }
+
+    public RendererConfig withHeatHaze(final boolean enabled) {
+        return new RendererConfig(
+                this.improvedLighting, this.lightingPreset, this.frameInterpolation, this.voxelDebugChecksum,
+                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, enabled
+        );
+    }
+
+    public static boolean frameInterpolationDiagnosticsEnabled() {
+        return Boolean.getBoolean("metallum.frameInterpolation.experimental");
+    }
+
     public void save() {
-        activeConfig = this;
+        Path directory;
         try {
-            Path configDirectory = FabricLoader.getInstance().getConfigDir();
-            if (configDirectory != null) {
-                this.save(configDirectory.resolve(FILE_NAME));
-            }
-        } catch (RuntimeException | LinkageError ignored) {
+            directory = FabricLoader.getInstance().getConfigDir();
+        } catch (RuntimeException | LinkageError unavailable) {
+            directory = null;
+        }
+        if (directory == null) {
+            // Standalone settings tests have no Fabric game directory.
+            activeConfig = persistedConfig();
+            return;
+        }
+        try {
+            saveChecked(directory);
+        } catch (IOException failure) {
+            Metallum.LOGGER.warn("Renderer settings were not applied", failure);
         }
     }
 
+    private RendererConfig persistedConfig() {
+        return frameInterpolation && !frameInterpolationDiagnosticsEnabled()
+                ? withFrameInterpolation(false) : this;
+    }
+
+    /** Publish the cache only after the settings file has been replaced successfully. */
+    public void saveChecked(final Path configDirectory) throws IOException {
+        RendererConfig persisted = persistedConfig();
+        if (!persisted.save(configDirectory.resolve(FILE_NAME))) {
+            throw new IOException("Could not save " + configDirectory.resolve(FILE_NAME));
+        }
+        activeConfig = persisted;
+    }
+
     boolean save(final Path path) {
-        return writeProperties(path, toProperties(this), "Metallum renderer settings (schema 5)");
+        Properties properties = readExistingProperties(path);
+        if (properties == null) return false;
+        properties.remove("denseLightOptimization");
+        properties.remove("distantLightGrouping");
+        properties.putAll(toProperties(this));
+        return writeProperties(path, properties, "Metallum renderer settings (schema 6)");
     }
 
     static RendererConfig from(final Properties properties) {
@@ -335,6 +454,7 @@ public record RendererConfig(
                     case "3" -> parseV3(properties);
                     case "4" -> parseV4(properties);
                     case "5" -> parseV5(properties);
+                    case "6" -> parseV6(properties);
                     default -> null;
                 };
         return parsed != null ? parsed : defaults();
@@ -348,8 +468,8 @@ public record RendererConfig(
             return null;
         }
         return new RendererConfig(
-                false, preset, interpolation, false,
-                VisualStyle.VANILLA, GlobalIlluminationMode.OFF
+                false, preset, interpolation && frameInterpolationDiagnosticsEnabled(), false,
+                VisualStyle.VANILLA, GlobalIlluminationMode.OFF, false
         );
     }
 
@@ -361,8 +481,8 @@ public record RendererConfig(
             return null;
         }
         return new RendererConfig(
-                advanced, preset, interpolation, false,
-                VisualStyle.VANILLA, GlobalIlluminationMode.OFF
+                advanced, preset, interpolation && frameInterpolationDiagnosticsEnabled(), false,
+                VisualStyle.VANILLA, GlobalIlluminationMode.OFF, false
         );
     }
 
@@ -375,8 +495,8 @@ public record RendererConfig(
             return null;
         }
         return new RendererConfig(
-                advanced, preset, interpolation, voxelChecksum,
-                VisualStyle.VANILLA, GlobalIlluminationMode.OFF
+                advanced, preset, interpolation && frameInterpolationDiagnosticsEnabled(), voxelChecksum,
+                VisualStyle.VANILLA, GlobalIlluminationMode.OFF, false
         );
     }
 
@@ -390,8 +510,8 @@ public record RendererConfig(
             return null;
         }
         return new RendererConfig(
-                advanced, preset, interpolation, voxelChecksum,
-                style, GlobalIlluminationMode.OFF
+                advanced, preset, interpolation && frameInterpolationDiagnosticsEnabled(), voxelChecksum,
+                style, GlobalIlluminationMode.OFF, false
         );
     }
 
@@ -405,7 +525,24 @@ public record RendererConfig(
         }
         return new RendererConfig(
                 base.improvedLighting, base.lightingPreset, base.frameInterpolation,
-                base.voxelDebugChecksum, base.visualStyle, gi
+                base.voxelDebugChecksum, base.visualStyle, gi, false
+        );
+    }
+
+    private static RendererConfig parseV6(final Properties properties) {
+        RendererConfig base = parseV5(properties);
+        if (base == null) {
+            return null;
+        }
+        Boolean celestialGodRays = strictBoolean(properties, "celestialGodRays", false);
+        Boolean dynamicShadows = strictBoolean(properties, "dynamicShadows", base.dynamicShadows());
+        Boolean heatHaze = strictBoolean(properties, "heatHaze", base.heatHaze());
+        if (celestialGodRays == null || dynamicShadows == null || heatHaze == null) {
+            return null;
+        }
+        return new RendererConfig(
+                base.improvedLighting, base.lightingPreset, base.frameInterpolation,
+                base.voxelDebugChecksum, base.visualStyle, base.globalIllumination, celestialGodRays, dynamicShadows, heatHaze
         );
     }
 
@@ -481,10 +618,28 @@ public record RendererConfig(
                 "lightingPreset",
                 config.lightingPreset.name().toLowerCase(Locale.ROOT)
         );
-        properties.setProperty("frameInterpolation", Boolean.toString(config.frameInterpolation));
+        properties.setProperty("frameInterpolation", Boolean.toString(config.frameInterpolation && frameInterpolationDiagnosticsEnabled()));
         properties.setProperty("voxelDebugChecksum", Boolean.toString(config.voxelDebugChecksum));
         properties.setProperty("visualStyle", config.visualStyle.persistentName());
         properties.setProperty("globalIllumination", config.globalIllumination.persistentName());
+        properties.setProperty("celestialGodRays", Boolean.toString(config.celestialGodRays));
+        properties.setProperty("dynamicShadows", Boolean.toString(config.dynamicShadows));
+        properties.setProperty("heatHaze", Boolean.toString(config.heatHaze));
+        return properties;
+    }
+
+    /** Preserve renderer settings owned by other subsystems when this record is updated. */
+    private static Properties readExistingProperties(final Path path) {
+        Properties properties = new Properties();
+        if (!Files.isRegularFile(path)) {
+            return properties;
+        }
+        try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+            properties.load(reader);
+        } catch (IOException | IllegalArgumentException exception) {
+            Metallum.LOGGER.warn("Could not read renderer settings at {}; preserving existing file", path, exception);
+            return null;
+        }
         return properties;
     }
 

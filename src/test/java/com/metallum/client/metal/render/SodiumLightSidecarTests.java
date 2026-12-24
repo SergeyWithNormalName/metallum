@@ -1,10 +1,10 @@
 package com.metallum.client.metal.render;
 
-import com.metallum.client.sodium.SodiumLightSidecar;
-import com.metallum.client.sodium.SodiumLightSidecarPacking;
-import com.metallum.client.sodium.SodiumTerrainMeshLayout;
-import com.metallum.client.sodium.SodiumTerrainStaticShadow;
-import com.metallum.client.sodium.SodiumTerrainUploadBaseline;
+import com.metallum.client.compat.sodium.SodiumLightSidecar;
+import com.metallum.client.compat.sodium.SodiumLightSidecarPacking;
+import com.metallum.client.compat.sodium.SodiumTerrainMeshLayout;
+import com.metallum.client.compat.sodium.SodiumTerrainStaticShadow;
+import com.metallum.client.compat.sodium.SodiumTerrainUploadBaseline;
 import net.caffeinemc.mods.sodium.client.render.chunk.data.BuiltSectionInfo;
 
 import java.nio.ByteBuffer;
@@ -43,6 +43,7 @@ public final class SodiumLightSidecarTests {
     }
 
     public static void main(final String[] args) {
+        testZeroSkyMeshClassification();
         testAllPackedValuesRoundTripExactly();
         testGeometryPayloadPacking();
         testReusedArenaCapacityRoundsDownToWholeVertices();
@@ -56,6 +57,22 @@ public final class SodiumLightSidecarTests {
         testMslPatchAndIdempotence();
         testMslPatchPreservesExistingResourceArguments();
         testMslPatchRejectsUnsafeAnchors();
+    }
+
+    private static void testZeroSkyMeshClassification() {
+        ByteBuffer mesh = ByteBuffer.allocate(45);
+        mesh.position(3);
+        mesh.limit(43);
+        mesh.put(20, (byte) 8);
+        mesh.put(40, (byte) 8);
+        require(com.metallum.client.compat.sodium.SodiumZeroSkyMesh.isProvenZeroSky(mesh), "zero sky rejected");
+        require(mesh.position() == 3 && mesh.limit() == 43, "classification changed buffer state");
+        mesh.put(40, (byte) 24);
+        require(!com.metallum.client.compat.sodium.SodiumZeroSkyMesh.isProvenZeroSky(mesh), "mixed sky accepted");
+        mesh.limit(42);
+        require(!com.metallum.client.compat.sodium.SodiumZeroSkyMesh.isProvenZeroSky(mesh), "partial vertex accepted");
+        require(!com.metallum.client.compat.sodium.SodiumZeroSkyMesh.isProvenZeroSky(null), "unknown mesh accepted");
+        require(!com.metallum.client.compat.sodium.SodiumZeroSkyMesh.isProvenZeroSky(ByteBuffer.allocate(0)), "empty mesh accepted");
     }
 
     private static void testAllPackedValuesRoundTripExactly() {

@@ -11,10 +11,12 @@ public record RendererFeatureMask(long bits) {
      * upscaler: no Temporal or Spatial resolve is encoded for this bit.
      */
     public static final long TEMPORAL_WARM_STANDBY = 1L << 3;
+    public static final long DYNAMIC_TEMPORAL = 1L << 5;
     public static final long VALID_BITS = SPATIAL_UPSCALING
             | TEMPORAL_UPSCALING
             | FRAME_INTERPOLATION
-            | TEMPORAL_WARM_STANDBY;
+            | TEMPORAL_WARM_STANDBY
+            | DYNAMIC_TEMPORAL;
 
     public static final RendererFeatureMask NONE = new RendererFeatureMask(0L);
 
@@ -28,6 +30,9 @@ public record RendererFeatureMask(long bits) {
         if ((bits & TEMPORAL_WARM_STANDBY) != 0L
                 && (bits & (SPATIAL_UPSCALING | TEMPORAL_UPSCALING)) != 0L) {
             throw new IllegalArgumentException("Temporal warm standby cannot enable an upscaler");
+        }
+        if ((bits & DYNAMIC_TEMPORAL) != 0L && (bits & TEMPORAL_UPSCALING) == 0L) {
+            throw new IllegalArgumentException("Dynamic Temporal requires Temporal upscaling");
         }
     }
 
@@ -51,7 +56,7 @@ public record RendererFeatureMask(long bits) {
     }
 
     public RendererFeatureMask withoutTemporalUpscaling() {
-        return new RendererFeatureMask(this.bits & ~TEMPORAL_UPSCALING);
+        return new RendererFeatureMask(this.bits & ~(TEMPORAL_UPSCALING | DYNAMIC_TEMPORAL));
     }
 
     public RendererFeatureMask withoutTemporalWarmStandby() {

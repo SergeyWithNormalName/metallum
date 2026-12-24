@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "id": "metallum:realism",
+  "name": "Natural",
+  "nameKey": "metallum.style.realism",
+  "celestial": {
+    "normalSunColor": [1.0, 0.995, 0.97],
+    "horizonSunColor": [1.0, 0.32, 0.07],
+    "sunTransitionMinAltitude": 0.02,
+    "sunTransitionMaxAltitude": 0.55,
+    "sunIntensityScale": 1.8,
+    "moonColor": [0.9, 0.94, 1.0],
+    "moonIntensityScale": 0.085,
+    "moonPhaseFloor": 0.0,
+    "moonPhaseResponse": 1.0,
+    "daySkyTint": [0.9, 0.96, 1.1],
+    "sunsetSkyTint": [1.1, 0.62, 0.42],
+    "nightSkyTint": [0.78, 0.86, 1.02],
+    "skyIntensityScale": 0.96,
+    "dayAmbientTint": [0.88, 0.95, 1.06],
+    "nightAmbientTint": [0.82, 0.88, 1.0],
+    "ambientIntensityScale": 0.9
+  },
+  "atmosphere": {
+    "fogDistanceStartRatio": 0.52,
+    "sunsetAtmosphereWeight": 0.48,
+    "nightCoolWeight": 0.24,
+    "rainDistanceScale": 0.25,
+    "thunderDistanceScale": 0.2,
+    "weatherDarkeningScale": 0.2,
+    "dayAtmosphereWeight": 0.06,
+    "dayAtmosphereTint": [0.95, 0.98, 1.04],
+    "mistDensity": 0.062
+  },
+  "clouds": {
+    "thickness": 0.66,
+    "softness": 0.32,
+    "rim": 0.68
+  },
+  "water": {
+    "enhanced": true,
+    "preservesPreReflectionAppearance": false,
+    "waveStrength": 1.0,
+    "displacementStrength": 0.55,
+    "reflectionStrength": 1.0,
+    "skyReflectionStrength": 0.94,
+    "refractionStrength": 0.55,
+    "reflectionBodyStrength": 0.85,
+    "causticStrength": 0.5,
+    "roughness": 0.065,
+    "transmission": 0.34,
+    "opticalDepth": 1.15,
+    "absorption": [0.18, 0.055, 0.022]
+  },
+  "lighting": {
+    "giDiffuseStrength": 1.0,
+    "thinSssStrength": 1.05,
+    "localGodRayStrength": 1.0,
+    "plantSwayStrength": 1.0
+  },
+  "postProcess": {
+    "hdrStrength": 1.0,
+    "bloomStrength": 0.22,
+    "godRayIntensity": 0.3,
+    "sunsetWarmth": 1.0,
+    "thinSssUserStrength": 1.0,
+    "exposureEv": 0.38,
+    "contrast": 0.93,
+    "saturation": 0.91,
+    "vibrance": 0.07,
+    "whiteBalanceTemp": -0.055,
+    "vignetteStrength": 0.085
+  }
+}

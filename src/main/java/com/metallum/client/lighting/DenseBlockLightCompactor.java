@@ -225,7 +225,8 @@ public final class DenseBlockLightCompactor {
                 intensity,
                 exemplar.priority(),
                 true,
-                footprint
+                footprint,
+                LocalShadowSourceClass.STATIC_CACHE
         );
     }
 

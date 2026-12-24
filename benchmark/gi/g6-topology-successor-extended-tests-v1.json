@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "gi-g6-topology-successor-extended-tests-v1",
+  "status": "SIX_FACE_SOURCE_RUNTIME_EVIDENCE_PENDING",
+  "base_manifest_sha256": "1ba3b5f6267d0b2332c3b4e07716b5e011015b9049b8d73298495cf86548c5fa",
+  "tests": {
+    "src/test/java/com/metallum/client/gi/semantic/GiSemanticCpuTests.java": {
+      "base_sha256": "57a5bf13b1bb6196515ea07c13b9f3c3411134c482d623015b3119373e11d6f7",
+      "current_sha256": "877e5eebf61c4ee7b1bf714bcf8bd4c8e4a935e374d94ec36974a4462259c25a"
+    },
+    "src/test/java/com/metallum/client/gi/source/GiDynamicSourceInjectionTests.java": {
+      "base_sha256": "8b8536d8702109249c59c6b289b1a20894eae25436aa18a5acbced42b212c469",
+      "current_sha256": "ea813666f6ad5bc0de557b0ef5c3d7b2608d7e2de33e6e80fc400b2755743215"
+    }
+  },
+  "capture_scope_sha256": "940e7871429f4ab0d837a7a4fa2fb7f78c77e2c4c2aeb8b4b9eec78871d71e55",
+  "transport_metal_sha256": "e06ad2254ecf5dc285acb8d56b8eff2b856bb0ba88ea53975f2550e2e995057d"
+}

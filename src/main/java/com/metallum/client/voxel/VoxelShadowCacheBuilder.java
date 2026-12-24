@@ -1,6 +1,8 @@
 package com.metallum.client.voxel;
 
 import com.metallum.client.lighting.AdvancedLight;
+import com.metallum.client.lighting.LightSourceKind;
+import com.metallum.client.lighting.LocalShadowSourceClass;
 import com.metallum.client.renderer.LocalVoxelShadowAtlasLayout;
 import com.metallum.client.renderer.LocalVoxelShadowLayout;
 
@@ -16,7 +18,16 @@ import java.util.function.BooleanSupplier;
 /** Pure CPU builder for the bounded, update-driven L6 point-shadow cube cache. */
 public final class VoxelShadowCacheBuilder {
     private static final double DIRECTION_EPSILON = 1.0e-12;
+    private static final double EDGE_HIT_MATCH_EPSILON = 0.0001;
     private static final float[] PACKED_TRANSMITTANCE = packedTransmittanceTable();
+    private static final int OPAQUE_PACKED_RGB = VoxelChromaticFilter.packRgbUnorm8(0.0f, 0.0f, 0.0f);
+    private static final int HALF_VISIBLE = VoxelChromaticFilter.packRgbUnorm8(0.5f, 0.5f, 0.5f);
+    private static final byte OPAQUE_BLOCK = (byte) VoxelMaterialDescriptor.defaults(
+            VoxelMaterialClass.OPAQUE).packedUnsignedByte();
+
+    private enum EdgeBlock {
+        EMPTY, OPAQUE, UNPROVEN
+    }
 
     public record Result(
             byte[] payload,
@@ -197,6 +208,12 @@ public final class VoxelShadowCacheBuilder {
         VoxelClipmapSnapshot.Level level = levelIndex < 0
                 ? null : snapshot.clipmap().levels().get(levelIndex);
         boolean complete = level != null;
+        // Coarse occupancy can cover an entire block even when the source shape does not.
+        boolean refineEdges = level != null && level.subdivision() == VoxelSectionSnapshot.SOURCE_SUBDIVISION
+                && light.kind() == LightSourceKind.BLOCK
+                && light.shadowSourceClass() == LocalShadowSourceClass.STATIC_CACHE
+                && light.shadowEmitterFootprint().isEmpty()
+                && isBlockCenter(light.x()) && isBlockCenter(light.y()) && isBlockCenter(light.z());
         TraceScratch scratch = new TraceScratch();
         for (int face = 0; face < LocalVoxelShadowAtlasLayout.FACE_COUNT; face++) {
             for (int y = 0; y < edge; y++) {
@@ -212,6 +229,11 @@ public final class VoxelShadowCacheBuilder {
                     if (!scratch.valid) {
                         complete = false;
                         continue;
+                    }
+                    if (refineEdges && (x == y || x + y == edge - 1)
+                            && (scratch.count == 0 || (scratch.count == 1
+                            && scratch.packedVisibility[0] == OPAQUE_PACKED_RGB))) {
+                        refineEdgeCoverage(snapshot.bricks(), level, light, edge, cancelled, scratch);
                     }
                     if (scratch.count == 0) {
                         continue;
@@ -386,7 +408,7 @@ public final class VoxelShadowCacheBuilder {
 
     /**
      * Exact geometry comparison for cache invalidation. Global L5 revisions may advance for
-     * unrelated clipmap bricks; only occupancy/material changes inside a selected light sphere
+     * unrelated clipmap bricks; only geometry/material changes inside a selected light sphere
      * can change its cached point shadow.
      */
     public static boolean relevantGeometryEquals(
@@ -602,7 +624,169 @@ public final class VoxelShadowCacheBuilder {
                 && (left == right
                 || Arrays.equals(left.occupancy(), right.occupancy())
                 && Arrays.equals(left.optical(), right.optical())
-                && Arrays.equals(left.chromatic(), right.chromatic()));
+                && Arrays.equals(left.chromatic(), right.chromatic())
+                && left.sameShapeProxies(right));
+    }
+
+    private static boolean isBlockCenter(final double position) {
+        return position - Math.floor(position) == 0.5;
+    }
+
+    private static void refineEdgeCoverage(
+            final Map<VoxelShadowCacheMirror.Key, VoxelShadowCacheMirror.Brick> bricks,
+            final VoxelClipmapSnapshot.Level level,
+            final AdvancedLight light,
+            final int edge,
+            final BooleanSupplier cancelled,
+            final TraceScratch scratch
+    ) {
+        double absX = Math.abs(scratch.directionX);
+        double absY = Math.abs(scratch.directionY);
+        double absZ = Math.abs(scratch.directionZ);
+        double major = Math.max(absX, Math.max(absY, absZ));
+        int magnitudeX = (int) Math.round(edge * absX / major);
+        int magnitudeY = (int) Math.round(edge * absY / major);
+        int magnitudeZ = (int) Math.round(edge * absZ / major);
+        int stepX = scratch.directionX > 0.0 ? 1 : -1;
+        int stepY = scratch.directionY > 0.0 ? 1 : -1;
+        int stepZ = scratch.directionZ > 0.0 ? 1 : -1;
+        int blockX = floorToInt(light.x());
+        int blockY = floorToInt(light.y());
+        int blockZ = floorToInt(light.z());
+        // Equal-magnitude components at these texel centres cross block planes together.
+        // Use a common integer denominator for the half-block-to-first-plane distances,
+        // so a nearby face or a subcell plane cannot be mistaken for a block edge.
+        int firstX = magnitudeY * magnitudeZ;
+        int firstY = magnitudeX * magnitudeZ;
+        int firstZ = magnitudeX * magnitudeY;
+        int nextX = firstX;
+        int nextY = firstY;
+        int nextZ = firstZ;
+        double distancePerTick = 0.5 * edge / (firstZ * magnitudeZ * major);
+        int firstEdge = firstX == firstY || firstX == firstZ ? firstX : firstY;
+        double firstEdgeDistance = firstEdge * distancePerTick;
+        if (firstEdgeDistance >= light.radius() || (scratch.count == 1
+                && firstEdgeDistance + EDGE_HIT_MATCH_EPSILON >= scratch.distances[0])) {
+            return;
+        }
+        float coverageDistance = 0.0f;
+        while (true) {
+            if (cancelled.getAsBoolean()) {
+                throw new CancellationException("Superseded L6 shadow edge refinement");
+            }
+            int next = Math.min(nextX, Math.min(nextY, nextZ));
+            double distance = next * distancePerTick;
+            if (distance >= light.radius()) {
+                if (scratch.count == 0 && coverageDistance > 0.0f) {
+                    insertEdgeCoverage(scratch, coverageDistance);
+                }
+                return;
+            }
+            int dx = 0;
+            int dy = 0;
+            int dz = 0;
+            if (next == nextX) {
+                dx = stepX;
+                nextX += 2 * firstX;
+            }
+            if (next == nextY) {
+                dy = stepY;
+                nextY += 2 * firstY;
+            }
+            if (next == nextZ) {
+                dz = stepZ;
+                nextZ += 2 * firstZ;
+            }
+            int axes = Math.abs(dx) + Math.abs(dy) + Math.abs(dz);
+            if (axes == 3) {
+                return;
+            }
+            EdgeBlock exit = edgeBlock(bricks, level, scratch, blockX + dx, blockY + dy, blockZ + dz);
+            if (exit != EdgeBlock.EMPTY) {
+                if (exit == EdgeBlock.OPAQUE && scratch.count == 1 && coverageDistance > 0.0f
+                        && coverageDistance < scratch.distances[0]
+                        && Math.abs(distance - scratch.distances[0]) <= EDGE_HIT_MATCH_EPSILON) {
+                    insertEdgeCoverage(scratch, coverageDistance);
+                }
+                return;
+            }
+            if (axes == 2) {
+                // Of the two axes crossing, take the first as one side and the remaining axis
+                // as the other side. The incoming block was already checked (or is the emitter).
+                int sideX = dx;
+                int sideY = dx == 0 ? dy : 0;
+                EdgeBlock first = edgeBlock(bricks, level, scratch,
+                        blockX + sideX, blockY + sideY, blockZ);
+                EdgeBlock second = edgeBlock(bricks, level, scratch,
+                        blockX + dx - sideX, blockY + dy - sideY, blockZ + dz);
+                if (first == EdgeBlock.UNPROVEN || second == EdgeBlock.UNPROVEN
+                        || (first == EdgeBlock.OPAQUE && second == EdgeBlock.OPAQUE)) {
+                    return;
+                }
+                if (first != second) {
+                    if (coverageDistance > 0.0f) {
+                        return;
+                    }
+                    coverageDistance = (float) distance;
+                }
+            }
+            blockX += dx;
+            blockY += dy;
+            blockZ += dz;
+        }
+    }
+
+    private static void insertEdgeCoverage(final TraceScratch scratch, final float distance) {
+        if (scratch.count == 1) {
+            scratch.distances[1] = scratch.distances[0];
+            scratch.packedVisibility[1] = scratch.packedVisibility[0];
+        }
+        scratch.distances[0] = distance;
+        scratch.packedVisibility[0] = HALF_VISIBLE;
+        scratch.count++;
+    }
+
+    /** This proof is used only at the exact source subdivision. */
+    private static EdgeBlock edgeBlock(
+            final Map<VoxelShadowCacheMirror.Key, VoxelShadowCacheMirror.Brick> bricks,
+            final VoxelClipmapSnapshot.Level level,
+            final TraceScratch scratch,
+            final int blockX,
+            final int blockY,
+            final int blockZ
+    ) {
+        int scale = VoxelSectionSnapshot.SOURCE_SUBDIVISION;
+        int brickEdge = VoxelBrickPatch.LOGICAL_EDGE;
+        int blockEdge = brickEdge / scale;
+        int brickX = Math.floorDiv(blockX, blockEdge);
+        int brickY = Math.floorDiv(blockY, blockEdge);
+        int brickZ = Math.floorDiv(blockZ, blockEdge);
+        VoxelShadowCacheMirror.Brick brick = scratch.brickCursor.resolve(
+                bricks, level.level(), brickX, brickY, brickZ, level.brickDimension());
+        if (brick == null || brick.contentStamp() == 0 || brick.logicalX() != brickX
+                || brick.logicalY() != brickY || brick.logicalZ() != brickZ) {
+            return EdgeBlock.UNPROVEN;
+        }
+        int x = Math.floorMod(blockX, blockEdge);
+        int y = Math.floorMod(blockY, blockEdge);
+        int z = Math.floorMod(blockZ, blockEdge);
+        int blockIndex = (z * blockEdge + y) * blockEdge + x;
+        byte[] optical = brick.optical();
+        if (blockIndex >= optical.length || brick.shapeProxyId(blockIndex) != 0) {
+            return EdgeBlock.UNPROVEN;
+        }
+        int blockMask = ((1 << scale) - 1) << (x * scale);
+        boolean opaque = optical[blockIndex] == OPAQUE_BLOCK;
+        int expectedMask = opaque ? blockMask : 0;
+        int[] occupancy = brick.occupancy();
+        for (int cellZ = z * scale; cellZ < (z + 1) * scale; cellZ++) {
+            for (int cellY = y * scale; cellY < (y + 1) * scale; cellY++) {
+                if ((occupancy[cellZ * brickEdge + cellY] & blockMask) != expectedMask) {
+                    return EdgeBlock.UNPROVEN;
+                }
+            }
+        }
+        return opaque ? EdgeBlock.OPAQUE : EdgeBlock.EMPTY;
     }
 
     private static void trace(

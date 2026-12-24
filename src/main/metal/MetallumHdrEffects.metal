@@ -1,6 +1,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#include "MetallumWaterWaveCommon.h"
+#include "MetallumColorGradingCommon.metalh"
+
 struct HdrVertexOut {
   float4 position [[position]];
   float2 uv;
@@ -101,20 +104,12 @@ float3 metallum_hdr_decode(float3 value, uint sourceEncoding) {
   return max(value, 0.0);
 }
 
-float3 metallum_hdr_linear_to_srgb(float3 linearValue) {
-  linearValue = metallum_hdr_finite_or_zero(linearValue);
-  float3 bounded = clamp(linearValue, 0.0, 1.0);
-  float3 low = bounded * 12.92;
-  float3 high = 1.055 * pow(bounded, float3(1.0 / 2.4)) - 0.055;
-  return select(high, low, bounded <= float3(0.0031308));
-}
-
 float3 metallum_hdr_sdr_encoded_appearance(float3 value, uint sourceEncoding) {
   // SRGB and extended-SRGB scene values are already display encoded. A
   // linear source needs an explicit bounded transfer into the RGBA8 UI
   // target so the seeded backdrop represents the same SDR appearance.
   return sourceEncoding == 2u
-    ? metallum_hdr_linear_to_srgb(value)
+    ? metallum_linear_to_srgb(metallum_fit_sdr_highlight(value))
     : clamp(value, 0.0, 1.0);
 }
 
@@ -204,6 +199,9 @@ fragment float4 metallum_actual_hdr_extract_fs(
   constant HdrExtractUniforms& uniforms [[buffer(0)]],
   device atomic_uint* histogram [[buffer(1)]]
 ) {
+  // The actual-radiance pass reads linear RGBA16Float. Once sanitized,
+  // even 16 maximum finite values fit in the float accumulator.
+  constexpr float3 luma(0.2126f, 0.7152f, 0.0722f);
   uint2 origin = uint2(in.position.xy) * 4u;
   uint2 maximumCoordinate = max(uniforms.sourceSize, uint2(1u)) - 1u;
   float3 bloomSum = float3(0.0);
@@ -214,17 +212,14 @@ fragment float4 metallum_actual_hdr_extract_fs(
   for (uint yIndex = 0u; yIndex < 4u; ++yIndex) {
     for (uint xIndex = 0u; xIndex < 4u; ++xIndex) {
       uint2 coordinate = min(origin + uint2(xIndex, yIndex), maximumCoordinate);
-      float3 radiance = metallum_hdr_decode(
-        scene.read(coordinate).rgb,
-        uniforms.sourceEncoding
-      );
-      averageY += metallum_hdr_luminance(radiance);
+      float3 radiance = metallum_hdr_finite_nonnegative(scene.read(coordinate).rgb);
+      averageY += dot(radiance, luma);
 
       // Reference white is 1.0 in the material contract. Bloom is extracted
       // only from actual over-reference radiance, without semantic markers or
       // an inferred replacement for clipped SDR highlights.
       float3 overReference = max(radiance - 1.0, 0.0);
-      float overLum = metallum_hdr_luminance(overReference);
+      float overLum = dot(overReference, luma);
       float bloomGate = smoothstep(0.0, 0.25, overLum);
       float3 candidateBloom = overReference * bloomGate;
       bloomSum += candidateBloom;
@@ -246,7 +241,7 @@ fragment float4 metallum_actual_hdr_extract_fs(
   // 1-2 texels in a 4x4 cell, a pure 1/16 arithmetic average dilutes its bloom
   // to near zero before blurring. For broad emitters, pointIsolation approaches 0.
   float3 avgBloom = bloomSum * (1.0 / 16.0);
-  float pointIsolation = clamp(1.0 - (metallum_hdr_luminance(avgBloom) / max(peakLum, 1e-4)), 0.0, 1.0);
+  float pointIsolation = clamp(1.0 - (dot(avgBloom, luma) / max(peakLum, 1e-4)), 0.0, 1.0);
   float3 pointPreservedBloom = mix(avgBloom, peakBloom * 0.5, pointIsolation * 0.65);
 
   return float4(pointPreservedBloom, averageY);
@@ -556,10 +551,66 @@ kernel void metallum_actual_hdr_exposure_reduce(
   stateBuffer[0] = next;
 }
 
-// One compute dispatch preserves the previous separable 9-tap Gaussian,
-// but keeps both the source tile and horizontal FP16 intermediate in
-// threadgroup memory. A four-pixel halo lets the vertical stage finish
-// without a second texture or command encoder.
+struct ColorGradingAutoExposureUniforms {
+  uint enabled;
+  float minEv;
+  float maxEv;
+  float speed;
+  float deltaTime;
+  uint forceReset;
+  uint _padding0;
+  uint _padding1;
+};
+
+kernel void metallum_color_grading_auto_exposure_step(
+  device const ActualHdrExposureState* hdrState [[buffer(0)]],
+  device ColorGradingAutoExposureState* autoState [[buffer(1)]],
+  constant ColorGradingAutoExposureUniforms& uniforms [[buffer(2)]],
+  uint index [[thread_position_in_grid]]
+) {
+  if (index != 0u) {
+    return;
+  }
+  if (uniforms.enabled == 0u) {
+    autoState[0].smoothedEv = 0.0;
+    autoState[0].valid = 0u;
+    return;
+  }
+  ActualHdrExposureState meter = hdrState[0];
+  if (meter.valid == 0u || !isfinite(meter.medianLog2) || !isfinite(meter.p90Log2)) {
+    return;
+  }
+  float minEv = clamp(uniforms.minEv, -4.0, 2.0);
+  float maxEv = clamp(max(uniforms.maxEv, minEv), -2.0, 4.0);
+  // Target mid-gray key (0.18 -> log2(0.18) = -2.4739312) from median + subtle bright bias
+  float sceneKeyLog2 = mix(meter.medianLog2, meter.p90Log2, 0.20);
+  float targetEv = clamp(-2.4739312 - sceneKeyLog2, minEv, maxEv);
+
+  ColorGradingAutoExposureState prev = autoState[0];
+  bool reset = uniforms.forceReset != 0u
+    || prev.valid == 0u
+    || !isfinite(prev.smoothedEv)
+    || uniforms.deltaTime > 1.0;
+  float speed = clamp(uniforms.speed, 0.1, 10.0);
+  float dt = clamp(uniforms.deltaTime, 0.0, 1.0 / 15.0);
+  float blend = 1.0 - exp(-dt * speed);
+  float nextEv = reset
+    ? targetEv
+    : mix(clamp(prev.smoothedEv, minEv, maxEv), targetEv, clamp(blend, 0.0, 1.0));
+
+  ColorGradingAutoExposureState next;
+  next.smoothedEv = isfinite(nextEv) ? clamp(nextEv, minEv, maxEv) : 0.0;
+  next.lastKeyLog2 = sceneKeyLog2;
+  next.valid = 1u;
+  next._padding0 = 0u;
+  autoState[0] = next;
+}
+
+// One compute dispatch keeps the source tile and horizontal FP16 intermediate
+// in threadgroup memory. The separable aperture profile blends a Gaussian veil
+// with a flatter, super-Gaussian core: block emitters keep a soft-square glow
+// instead of expanding into a uniformly round cloud. A four-pixel halo lets
+// the vertical stage finish without another texture or command encoder.
 constant constexpr uint metallum_hdr_blur_tile_width = 16u;
 constant constexpr uint metallum_hdr_blur_tile_height = 16u;
 constant constexpr uint metallum_hdr_blur_radius = 4u;
@@ -572,11 +623,11 @@ constant constexpr uint metallum_hdr_blur_horizontal_rows =
 constant constexpr uint metallum_hdr_blur_thread_width = 16u;
 constant constexpr uint metallum_hdr_blur_thread_height = 16u;
 constant constexpr float metallum_hdr_blur_weights[5] = {
-  0.2270270270,
-  0.1945945946,
-  0.1216216216,
-  0.0540540541,
-  0.0162162162
+  0.2133958287,
+  0.1981377687,
+  0.1393649061,
+  0.0483211769,
+  0.0074782339
 };
 
 kernel void metallum_hdr_blur(
@@ -663,10 +714,8 @@ fragment float4 metallum_hdr_ui_backdrop_fs(
   texture2d<float> source [[texture(0)]],
   constant HdrUiBackdropUniforms& uniforms [[buffer(0)]]
 ) {
-  uint2 sourceSize = uint2(source.get_width(), source.get_height());
-  uint2 maximumCoordinate = max(sourceSize, uint2(1u)) - 1u;
-  uint2 coordinate = min(uint2(in.position.xy), maximumCoordinate);
-  float3 sourceValue = source.read(coordinate).rgb;
+  constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+  float3 sourceValue = source.sample(linearSampler, float2(in.uv.x, 1.0 - in.uv.y)).rgb;
   float3 encoded = metallum_hdr_sdr_encoded_appearance(
     sourceValue,
     uniforms.sourceEncoding
@@ -817,6 +866,18 @@ struct MetallumEnvironmentShadowV1 {
   float4 cloudParams;
   float4 cloudShadowFadeAndStrength;
   uint4 cloudContract;
+  float4 skyReflectionColorAndHorizonStrength;
+  float4 horizonReflectionColorAndCloudFogEnd;
+  float4 waterStillSpriteUv;
+  float4 waterFlowSpriteUv;
+  float4 styleWaterOptics0;
+  float4 styleWaterOptics1;
+  float4 styleWaterOptics2;
+  float4 styleWaterAbsorption;
+  float4 styleLightingAndSss;
+  float4 styleBlocklightAndGi;
+  float4 styleSurfaceAndWave;
+  float4 styleWaterTimingExt;
 };
 
 static inline float evaluateVisibilityAtPoint(
@@ -1688,4 +1749,2377 @@ fragment float4 metallum_god_ray_froxel_build_fs(
   );
 
   return float4(vis, 0.0, 0.0, 1.0);
+}
+// Opt-in celestial air-scattering prototype. Kept separate from the diagnostic
+// visibility/froxel entry points above so production HDR/FI/Spatial can opt in
+// without entering the diagnostic presentation path.
+// ---------------------------------------------------------------------------
+
+struct GodRayCelestialPrototypeUniforms {
+  float4x4 inverseProjectionMatrix;
+  float4x4 viewToWorldMatrix;
+  float4 cameraOriginView;
+  float4 lightDirectionView;
+  float4 cameraPhaseModuloAndSpacing; // xyz: camera world coordinate modulo grid spacing; w: spacing
+  uint4 sourceAndTargetSize;
+  float4 integrationLimits; // near, far, active CSM max, prototype max distance
+  float4 medium;            // scattering, extinction, anisotropy, signed scale; negative selects debug view
+  float4 waterSurface;      // camera world XZ, water depth, shaft map resolution
+  float4 waterField;        // shaft grid size, ice mask width (0 if empty), ice mask world origin XZ
+};
+
+static inline bool godRayCelestialUnprojectView(
+  float2 textureUv,
+  float rawDepth,
+  constant GodRayCelestialPrototypeUniforms& uniforms,
+  thread float3& viewPosition
+) {
+  // Depth pixels were rasterized after SPIRV-Cross flipped clip-Y for Metal.
+  // Invert that same mapping when reconstructing from top-origin texture UV.
+  float2 ndc = float2(textureUv.x * 2.0 - 1.0, textureUv.y * 2.0 - 1.0);
+  float4 viewH = uniforms.inverseProjectionMatrix * float4(ndc, rawDepth, 1.0);
+  if (!all(isfinite(viewH)) || abs(viewH.w) < 1.0e-7) {
+    return false;
+  }
+  viewPosition = viewH.xyz / viewH.w;
+  return all(isfinite(viewPosition));
+}
+
+static inline bool godRayCelestialCameraOriginView(
+  constant GodRayCelestialPrototypeUniforms& uniforms,
+  thread float3& cameraOriginView
+) {
+  cameraOriginView = uniforms.cameraOriginView.xyz;
+  return all(isfinite(cameraOriginView));
+}
+
+static inline bool godRayCelestialEndpoint(
+  float rawDepth,
+  float2 textureUv,
+  float3 cameraOriginView,
+  constant GodRayCelestialPrototypeUniforms& uniforms,
+  float maximumDistance,
+  thread float& endpoint
+) {
+  // Reversed-Z clear depth is exactly zero. NaN, infinity, negative values,
+  // and values beyond the depth range are failed evidence, not a sky ray.
+  if (!isfinite(rawDepth) || rawDepth < 0.0 || rawDepth > 1.0
+      || !isfinite(maximumDistance) || maximumDistance <= 0.0) {
+    endpoint = 0.0;
+    return false;
+  }
+  if (rawDepth == 0.0) {
+    endpoint = maximumDistance;
+    return true;
+  }
+  float3 sceneView;
+  if (!godRayCelestialUnprojectView(textureUv, rawDepth, uniforms, sceneView)) {
+    endpoint = 0.0;
+    return false;
+  }
+  float sceneDistance = length(sceneView - cameraOriginView);
+  if (!isfinite(sceneDistance) || sceneDistance < 0.0) {
+    endpoint = 0.0;
+    return false;
+  }
+  endpoint = min(sceneDistance, maximumDistance);
+  return true;
+}
+
+static inline bool godRayCelestialSampleCascade(
+  float3 positionView,
+  float4x4 shadowFromView,
+  depth2d<float> shadowCascade,
+  sampler shadowSampler,
+  thread float& visibility
+) {
+  float4 clip = shadowFromView * float4(positionView, 1.0);
+  if (!all(isfinite(clip)) || clip.w <= 1.0e-6) {
+    return false;
+  }
+  float3 ndc = clip.xyz / clip.w;
+  float2 uv = ndc.xy * 0.5 + 0.5;
+  if (!all(isfinite(ndc)) || uv.x < 0.001 || uv.x > 0.999
+      || uv.y < 0.001 || uv.y > 0.999 || ndc.z < 0.0 || ndc.z > 1.0) {
+    return false;
+  }
+  // The volume has no receiver normal. Compare at the unshifted projected depth.
+  // Foliage reserves one lane per 2x2 shadow footprint for transmission.
+  // Equal weights cancel that repeating mask even when the ray is almost
+  // parallel to the light and successive steps stay on the same lane.
+  visibility = dot(shadowCascade.gather_compare(shadowSampler, uv, ndc.z), float4(0.25f));
+  return isfinite(visibility);
+}
+
+static inline float godRayCelestialVisibility(
+  float3 positionView,
+  constant GodRayCelestialPrototypeUniforms& uniforms,
+  constant MetallumEnvironmentShadowV1& env,
+  depth2d<float> shadowCascade0,
+  sampler shadowSampler0,
+  depth2d<float> shadowCascade1,
+  sampler shadowSampler1,
+  depth2d<float> shadowCascade2,
+  sampler shadowSampler2
+) {
+  uint cascadeCount = clamp(env.contract.y, 1u, 3u);
+  // Cascade splits are camera view-depth planes (the material CSM path uses
+  // max(-viewPosition.z, 0)), not radial distances from the eye. Match that
+  // convention so off-axis ray samples select the same cascade as surfaces.
+  float viewDepth = max(-positionView.z, 0.0);
+  float blendFraction = clamp(env.cascadeBlend.x, 0.0, 0.49);
+  float nearPlane = max(uniforms.integrationLimits.x, 0.0);
+  float split0 = env.cascadeSplits.x;
+  float split1 = env.cascadeSplits.y;
+  float split2 = env.cascadeSplits.z;
+  float cascade1Near = max(nearPlane, split0 * (1.0 - blendFraction));
+  float cascade2Near = max(
+    nearPlane,
+    split1 - (split1 - split0) * blendFraction
+  );
+
+  float visibility0 = 0.0;
+  float visibility1 = 0.0;
+  float visibility2 = 0.0;
+  bool valid0 = viewDepth <= split0 && godRayCelestialSampleCascade(
+    positionView, env.shadowFromView0, shadowCascade0, shadowSampler0, visibility0
+  );
+  bool valid1 = cascadeCount > 1u
+    && viewDepth >= cascade1Near && viewDepth <= split1
+    && godRayCelestialSampleCascade(
+      positionView, env.shadowFromView1, shadowCascade1, shadowSampler1, visibility1
+    );
+  bool valid2 = cascadeCount > 2u
+    && viewDepth >= cascade2Near && viewDepth <= split2
+    && godRayCelestialSampleCascade(
+      positionView, env.shadowFromView2, shadowCascade2, shadowSampler2, visibility2
+    );
+
+  // Match the surface CSM overlap to avoid hard bands when an air ray crosses
+  // a cascade split. A cascade contributes only when its projected point is
+  // inside the map and depth range; missing coverage is never treated as lit.
+  if (blendFraction > 0.0 && valid0 && valid1
+      && viewDepth >= cascade1Near && viewDepth <= split0) {
+    float blend = smoothstep(cascade1Near, split0, viewDepth);
+    return mix(visibility0, visibility1, blend);
+  }
+  if (blendFraction > 0.0 && valid1 && valid2
+      && viewDepth >= cascade2Near && viewDepth <= split1) {
+    float blend = smoothstep(cascade2Near, split1, viewDepth);
+    return mix(visibility1, visibility2, blend);
+  }
+  if (valid0) {
+    return visibility0;
+  }
+  if (valid1) {
+    return visibility1;
+  }
+  if (valid2) {
+    return visibility2;
+  }
+  // Out-of-range and out-of-map samples are unknown, not evidence of light.
+  return 0.0;
+}
+
+// The maximum projected span of a 26-block view ray is 26 / sqrt(1 - 0.75^2).
+// Keep the visible footprint inside the shaft map through a texel-aligned origin shift.
+constant float godRayWaterTraceDistance = 26.0;
+constant float godRayShaftMapSpan = 96.0;
+constant float godRayShaftCellWidth = 1.3;
+
+static inline float3 godRayWaterLightWorld(
+  constant GodRayCelestialPrototypeUniforms& uniforms,
+  constant MetallumEnvironmentShadowV1& env
+) {
+  float3 lightWorld = normalize(
+    (uniforms.viewToWorldMatrix * float4(env.directionAndFlags.xyz, 0.0)).xyz
+  );
+  return metallumWaterRefractedSunV1(lightWorld);
+}
+
+static inline float2 godRayShaftMapCenter(float2 projectedEye, float resolution) {
+  float texel = godRayShaftMapSpan / resolution;
+  return floor(projectedEye / texel) * texel;
+}
+
+struct GodRayWaterShaftVertex {
+  float4 position [[position]];
+  float2 radialOffset;
+  float2 entryWorldXZ;
+  float intensity [[flat]];
+};
+
+vertex GodRayWaterShaftVertex metallum_god_ray_water_shaft_vs(
+  uint vertexId [[vertex_id]],
+  uint instanceId [[instance_id]],
+  constant GodRayCelestialPrototypeUniforms& uniforms [[buffer(0)]],
+  constant MetallumEnvironmentShadowV1& env [[buffer(26)]]
+) {
+  constexpr float2 corners[6] = {
+    float2(-1.0, -1.0), float2(1.0, -1.0), float2(1.0, 1.0),
+    float2(-1.0, -1.0), float2(1.0, 1.0), float2(-1.0, 1.0)
+  };
+  float3 light = godRayWaterLightWorld(uniforms, env);
+  float2 projectedEye = uniforms.waterSurface.xy + (light.xz / light.y) * uniforms.waterSurface.z;
+  float2 mapCenter = godRayShaftMapCenter(projectedEye, uniforms.waterSurface.w);
+  uint gridSize = uint(uniforms.waterField.x);
+  int2 cell = int2(floor(mapCenter / godRayShaftCellWidth)) - int(gridSize / 2u)
+    + int2(instanceId % gridSize, instanceId / gridSize);
+  float2 variation = float2(
+    metallumWaterHashV1(cell, 255),
+    metallumWaterHashV1(cell + int2(53, 137), 255)
+  );
+  float2 surfacePoint = (float2(cell) + mix(float2(0.18), float2(0.82), variation)) * godRayShaftCellWidth;
+  MetallumWaterWaveStateV1 wave = metallumEvaluateWaterWavesCoreV1(
+    surfacePoint, env.materialWeatherAndTime.z,
+    clamp(env.styleSurfaceAndWave.w, 0.25, 4.0), clamp(env.styleWaterTimingExt.x, 0.0, 3.0),
+    env.styleWaterOptics0.y > 0.5 || env.styleWaterOptics0.x < 0.5
+  );
+  // Waves move the entry point and modulate its brightness. The beam below
+  // that point keeps the same direction at every depth.
+  surfacePoint -= wave.totalSlope * 2.3;
+  float ridge = max(max(wave.causticRidges.x, wave.causticRidges.y), wave.causticRidges.z);
+  float strength = max(smoothstep(0.50, 2.20, wave.causticFocusing),
+    0.34 * smoothstep(0.86, 0.99, ridge));
+  float radius = mix(0.17, 0.33, variation.y * variation.y);
+  float2 offset = corners[vertexId];
+  float2 ndc = (surfacePoint - mapCenter + offset * radius)
+    / (0.5 * godRayShaftMapSpan) * float2(1.0, -1.0);
+  GodRayWaterShaftVertex out;
+  out.position = float4(ndc, 0.0, 1.0);
+  out.radialOffset = offset;
+  out.entryWorldXZ = surfacePoint + offset * radius;
+  out.intensity = strength * mix(0.55, 1.35, variation.x);
+  return out;
+}
+
+fragment half metallum_god_ray_water_shaft_fs(
+  GodRayWaterShaftVertex in [[stage_in]],
+  constant GodRayCelestialPrototypeUniforms& uniforms [[buffer(0)]],
+  constant uint* iceColumns [[buffer(1)]]
+) {
+  int size = int(uniforms.waterField.y);
+  if (size > 0) {
+    int2 cell = int2(floor(in.entryWorldXZ - uniforms.waterField.zw));
+    if (all(cell >= 0) && all(cell < size)) {
+      uint column = uint(cell.y * size + cell.x);
+      if ((iceColumns[column >> 5u] & (1u << (column & 31u))) != 0u) return half(0.0);
+    }
+  }
+  float feather = 1.0 - saturate(dot(in.radialOffset, in.radialOffset));
+  return half(in.intensity * feather * feather);
+}
+
+static inline float3 integrateUnderwaterShafts(
+  float3 originView,
+  float3 rayView,
+  float3 rayWorld,
+  float start,
+  float endpoint,
+  texture2d<half> shaftField,
+  constant GodRayCelestialPrototypeUniforms& uniforms,
+  constant MetallumEnvironmentShadowV1& env,
+  depth2d<float> shadowCascade0,
+  sampler shadowSampler0,
+  depth2d<float> shadowCascade1,
+  sampler shadowSampler1,
+  depth2d<float> shadowCascade2,
+  sampler shadowSampler2
+) {
+  float waterDepth = uniforms.waterSurface.z;
+  if (!isfinite(waterDepth) || waterDepth <= 0.0 || waterDepth >= 30.0
+      || env.styleWaterOptics1.w <= 0.0) {
+    return float3(0.0);
+  }
+  float surfaceDistance = rayWorld.y > 0.0 ? waterDepth / rayWorld.y : INFINITY;
+  float end = min(min(endpoint, godRayWaterTraceDistance), surfaceDistance);
+  if (end <= start) {
+    return float3(0.0);
+  }
+
+  float3 light = godRayWaterLightWorld(uniforms, env);
+  float3 lightView = transpose(float3x3(
+    uniforms.viewToWorldMatrix[0].xyz,
+    uniforms.viewToWorldMatrix[1].xyz,
+    uniforms.viewToWorldMatrix[2].xyz
+  )) * light;
+  float elevation = dot(env.worldUpAndMedium.xyz, env.directionAndFlags.xyz);
+  float weather = max(env.materialWeatherAndTime.x, env.materialWeatherAndTime.y);
+  float alignment = dot(light, rayWorld);
+  // Looking down a beam would accumulate its scatter over its entire length.
+  // Reduce the axial lobe to keep the view along a shaft from washing out.
+  float phase = mix(0.54, 1.0, saturate(alignment * 0.5 + 0.5))
+    * mix(1.0, 1.65, smoothstep(0.48, 0.92, rayWorld.y))
+    * (1.0 - smoothstep(0.945, 0.998, alignment));
+  float gain = 0.50 * saturate(env.styleWaterOptics1.w)
+    * smoothstep(0.02, 0.65, waterDepth)
+    * (1.0 - smoothstep(12.0, 30.0, waterDepth))
+    * smoothstep(0.035, 0.20, elevation)
+    * (1.0 - smoothstep(0.10, 0.95, weather));
+  if (gain <= 0.0) {
+    return float3(0.0);
+  }
+
+  bool moon = (env.contract.w & 2u) != 0u;
+  float3 palette = moon ? float3(0.46, 0.80, 1.0)
+    : mix(float3(1.0, 0.74, 0.30), float3(0.38, 1.02, 0.79), smoothstep(0.14, 0.58, elevation));
+  float3 radiance = metallum_hdr_finite_nonnegative(env.directionalRadiance.rgb)
+    * palette * (moon ? 0.50 : 1.0);
+  float3 absorption = (float3(0.115, 0.054, 0.032)
+    + max(env.styleWaterAbsorption.rgb, 0.0) * 0.35) / light.y;
+
+  float2 slope = light.xz / light.y;
+  float2 projectedEye = uniforms.waterSurface.xy + slope * waterDepth;
+  float2 mapCenter = godRayShaftMapCenter(projectedEye, uniforms.waterSurface.w);
+  float2 originUv = 0.5 + (projectedEye - mapCenter) / godRayShaftMapSpan;
+  float2 directionUv = (rayWorld.xz - slope * rayWorld.y) / godRayShaftMapSpan;
+  constexpr sampler shaftSampler(coord::normalized, address::clamp_to_zero, filter::linear);
+  float3 surfaceLight = float3(0.0);
+  // A displaced translucent surface may already be in the captured scene depth.
+  if (surfaceDistance <= godRayWaterTraceDistance && surfaceDistance <= endpoint + 0.24 && waterDepth < 16.0) {
+    float surfaceFocus = float(shaftField.sample(shaftSampler, originUv + surfaceDistance * directionUv).r);
+    float glow = 0.035 * surfaceFocus * smoothstep(0.35, 0.9, alignment);
+    if (glow > 0.001) {
+      float surfaceVisibility = godRayCelestialVisibility(
+        originView + rayView * surfaceDistance, uniforms, env,
+        shadowCascade0, shadowSampler0, shadowCascade1, shadowSampler1, shadowCascade2, shadowSampler2
+      );
+      surfaceLight = radiance * (gain * glow * surfaceVisibility * exp(-0.11 * surfaceDistance));
+    }
+  }
+  if (phase <= 1.0e-4) {
+    return surfaceLight;
+  }
+
+  constexpr uint sampleCount = 48u;
+  float stepLength = (end - start) / float(sampleCount);
+  float lineSampleOffset = stepLength / 3.0;
+  float2 lineOffsetUv = lineSampleOffset * directionUv;
+  float3 scattering = float3(0.0);
+  for (uint i = 0u; i < sampleCount; ++i) {
+    float centerDistance = start + (float(i) + 0.5) * stepLength;
+    if (centerDistance + lineSampleOffset <= 0.55) {
+      continue;
+    }
+    // Filter the ray's footprint across the slab. A point sample can skip a
+    // thin shaft and produces visible rings as the camera moves.
+    float2 uv = originUv + centerDistance * directionUv;
+    float left = float(shaftField.sample(shaftSampler, uv - lineOffsetUv).r);
+    float middle = float(shaftField.sample(shaftSampler, uv).r);
+    float right = float(shaftField.sample(shaftSampler, uv + lineOffsetUv).r);
+    float sum = left + middle + right;
+    if (sum <= 0.006) {
+      continue;
+    }
+    float focus = sum / 3.0;
+    float distance = centerDistance + lineSampleOffset * (right - left) / sum;
+    float3 viewPoint = originView + rayView * distance;
+    float visibility = godRayCelestialVisibility(
+      viewPoint, uniforms, env,
+      shadowCascade0, shadowSampler0, shadowCascade1, shadowSampler1, shadowCascade2, shadowSampler2
+    );
+    if (visibility <= 0.0) {
+      continue;
+    }
+    float depth = max(waterDepth - rayWorld.y * distance, 0.0);
+    // The incoming air ray must also be unblocked at the beam's refracted
+    // entry point. This keeps light from leaking past overhangs at low sun.
+    float3 entryView = viewPoint + lightView * (depth / light.y);
+    float entryVisibility = godRayCelestialVisibility(
+      entryView, uniforms, env,
+      shadowCascade0, shadowSampler0, shadowCascade1, shadowSampler1, shadowCascade2, shadowSampler2
+    );
+    float envelope = smoothstep(0.55, 2.65, distance) * smoothstep(0.02, 0.55, depth);
+    float amount = min(visibility, entryVisibility) * focus * envelope;
+    scattering += amount * exp(-absorption * depth - 0.14 * distance);
+  }
+  return scattering * radiance * (gain * phase * stepLength) + surfaceLight;
+}
+
+fragment float4 metallum_god_ray_celestial_integrate_fs(
+  HdrVertexOut in [[stage_in]],
+  depth2d<float> sceneDepth [[texture(0)]],
+  texture2d<half> waterShafts [[texture(1)]],
+  depth2d<float> shadowCascade0 [[texture(13)]],
+  depth2d<float> shadowCascade1 [[texture(14)]],
+  depth2d<float> shadowCascade2 [[texture(15)]],
+  sampler shadowSampler0 [[sampler(13)]],
+  sampler shadowSampler1 [[sampler(14)]],
+  sampler shadowSampler2 [[sampler(15)]],
+  constant GodRayCelestialPrototypeUniforms& uniforms [[buffer(0)]],
+  constant MetallumEnvironmentShadowV1& env [[buffer(26)]]
+) {
+  uint2 sourceSize = max(uniforms.sourceAndTargetSize.xy, uint2(1u));
+  uint2 targetSize = max(uniforms.sourceAndTargetSize.zw, uint2(1u));
+  uint2 lowPixel = min(uint2(in.position.xy), targetSize - 1u);
+  float2 centerUv = float2(in.uv.x, 1.0 - in.uv.y);
+
+  // Integer-partition the full source footprint. The renderer caps each axis at
+  // eight source texels per target texel, so this loop is bounded to 8x8 reads.
+  // Reversed-Z's greatest depth is the nearest opaque surface in that footprint.
+  // Keep the ray on that same source texel when it wins; otherwise its endpoint and
+  // direction describe different camera rays and a nearby roof can erase an aperture.
+  float nearestDepth = 0.0;
+  bool hasValidDepth = false;
+  uint2 footprintStart = (lowPixel * sourceSize) / targetSize;
+  uint2 footprintEnd = ((lowPixel + 1u) * sourceSize) / targetSize;
+  footprintEnd = min(max(footprintEnd, footprintStart + 1u), sourceSize);
+  float2 nearestUv = centerUv;
+  for (uint y = footprintStart.y; y < footprintEnd.y; ++y) {
+    for (uint x = footprintStart.x; x < footprintEnd.x; ++x) {
+      uint2 depthCoord = uint2(x, y);
+      float candidateDepth = sceneDepth.read(depthCoord);
+      if (isfinite(candidateDepth) && candidateDepth >= 0.0 && candidateDepth <= 1.0) {
+        hasValidDepth = true;
+      }
+      if (isfinite(candidateDepth) && candidateDepth > nearestDepth
+          && candidateDepth <= 1.0) {
+        nearestDepth = candidateDepth;
+        nearestUv = (float2(depthCoord) + 0.5) / float2(sourceSize);
+      }
+    }
+  }
+  if (!hasValidDepth) {
+    return float4(0.0, 0.0, 0.0, 0.0);
+  }
+
+  float maximumDistance = min(
+    min(uniforms.integrationLimits.y, uniforms.integrationLimits.z),
+    min(uniforms.integrationLimits.w, env.cascadeSplits.w)
+  );
+  maximumDistance = max(maximumDistance, 0.0);
+  float3 cameraOriginView;
+  if (!godRayCelestialCameraOriginView(uniforms, cameraOriginView)) {
+    return float4(0.0, 0.0, 0.0, 0.0);
+  }
+  float endpoint = 0.0;
+  if (!godRayCelestialEndpoint(
+    nearestDepth, nearestUv, cameraOriginView, uniforms, maximumDistance, endpoint
+  )) {
+    return float4(0.0, 0.0, 0.0, 0.0);
+  }
+  // Medium ordinals mirror EnvironmentDescriptor.Medium.
+  bool underwater = env.worldUpAndMedium.w == 1.0;
+  if (endpoint <= 0.0 || uniforms.medium.x <= 0.0
+      || (env.worldUpAndMedium.w > 0.5 && !underwater)
+      || (env.contract.w & 1u) == 0u
+      || env.directionAndFlags.w < 0.5) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+
+  float3 nearView;
+  if (!godRayCelestialUnprojectView(nearestUv, 1.0, uniforms, nearView)) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float3 nearOffsetView = nearView - cameraOriginView;
+  float nearDistance = length(nearOffsetView);
+  if (!isfinite(nearDistance) || nearDistance <= 0.0) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float3 rayDirView = nearOffsetView / nearDistance;
+  float3 rayDirWorldUnnormalized =
+    (uniforms.viewToWorldMatrix * float4(rayDirView, 0.0)).xyz;
+  float rayDirWorldLengthSquared = dot(rayDirWorldUnnormalized, rayDirWorldUnnormalized);
+  if (!all(isfinite(rayDirView)) || !all(isfinite(rayDirWorldUnnormalized))
+      || !isfinite(rayDirWorldLengthSquared) || rayDirWorldLengthSquared <= 1.0e-12) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float3 rayDirWorld = rayDirWorldUnnormalized * rsqrt(rayDirWorldLengthSquared);
+
+  float tStart = max(max(uniforms.integrationLimits.x, 0.05), nearDistance);
+  if (underwater) {
+    float3 shafts = integrateUnderwaterShafts(
+      cameraOriginView, rayDirView, rayDirWorld, tStart, endpoint, waterShafts,
+      uniforms, env, shadowCascade0, shadowSampler0, shadowCascade1, shadowSampler1,
+      shadowCascade2, shadowSampler2
+    );
+    return float4(metallum_hdr_finite_nonnegative(shafts), endpoint);
+  }
+
+  float marchEnd = endpoint;
+  float worldGridSpacing = uniforms.cameraPhaseModuloAndSpacing.w;
+  float3 absRayDirection = abs(rayDirWorld);
+  uint dominantAxis = absRayDirection.x >= absRayDirection.y
+    ? (absRayDirection.x >= absRayDirection.z ? 0u : 2u)
+    : (absRayDirection.y >= absRayDirection.z ? 1u : 2u);
+  float dominantDirection = rayDirWorld[dominantAxis];
+  float dominantMagnitude = max(abs(dominantDirection), 1.0e-4);
+  float axisPhase = uniforms.cameraPhaseModuloAndSpacing[dominantAxis];
+  float distanceToGridPlane = (dominantDirection >= 0.0
+    ? worldGridSpacing - axisPhase
+    : axisPhase) / dominantMagnitude;
+  if (distanceToGridPlane <= 1.0e-5) {
+    distanceToGridPlane = worldGridSpacing / dominantMagnitude;
+  }
+  float stepLength = worldGridSpacing / dominantMagnitude;
+  float gridStepsToStart = ceil((tStart - distanceToGridPlane) / stepLength - 1.0e-6);
+  float firstDistance = distanceToGridPlane
+    + max(0.0, gridStepsToStart) * stepLength;
+  if (firstDistance < tStart - 1.0e-5) {
+    firstDistance += stepLength;
+  }
+  if (abs(firstDistance - tStart) <= 1.0e-5) {
+    firstDistance = tStart;
+  }
+
+  float3 lightDirectionView = uniforms.lightDirectionView.xyz;
+  float viewLightLengthSquared = dot(lightDirectionView, lightDirectionView);
+  if (!all(isfinite(lightDirectionView)) || !isfinite(viewLightLengthSquared)
+      || viewLightLengthSquared <= 1.0e-12) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  lightDirectionView *= rsqrt(viewLightLengthSquared);
+  float anisotropy = clamp(uniforms.medium.z, -0.85, 0.85);
+  float extinction = max(uniforms.medium.y, 0.0);
+  float scatteringCoefficient = uniforms.medium.x;
+  float radianceScale = uniforms.medium.w;
+  float cosineTheta = clamp(dot(lightDirectionView, rayDirView), -1.0, 1.0);
+  float phaseDenominator = max(
+    1.0 + anisotropy * anisotropy - 2.0 * anisotropy * cosineTheta,
+    1.0e-3
+  );
+  float phaseFunction = (1.0 - anisotropy * anisotropy)
+    / (12.5663706144 * pow(phaseDenominator, 1.5));
+
+  float transmittance = 1.0;
+  float3 scattering = float3(0.0);
+  float3 directionalRadiance = metallum_hdr_finite_nonnegative(env.directionalRadiance.rgb);
+  // Iteration zero covers the clipped interval from the near-plane start to the
+  // first world-grid plane. Iterations 1..24 retain the existing grid-aligned
+  // segment starts and clip the final segment at the opaque endpoint. Each actual
+  // segment is split below, so the prefix and suffix receive the same quadrature.
+  for (uint step = 0u; step < 25u; ++step) {
+    float segmentStart = step == 0u
+      ? tStart
+      : firstDistance + float(step - 1u) * stepLength;
+    if (segmentStart >= marchEnd) {
+      break;
+    }
+    float segmentEnd = step == 0u
+      ? min(firstDistance, marchEnd)
+      : min(segmentStart + stepLength, marchEnd);
+    float segmentLength = max(segmentEnd - segmentStart, 0.0);
+    if (segmentLength <= 0.0) {
+      continue;
+    }
+    float subsegmentLength = segmentLength / 3.0;
+    // Three fixed midpoint samples keep the existing segment/grid anchors. The
+    // middle sample is the old midpoint; only this bounded march gains visibility
+    // calls (at most 25 * 3 per low-resolution pixel).
+    for (uint subdivision = 0u; subdivision < 3u; ++subdivision) {
+      float subsegmentStart = segmentStart + float(subdivision) * subsegmentLength;
+      float sampleDistance = subsegmentStart + 0.5 * subsegmentLength;
+      // CSM receives camera-relative view coordinates; avoid reconstructing a large
+      // absolute world position in float after the CPU modulo/rebase above.
+      float3 positionView = cameraOriginView + rayDirView * sampleDistance;
+      float visibility = godRayCelestialVisibility(
+        positionView, uniforms, env,
+        shadowCascade0, shadowSampler0,
+        shadowCascade1, shadowSampler1,
+        shadowCascade2, shadowSampler2
+      );
+      float opticalDepth = extinction * subsegmentLength;
+      float segmentTransmittance = exp(-opticalDepth);
+      // Integrate Beer-Lambert attenuation over each subsegment's midpoint
+      // visibility sample. Use the series near zero to avoid cancellation in
+      // 1 - exp(-opticalDepth).
+      float attenuatedLength = subsegmentLength;
+      if (extinction > 1.0e-6) {
+        if (abs(opticalDepth) < 0.25) {
+          float attenuationRatio = 1.0 + opticalDepth * (
+            -0.5 + opticalDepth * (1.0 / 6.0 + opticalDepth * (
+              -1.0 / 24.0 + opticalDepth * (1.0 / 120.0 + opticalDepth * (
+                -1.0 / 720.0 + opticalDepth / 5040.0
+              ))
+            ))
+          );
+          attenuatedLength *= attenuationRatio;
+        } else {
+          attenuatedLength = (1.0 - segmentTransmittance) / extinction;
+        }
+      }
+      scattering += directionalRadiance * (transmittance * visibility * phaseFunction
+        * scatteringCoefficient * radianceScale * attenuatedLength);
+      transmittance *= segmentTransmittance;
+    }
+  }
+  return float4(metallum_hdr_finite_nonnegative(scattering), endpoint);
+}
+
+fragment float4 metallum_god_ray_celestial_composite_fs(
+  HdrVertexOut in [[stage_in]],
+  texture2d<float> lowResolutionRadiance [[texture(0)]],
+  depth2d<float> sceneDepth [[texture(1)]],
+  constant GodRayCelestialPrototypeUniforms& uniforms [[buffer(0)]]
+) {
+  uint2 sourceSize = max(uniforms.sourceAndTargetSize.xy, uint2(1u));
+  uint2 lowSize = max(uniforms.sourceAndTargetSize.zw, uint2(1u));
+  float2 textureUv = float2(in.uv.x, 1.0 - in.uv.y);
+  uint2 depthCoord = min(
+    uint2(textureUv * float2(sourceSize)), sourceSize - 1u
+  );
+  float rawDepth = sceneDepth.read(depthCoord);
+  float maximumDistance = min(
+    min(uniforms.integrationLimits.y, uniforms.integrationLimits.z),
+    uniforms.integrationLimits.w
+  );
+  float3 cameraOriginView;
+  if (!godRayCelestialCameraOriginView(uniforms, cameraOriginView)) {
+    return float4(0.0);
+  }
+  float pixelDistance = 0.0;
+  if (!godRayCelestialEndpoint(
+    rawDepth, (float2(depthCoord) + 0.5) / float2(sourceSize),
+    cameraOriginView, uniforms, maximumDistance, pixelDistance
+  )) {
+    return float4(0.0);
+  }
+
+  float2 lowPosition = textureUv * float2(lowSize) - 0.5;
+  int2 lowBase = int2(floor(lowPosition));
+  float2 fraction = fract(lowPosition);
+  float depthRange = max(0.75, pixelDistance * 0.02);
+  float3 weightedRadiance = float3(0.0);
+  float weightSum = 0.0;
+  for (uint y = 0u; y < 2u; ++y) {
+    for (uint x = 0u; x < 2u; ++x) {
+      int2 tap = clamp(
+        lowBase + int2(x, y), int2(0), int2(lowSize) - 1
+      );
+      float4 sample = lowResolutionRadiance.read(uint2(tap));
+      float2 tapFraction = float2(float(x), float(y));
+      float2 axisWeight = mix(1.0 - fraction, fraction, tapFraction);
+      float spatialWeight = axisWeight.x * axisWeight.y;
+      float depthWeight = exp(-abs(sample.a - pixelDistance) / depthRange);
+      float weight = spatialWeight * depthWeight;
+      weightedRadiance += sample.rgb * weight;
+      weightSum += weight;
+    }
+  }
+
+  if (weightSum <= 1.0e-5) {
+    // Nearest-depth reduction can hide the background in all four taps at a
+    // silhouette. Look one texel farther for the same surface before giving up.
+    // Keep the depth limit so light cannot be borrowed from the occluder.
+    weightedRadiance = float3(0.0);
+    weightSum = 0.0;
+    float inverseDepthLimit = 0.5 / depthRange;
+    int2 firstTap = max(lowBase - 1, int2(0));
+    int2 lastTap = min(lowBase + 2, int2(lowSize) - 1);
+    for (int y = firstTap.y; y <= lastTap.y; ++y) {
+      for (int x = firstTap.x; x <= lastTap.x; ++x) {
+        int2 tap = int2(x, y);
+        int2 offset = tap - lowBase;
+        if (all(offset >= 0) && all(offset <= 1)) continue;
+
+        float4 sample = lowResolutionRadiance.read(uint2(tap));
+        float depthWeight = saturate(1.0 - abs(sample.a - pixelDistance) * inverseDepthLimit);
+        float2 spatialWeight = 2.0 - abs(float2(tap) - lowPosition);
+        float weight = spatialWeight.x * spatialWeight.y * depthWeight;
+        weightedRadiance += sample.rgb * weight;
+        weightSum += weight;
+      }
+    }
+  }
+
+  if (weightSum <= 1.0e-5) {
+    // Thin foliage can hide the background in every reduced footprint.
+    // Retain scattering over the common near segment of the ray. Never
+    // borrow radiance integrated beyond the full-resolution surface.
+    weightedRadiance = float3(0.0);
+    weightSum = 0.0;
+    for (uint y = 0u; y < 2u; ++y) {
+      for (uint x = 0u; x < 2u; ++x) {
+        int2 tap = clamp(lowBase + int2(x, y), int2(0), int2(lowSize) - 1);
+        float4 sample = lowResolutionRadiance.read(uint2(tap));
+        float2 axis = mix(1.0 - fraction, fraction, float2(float(x), float(y)));
+        float weight = sample.a > 0.0 && sample.a <= pixelDistance ? axis.x * axis.y : 0.0;
+        weightedRadiance += sample.rgb * weight;
+        weightSum += weight;
+      }
+    }
+  }
+  float3 radiance = weightSum > 1.0e-5
+    ? weightedRadiance / weightSum
+    : float3(0.0);
+  // Additive blending writes radiance only; alpha is zero and the source scene is never sampled.
+  return float4(metallum_hdr_finite_nonnegative(radiance), 0.0);
+}
+
+// Opt-in local scattering uses the current C0 GI brick's selected sources.
+// Visibility comes from the current L5 occupancy/optical buffers and exact
+// source-to-sample DDA. Missing brick tags and out-of-clipmap segments are dark.
+struct GodRayLocalPrototypeUniforms {
+  float4x4 inverseProjectionMatrix;
+  float4x4 viewToWorldMatrix;
+  float4 cameraOriginView;
+  float4 sourcePositionAndRadius;
+  float4 sourceColorAndIntensity;
+  uint4 sourceAndTargetSize;
+  float4 integrationLimits; // near, far, max trace distance, sample count
+  float4 medium; // extinction, scattering albedo, anisotropy, radiance scale
+  uint4 frameAndLightingGeneration;
+  uint4 worldGenerationAndDda;
+};
+
+// Per-brick static-source membership copied from the cached registry selection. Sources are shared across
+// buckets and each ray segment reads only the bucket(s) containing its sample positions.
+struct GodRayLocalBatchSource {
+  float4 sourcePositionAndRadius;
+  float4 sourceColorAndIntensity;
+  ulong stableId;
+  ulong generationAndEmitter;
+};
+
+struct GodRayLocalBatchBrickBucket {
+  uint sourceCount;
+  uint sourceIndices[16];
+};
+
+struct GodRayLocalBatchParams {
+  uint4 sourceCountBucketAndRevision;
+  int4 giOriginAndCellSize[3];
+  GodRayLocalBatchBrickBucket bricks[192];
+  GodRayLocalBatchSource sources[3072];
+};
+
+static_assert(sizeof(GodRayLocalBatchSource) == 48,
+    "Local God-Ray shared source record ABI must stay 48 bytes");
+static_assert(sizeof(GodRayLocalBatchBrickBucket) == 68,
+    "Local God-Ray per-brick bucket ABI must stay 68 bytes");
+static_assert(sizeof(GodRayLocalBatchParams) == 160576,
+    "Local God-Ray full GI bucket payload ABI must stay 160576 bytes");
+
+struct GodRayLocalVoxelParams {
+  float4x4 worldFromView;
+  int4 cameraBlockAndFlags;
+  float4 cameraFractionAndMinTrans;
+  uint4 caps;
+  uint4 proxyAndFrame;
+  int4 levelOriginAndSpan0;
+  uint4 levelLayout0;
+  int4 levelOriginAndSpan1;
+  uint4 levelLayout1;
+  int4 levelOriginAndSpan2;
+  uint4 levelLayout2;
+  uint4 contract;
+  uint4 worldAndFlags;
+};
+
+struct GodRayLocalVoxelLevel {
+  int4 originAndSpan;
+  uint4 levelLayout;
+};
+
+static inline float3 godRayLocalFiniteNonnegative(float3 value) {
+  return all(isfinite(value)) ? max(value, 0.0) : float3(0.0);
+}
+
+static inline int godRayLocalFloorDiv(int value, int divisor) {
+  int quotient = value / divisor;
+  int remainder = value % divisor;
+  return remainder < 0 ? quotient - 1 : quotient;
+}
+
+static inline int godRayLocalPositiveMod(int value, int modulus) {
+  int remainder = value % modulus;
+  return remainder < 0 ? remainder + modulus : remainder;
+}
+
+static inline GodRayLocalVoxelLevel godRayLocalVoxelLevel(
+  constant GodRayLocalVoxelParams& voxel,
+  uint level
+) {
+  if (level == 0u) {
+    GodRayLocalVoxelLevel result;
+    result.originAndSpan = voxel.levelOriginAndSpan0;
+    result.levelLayout = voxel.levelLayout0;
+    return result;
+  }
+  if (level == 1u) {
+    GodRayLocalVoxelLevel result;
+    result.originAndSpan = voxel.levelOriginAndSpan1;
+    result.levelLayout = voxel.levelLayout1;
+    return result;
+  }
+  GodRayLocalVoxelLevel result;
+  result.originAndSpan = voxel.levelOriginAndSpan2;
+  result.levelLayout = voxel.levelLayout2;
+  return result;
+}
+
+static inline bool godRayLocalVoxelLevelValid(GodRayLocalVoxelLevel level) {
+  uint subdivision = level.levelLayout.x;
+  uint logicalEdge = level.levelLayout.y;
+  uint brickDimension = level.levelLayout.z;
+  uint brickBlockEdge = level.levelLayout.w;
+  return (subdivision == 1u || subdivision == 2u || subdivision == 4u)
+    && logicalEdge >= 32u && logicalEdge <= 384u
+    && (logicalEdge & 31u) == 0u
+    && brickDimension == logicalEdge / 32u
+    && brickDimension > 0u
+    && brickBlockEdge == 32u / subdivision
+    && level.originAndSpan.w > 0
+    && uint(level.originAndSpan.w) == logicalEdge / subdivision
+    && all(level.originAndSpan.xyz >= int3(-500000000))
+    && all(level.originAndSpan.xyz <= int3(500000000));
+}
+
+static inline bool godRayLocalLevelContains(
+  GodRayLocalVoxelLevel level,
+  int3 cameraBlock,
+  float3 startRelative,
+  float3 endRelative
+) {
+  float3 minimum = float3(level.originAndSpan.xyz - cameraBlock);
+  float3 maximum = minimum + float(level.originAndSpan.w);
+  return all(startRelative >= minimum) && all(startRelative < maximum)
+    && all(endRelative >= minimum) && all(endRelative < maximum);
+}
+
+static inline uint godRayLocalOccupancyWord(
+  uint level,
+  uint index,
+  device const uint* occupancy0,
+  device const uint* occupancy1,
+  device const uint* occupancy2
+) {
+  if (level == 0u) return occupancy0[index];
+  if (level == 1u) return occupancy1[index];
+  return occupancy2[index];
+}
+
+static inline uint godRayLocalOpticalWord(
+  uint level,
+  uint index,
+  device const uint* optical0,
+  device const uint* optical1,
+  device const uint* optical2
+) {
+  if (level == 0u) return optical0[index];
+  if (level == 1u) return optical1[index];
+  return optical2[index];
+}
+
+static inline uint4 godRayLocalMetadata(
+  uint level,
+  uint index,
+  device const uint4* metadata0,
+  device const uint4* metadata1,
+  device const uint4* metadata2
+) {
+  if (level == 0u) return metadata0[index];
+  if (level == 1u) return metadata1[index];
+  return metadata2[index];
+}
+
+static inline float godRayLocalVoxelVisibility(
+  float3 receiverRelative,
+  float3 sourceRelative,
+  bool emitsFromCenterBlock,
+  constant GodRayLocalVoxelParams& voxel,
+  constant GodRayLocalPrototypeUniforms& uniforms,
+  device const uint* occupancy0,
+  device const uint* occupancy1,
+  device const uint* occupancy2,
+  device const uint* optical0,
+  device const uint* optical1,
+  device const uint* optical2,
+  device const uint4* metadata0,
+  device const uint4* metadata1,
+  device const uint4* metadata2
+) {
+  if (!all(isfinite(receiverRelative)) || !all(isfinite(sourceRelative))
+      || voxel.caps.x != 5u || voxel.caps.y == 0u || voxel.caps.y > 3u
+      || voxel.worldAndFlags.z != 1u
+      || any(voxel.proxyAndFrame.zw != uniforms.frameAndLightingGeneration.xy)
+      || any(voxel.contract.xy != uniforms.frameAndLightingGeneration.zw)
+      || any(voxel.worldAndFlags.xy != uniforms.worldGenerationAndDda.xy)
+      || voxel.cameraFractionAndMinTrans.w < 0.0
+      || voxel.cameraFractionAndMinTrans.w > 1.0
+      || !all(isfinite(voxel.cameraFractionAndMinTrans))) {
+    return 0.0;
+  }
+  int3 cameraBlock = voxel.cameraBlockAndFlags.xyz;
+  if (any(cameraBlock < int3(-500000000)) || any(cameraBlock > int3(500000000))) {
+    return 0.0;
+  }
+  float3 unshortened = sourceRelative - receiverRelative;
+  float segmentLength = length(unshortened);
+  if (!(segmentLength > 0.0001) || !isfinite(segmentLength)
+      || segmentLength > uniforms.integrationLimits.z + 0.01) {
+    return 0.0;
+  }
+  float3 direction = unshortened / segmentLength;
+
+  uint selectedLevel = 3u;
+  GodRayLocalVoxelLevel level;
+  float3 start = float3(0.0);
+  float3 end = float3(0.0);
+  uint previousSubdivision = 5u;
+  for (uint candidateIndex = 0u; candidateIndex < 3u; ++candidateIndex) {
+    if (candidateIndex >= voxel.caps.y) break;
+    GodRayLocalVoxelLevel candidate = godRayLocalVoxelLevel(voxel, candidateIndex);
+    if (!godRayLocalVoxelLevelValid(candidate)
+        || candidate.levelLayout.x >= previousSubdivision) {
+      return 0.0;
+    }
+    previousSubdivision = candidate.levelLayout.x;
+    if (selectedLevel == 3u && godRayLocalLevelContains(
+          candidate, cameraBlock, receiverRelative, sourceRelative)) {
+      float voxelSize = 1.0 / float(candidate.levelLayout.x);
+      float3 candidateStart = receiverRelative + direction * (voxelSize * 0.02);
+      // The actual emitter cell is omitted below. Moving the endpoint towards
+      // the receiver could make an adjacent blocking cell look like the emitter.
+      if (all(isfinite(candidateStart))
+          && dot(sourceRelative - candidateStart, direction) > 0.0
+          && godRayLocalLevelContains(candidate, cameraBlock, candidateStart, sourceRelative)) {
+        selectedLevel = candidateIndex;
+        level = candidate;
+        start = candidateStart;
+        end = sourceRelative;
+      }
+    }
+  }
+  if (selectedLevel == 3u) {
+    return 0.0;
+  }
+
+  uint subdivision = level.levelLayout.x;
+  int subdivisionInt = int(subdivision);
+  uint subdivisionShift = subdivision >> 1u;
+  int brickDimension = int(level.levelLayout.z);
+  int logicalEdge = int(level.levelLayout.y);
+  float3 startBlockFloat = floor(start);
+  float3 endBlockFloat = floor(end);
+  if (any(abs(startBlockFloat) > 1000000.0) || any(abs(endBlockFloat) > 1000000.0)) {
+    return 0.0;
+  }
+  int3 startBlock = int3(startBlockFloat);
+  int3 endBlock = int3(endBlockFloat);
+  int3 emitterBlock = cameraBlock + endBlock;
+  float3 startFraction = fract(start);
+  float3 endFraction = fract(end);
+  int3 cell = (cameraBlock + startBlock) * subdivisionInt
+    + int3(floor(startFraction * float(subdivision)));
+  int3 endCell = (cameraBlock + endBlock) * subdivisionInt
+    + int3(floor(endFraction * float(subdivision)));
+  float3 cellFraction = fract(startFraction * float(subdivision));
+  float3 gridDelta = (end - start) * float(subdivision);
+  int3 stepDirection = int3(sign(gridDelta));
+  float3 absoluteDelta = abs(gridDelta);
+  float3 tDelta = select(float3(1.0e30), 1.0 / max(absoluteDelta, 1.0e-30),
+                         absoluteDelta > 1.0e-6);
+  float3 tMax = select(float3(1.0e30),
+      select(cellFraction, 1.0 - cellFraction, float3(stepDirection) > 0.0) * tDelta,
+      stepDirection != int3(0));
+  // Wrap the starting cell once. DDA advances by at most one cell per axis,
+  // so carry the physical coordinate across both ordinary and tied crossings.
+  int3 physicalCell = int3(
+    godRayLocalPositiveMod(cell.x, logicalEdge),
+    godRayLocalPositiveMod(cell.y, logicalEdge),
+    godRayLocalPositiveMod(cell.z, logicalEdge));
+  float visibility = 1.0;
+  int3 previousWorldBlock = int3(0);
+  bool hasPreviousWorldBlock = false;
+  int3 previousLogicalBrick = int3(0);
+  bool hasPreviousLogicalBrick = false;
+  uint maxSteps = min(min(uniforms.worldGenerationAndDda.z, voxel.caps.z), 64u);
+  if (maxSteps == 0u) {
+    return 0.0;
+  }
+
+  for (uint step = 0u; step < maxSteps; ++step) {
+    // Valid subdivisions are 1, 2, and 4. One brick is always 32 cells.
+    int3 worldBlock = cell >> subdivisionShift;
+    int3 logicalBrick = cell >> 5u;
+    if (!hasPreviousLogicalBrick || any(logicalBrick != previousLogicalBrick)) {
+      // logicalEdge is a multiple of the 32-cell brick width. The physical
+      // brick and block are therefore the corresponding shifts of physicalCell.
+      int3 physicalBrick = physicalCell >> 5u;
+      uint metadataIndex = uint(physicalBrick.x
+        + brickDimension * (physicalBrick.y + brickDimension * physicalBrick.z));
+      uint4 tag = godRayLocalMetadata(selectedLevel, metadataIndex,
+        metadata0, metadata1, metadata2);
+      if (tag.w == 0u || any(int3(tag.xyz) != logicalBrick)) {
+        return 0.0;
+      }
+      previousLogicalBrick = logicalBrick;
+      hasPreviousLogicalBrick = true;
+    }
+    // The known emitting block cannot occlude its own centered light. Keep
+    // exact subvoxel traversal for every other block, including adjacent walls.
+    if (all(cell == endCell) || (emitsFromCenterBlock && all(worldBlock == emitterBlock))) {
+      return visibility;
+    }
+    uint occupancyIndex = uint((physicalCell.z * logicalEdge + physicalCell.y)
+      * (logicalEdge >> 5) + (physicalCell.x >> 5));
+    uint occupancyWord = godRayLocalOccupancyWord(selectedLevel, occupancyIndex,
+      occupancy0, occupancy1, occupancy2);
+    bool occupied = (occupancyWord & (1u << uint(physicalCell.x & 31))) != 0u;
+    if (occupied && (!hasPreviousWorldBlock || any(worldBlock != previousWorldBlock))) {
+      int3 physicalBlock = physicalCell >> subdivisionShift;
+      int spanBlocks = level.originAndSpan.w;
+      uint opticalByteIndex = uint(physicalBlock.x
+        + spanBlocks * (physicalBlock.y + spanBlocks * physicalBlock.z));
+      uint packedWord = godRayLocalOpticalWord(selectedLevel, opticalByteIndex >> 2u,
+        optical0, optical1, optical2);
+      uint packedOptical = (packedWord >> ((opticalByteIndex & 3u) * 8u)) & 255u;
+      uint materialClass = packedOptical >> 5u;
+      uint quantizedTransmittance = packedOptical & 31u;
+      if (materialClass == 0u || materialClass > 7u || materialClass == 7u) {
+        return 0.0;
+      }
+      if (materialClass == 1u || quantizedTransmittance == 0u) {
+        return 0.0;
+      }
+      visibility *= float(quantizedTransmittance) * (1.0 / 31.0);
+      if (!isfinite(visibility) || visibility <= voxel.cameraFractionAndMinTrans.w) return 0.0;
+      previousWorldBlock = worldBlock;
+      hasPreviousWorldBlock = true;
+    }
+
+    float nextBoundary = min(tMax.x, min(tMax.y, tMax.z));
+    if (nextBoundary > 1.0) return visibility;
+    float tieLimit = nextBoundary + 1.0e-7;
+    bool3 crossed = tMax <= tieLimit;
+    int3 cellStep = select(int3(0), stepDirection, crossed);
+    tMax = select(tMax, tMax + tDelta, crossed);
+    cell += cellStep;
+    physicalCell += cellStep;
+    physicalCell = select(physicalCell, physicalCell - logicalEdge, physicalCell >= logicalEdge);
+    physicalCell = select(physicalCell, physicalCell + logicalEdge, physicalCell < 0);
+  }
+  // Hitting the hard iteration ceiling before the endpoint is unknown, not clear.
+  return 0.0;
+}
+
+static inline bool godRayLocalUnprojectView(
+  float2 textureUv,
+  float rawDepth,
+  constant GodRayLocalPrototypeUniforms& uniforms,
+  thread float3& viewPosition
+) {
+  float2 ndc = textureUv * 2.0 - 1.0;
+  float4 viewH = uniforms.inverseProjectionMatrix * float4(ndc, rawDepth, 1.0);
+  if (!all(isfinite(viewH)) || abs(viewH.w) < 1.0e-7) return false;
+  viewPosition = viewH.xyz / viewH.w;
+  return all(isfinite(viewPosition));
+}
+
+static inline bool godRayLocalCameraOriginView(
+  constant GodRayLocalPrototypeUniforms& uniforms,
+  thread float3& cameraOriginView
+) {
+  cameraOriginView = uniforms.cameraOriginView.xyz;
+  return all(isfinite(cameraOriginView));
+}
+
+static inline bool godRayLocalEndpoint(
+  float rawDepth,
+  float2 uv,
+  float3 cameraOriginView,
+  constant GodRayLocalPrototypeUniforms& uniforms,
+  thread float& distance
+) {
+  float maximumDistance = min(uniforms.integrationLimits.z, uniforms.integrationLimits.y);
+  if (!isfinite(rawDepth) || rawDepth < 0.0 || rawDepth > 1.0
+      || !isfinite(maximumDistance) || maximumDistance <= 0.0) return false;
+  if (rawDepth <= 1.0e-7) {
+    distance = maximumDistance;
+    return true;
+  }
+  float3 endpointView;
+  if (!godRayLocalUnprojectView(uv, rawDepth, uniforms, endpointView)) return false;
+  distance = min(length(endpointView - cameraOriginView), maximumDistance);
+  return isfinite(distance) && distance > 0.0;
+}
+
+static inline bool godRayLocalForegroundOccludes(float worldRawDepth, float foregroundRawDepth) {
+  // Metal's reversed-Z clear value is 0. A clear hand depth means there is no
+  // foreground sample; it must never be used as a far endpoint or blocker.
+  if (!isfinite(foregroundRawDepth) || foregroundRawDepth <= 1.0e-7
+      || foregroundRawDepth > 1.0) return false;
+  // A real hand/foreground sample in front of a clear world pixel masks that
+  // pixel. Otherwise, reversed-Z's larger value is closer to the camera.
+  if (!isfinite(worldRawDepth) || worldRawDepth < 0.0 || worldRawDepth > 1.0) return false;
+  if (worldRawDepth <= 1.0e-7) return true;
+  return foregroundRawDepth > worldRawDepth + 1.0e-6;
+}
+
+// A local ray tile owns one RGBA32_UINT depth witness. Mixed footprints keep
+// (min depth, max depth, nearest index, farthest index). A fully opaque affine
+// footprint stores (center depth, x slope, y slope, tagged center coordinates).
+// Metal's 2D texture size fits the two 15-bit pixel coordinates.
+static inline bool godRayLocalDepthHasPlane(uint4 witness) {
+  return (witness.w & 0xc0000000u) == 0x80000000u;
+}
+
+static inline uint2 godRayLocalDepthPlaneCenter(uint4 witness) {
+  return uint2(witness.w, witness.w >> 15u) & uint2(0x7fffu);
+}
+
+static inline float godRayLocalDepthPlaneTolerance(float a, float b) {
+  return max(abs(a), abs(b)) * 7.62939453125e-6; // 64 float epsilons for depth interpolation.
+}
+
+static inline float godRayLocalDepthReductionFixtureValue(uint2 pixel, uint fixtureMode) {
+  if (fixtureMode == 1u) {
+    if (all(pixel == uint2(0u, 0u))) return as_type<float>(0x7fc00000u);
+    if (all(pixel == uint2(12u, 8u))) return 1.25;
+    if (all(pixel == uint2(11u, 7u))) return -0.25;
+    // One isolated thin-wall texel and a separate equal-depth pair exercise
+    // both conservative max and stable tie selection in uneven tiles.
+    if (all(pixel == uint2(5u, 4u))) return 0.9375;
+    if ((all(pixel == uint2(7u, 4u))) || all(pixel == uint2(8u, 4u))) return 0.96875;
+    return float(((pixel.x * 7u + pixel.y * 11u) % 29u) + 1u) * 0.03125;
+  }
+  if (fixtureMode == 2u) {
+    if (((pixel.x + pixel.y) % 4u) == 0u) return 0.0;
+    if (((pixel.x * 3u + pixel.y) % 7u) == 0u) return as_type<float>(0x7fc00000u);
+    if (all(pixel == uint2(16u, 10u))) return 1.0;
+    return -1.0;
+  }
+  if (fixtureMode == 3u) {
+    if (pixel.x < 8u) return all(pixel == uint2(3u, 4u)) ? 0.9375 : 0.0;
+    return all(pixel == uint2(12u, 5u)) ? 0.0 : 0.9375;
+  }
+  return 0.0;
+}
+
+static inline uint4 godRayLocalDepthReductionForTile(
+  depth2d<float, access::read> sceneDepth,
+  uint2 tile,
+  constant uint4& dimensions,
+  uint lane,
+  uint fixtureMode,
+  threadgroup float* minDepthScratch,
+  threadgroup float* maxDepthScratch,
+  threadgroup uint* nearestIndexScratch,
+  threadgroup uint* farthestIndexScratch,
+  threadgroup uint* depthStateScratch,
+  threadgroup float4& planeScratch
+) {
+  uint2 sourceSize = max(dimensions.xy, uint2(1u));
+  uint2 targetSize = max(dimensions.zw, uint2(1u));
+  uint2 footprintStart = (tile * sourceSize) / targetSize;
+  uint2 footprintEnd = min(max(((tile + 1u) * sourceSize) / targetSize,
+                               footprintStart + 1u), sourceSize);
+  uint2 footprintSize = footprintEnd - footprintStart;
+  uint tileTexelCount = footprintSize.x * footprintSize.y;
+  uint2 planeCenter = footprintStart + (footprintSize - 1u) / 2u;
+  if (lane == 0u) {
+    planeScratch = float4(0.0);
+    if (fixtureMode == 0u && all(footprintSize > 1u)
+        && all(sourceSize <= 32768u)) {
+      float base = sceneDepth.read(footprintStart);
+      float dx = sceneDepth.read(uint2(footprintEnd.x - 1u, footprintStart.y)) - base;
+      float dy = sceneDepth.read(uint2(footprintStart.x, footprintEnd.y - 1u)) - base;
+      float centerDepth = sceneDepth.read(planeCenter);
+      if (base > 1.0e-7 && centerDepth > 1.0e-7
+          && all(isfinite(float4(base, dx, dy, centerDepth)))) {
+        float2 slope = float2(dx, dy) / float2(footprintSize - 1u);
+        planeScratch = float4(base, slope, centerDepth);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float4 plane = planeScratch;
+  float laneMinDepth = INFINITY;
+  float laneMaxDepth = 0.0;
+  uint laneNearestIndex = 0xffffffffu;
+  uint laneFarthestIndex = 0xffffffffu;
+  uint laneDepthState = 0u;
+
+  // A lane handles zero, one, or a few texels. The bounded inner loop keeps
+  // behavior valid for larger tile sizes while the current 20x20 footprint
+  // needs at most two reads per lane.
+  for (uint localIndex = lane; localIndex < tileTexelCount; localIndex += 256u) {
+    uint2 pixel = footprintStart + uint2(localIndex % footprintSize.x,
+                                         localIndex / footprintSize.x);
+    float candidateDepth = fixtureMode == 0u
+      ? sceneDepth.read(pixel)
+      : godRayLocalDepthReductionFixtureValue(pixel, fixtureMode);
+    if (!isfinite(candidateDepth) || candidateDepth < 0.0 || candidateDepth > 1.0) {
+      laneDepthState |= 2u;
+      continue;
+    }
+    laneDepthState |= 1u;
+    if (plane.w > 0.0) {
+      float predicted = plane.x + dot(plane.yz, float2(pixel - footprintStart));
+      if (!(candidateDepth > 1.0e-7)
+          || abs(predicted - candidateDepth) > godRayLocalDepthPlaneTolerance(predicted, candidateDepth)) {
+        laneDepthState |= 2u;
+      }
+    }
+    if (candidateDepth < laneMinDepth) {
+      laneMinDepth = candidateDepth;
+      laneFarthestIndex = pixel.y * sourceSize.x + pixel.x;
+    } else if (candidateDepth == laneMinDepth) {
+      laneFarthestIndex = min(laneFarthestIndex, pixel.y * sourceSize.x + pixel.x);
+    }
+    // Match the original serial scan: depth zero has no winner, and equal
+    // maxima keep the earliest y/x pixel encountered.
+    if (candidateDepth > laneMaxDepth) {
+      laneMaxDepth = candidateDepth;
+      laneNearestIndex = pixel.y * sourceSize.x + pixel.x;
+    } else if (candidateDepth > 0.0 && candidateDepth == laneMaxDepth) {
+      laneNearestIndex = min(laneNearestIndex, pixel.y * sourceSize.x + pixel.x);
+    }
+  }
+  minDepthScratch[lane] = laneMinDepth;
+  maxDepthScratch[lane] = laneMaxDepth;
+  nearestIndexScratch[lane] = laneNearestIndex;
+  farthestIndexScratch[lane] = laneFarthestIndex;
+  depthStateScratch[lane] = laneDepthState;
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < stride) {
+      uint other = lane + stride;
+      float otherMax = maxDepthScratch[other];
+      float otherMin = minDepthScratch[other];
+      if (otherMax > maxDepthScratch[lane]) {
+        maxDepthScratch[lane] = otherMax;
+        nearestIndexScratch[lane] = nearestIndexScratch[other];
+      } else if (otherMax == maxDepthScratch[lane]) {
+        nearestIndexScratch[lane] = min(nearestIndexScratch[lane], nearestIndexScratch[other]);
+      }
+      if (otherMin < minDepthScratch[lane]) {
+        minDepthScratch[lane] = otherMin;
+        farthestIndexScratch[lane] = farthestIndexScratch[other];
+      } else if (otherMin == minDepthScratch[lane]) {
+        farthestIndexScratch[lane] = min(farthestIndexScratch[lane], farthestIndexScratch[other]);
+      }
+      depthStateScratch[lane] |= depthStateScratch[other];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane != 0u) return uint4(0u);
+  if (plane.w > 0.0 && depthStateScratch[0] == 1u) {
+    uint markedCenter = 0x80000000u | planeCenter.x | (planeCenter.y << 15u);
+    return uint4(as_type<uint>(plane.w), as_type<uint>(plane.y),
+                 as_type<uint>(plane.z), markedCenter);
+  }
+  bool hasDepth = (depthStateScratch[0] & 1u) != 0u;
+  return uint4(as_type<uint>(hasDepth ? minDepthScratch[0] : 0.0),
+               as_type<uint>(maxDepthScratch[0]), nearestIndexScratch[0],
+               hasDepth ? farthestIndexScratch[0] : 0xffffffffu);
+}
+
+kernel void metallum_god_ray_local_depth_reduce_v1(
+  depth2d<float, access::read> sceneDepth [[texture(0)]],
+  texture2d<uint, access::write> reducedDepth [[texture(1)]],
+  constant uint4& dimensions [[buffer(0)]],
+  constant uint4& tileRegion [[buffer(1)]],
+  uint2 dispatchTile [[threadgroup_position_in_grid]],
+  uint lane [[thread_index_in_threadgroup]]
+) {
+  threadgroup float minDepthScratch[256];
+  threadgroup float maxDepthScratch[256];
+  threadgroup uint nearestIndexScratch[256];
+  threadgroup uint farthestIndexScratch[256];
+  threadgroup uint depthStateScratch[256];
+  threadgroup float4 planeScratch;
+  uint2 tile = tileRegion.xy + dispatchTile;
+  uint4 reduced = godRayLocalDepthReductionForTile(
+    sceneDepth, tile, dimensions, lane, 0u,
+    minDepthScratch, maxDepthScratch, nearestIndexScratch, farthestIndexScratch,
+    depthStateScratch, planeScratch);
+  if (lane == 0u) reducedDepth.write(reduced, tile);
+}
+
+static inline float4 godRayLocalIntegrateSample(
+  uint2 lowPixel,
+  bool farCandidate,
+  depth2d<float> sceneDepth,
+  texture2d<uint, access::read> reducedDepth,
+  constant GodRayLocalPrototypeUniforms& uniforms,
+  constant GodRayLocalVoxelParams& voxel,
+  device const uint* occupancy0,
+  device const uint* occupancy1,
+  device const uint* occupancy2,
+  device const uint* optical0,
+  device const uint* optical1,
+  device const uint* optical2,
+  device const uint4* metadata0,
+  device const uint4* metadata1,
+  device const uint4* metadata2
+) {
+  uint2 sourceSize = max(uniforms.sourceAndTargetSize.xy, uint2(1u));
+  uint2 targetSize = max(uniforms.sourceAndTargetSize.zw, uint2(1u));
+  lowPixel = min(lowPixel, targetSize - 1u);
+  uint4 reduced = reducedDepth.read(lowPixel);
+  if (reduced.w == 0xffffffffu) return float4(0.0);
+  float nearestDepth;
+  float2 nearestUv;
+  if (godRayLocalDepthHasPlane(reduced)) {
+    if (farCandidate) return float4(0.0);
+    nearestDepth = as_type<float>(reduced.x);
+    nearestUv = (float2(godRayLocalDepthPlaneCenter(reduced)) + 0.5) / float2(sourceSize);
+  } else if (farCandidate) {
+    uint farthestIndex = reduced.w;
+    uint2 farthestPixel = uint2(farthestIndex % sourceSize.x, farthestIndex / sourceSize.x);
+    float farthestDepth = sceneDepth.read(farthestPixel);
+    float2 farthestUv = (float2(farthestPixel) + 0.5) / float2(sourceSize);
+    float nearestDepthForRange = as_type<float>(reduced.y);
+    uint nearestIndex = reduced.z;
+    float2 nearestUvForRange = nearestIndex != 0xffffffffu
+      ? (float2(uint2(nearestIndex % sourceSize.x, nearestIndex / sourceSize.x)) + 0.5)
+          / float2(sourceSize)
+      : (float2(lowPixel) + 0.5) / float2(targetSize);
+    float3 cameraOriginForRange;
+    float nearestEndpointForRange;
+    float farthestEndpointForRange;
+    if (!godRayLocalCameraOriginView(uniforms, cameraOriginForRange)
+        || !godRayLocalEndpoint(nearestDepthForRange, nearestUvForRange,
+                                cameraOriginForRange, uniforms, nearestEndpointForRange)
+        || !godRayLocalEndpoint(farthestDepth, farthestUv,
+                                cameraOriginForRange, uniforms, farthestEndpointForRange)) {
+      return float4(0.0);
+    }
+    float heterogeneityRange = max(0.75, nearestEndpointForRange * 0.02);
+    if (farthestEndpointForRange <= nearestEndpointForRange + heterogeneityRange) {
+      return float4(0.0);
+    }
+    nearestDepth = farthestDepth;
+    nearestUv = farthestUv;
+  } else {
+    nearestDepth = as_type<float>(reduced.y);
+    if (reduced.z != 0xffffffffu) {
+      uint nearestIndex = reduced.z;
+      uint2 nearestPixel = uint2(nearestIndex % sourceSize.x, nearestIndex / sourceSize.x);
+      nearestUv = (float2(nearestPixel) + 0.5) / float2(sourceSize);
+    } else {
+      nearestUv = (float2(lowPixel) + 0.5) / float2(targetSize);
+    }
+  }
+  float3 cameraOriginView;
+  if (!godRayLocalCameraOriginView(uniforms, cameraOriginView)) return float4(0.0);
+  float endpoint;
+  if (!godRayLocalEndpoint(nearestDepth, nearestUv, cameraOriginView, uniforms, endpoint)) {
+    return float4(0.0);
+  }
+  float3 nearView;
+  if (!godRayLocalUnprojectView(nearestUv, 1.0, uniforms, nearView)) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float3 nearOffset = nearView - cameraOriginView;
+  float nearDistance = length(nearOffset);
+  if (!(nearDistance > 0.0) || !isfinite(nearDistance) || endpoint <= nearDistance) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float3 rayDirectionView = nearOffset / nearDistance;
+  float3 rayDirectionWorldRaw = (uniforms.viewToWorldMatrix * float4(rayDirectionView, 0.0)).xyz;
+  float directionLengthSquared = dot(rayDirectionWorldRaw, rayDirectionWorldRaw);
+  if (!all(isfinite(rayDirectionWorldRaw)) || !(directionLengthSquared > 1.0e-12)) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float3 rayDirectionWorld = rayDirectionWorldRaw * rsqrt(directionLengthSquared);
+  uint sampleCount = clamp(uint(uniforms.integrationLimits.w), 1u, 12u);
+  float startDistance = max(nearDistance, uniforms.integrationLimits.x);
+  float3 sourceRelative = uniforms.sourcePositionAndRadius.xyz;
+  float sourceRadius = uniforms.sourcePositionAndRadius.w;
+  float3 cameraRelative = voxel.cameraFractionAndMinTrans.xyz
+    + (voxel.worldFromView * float4(cameraOriginView, 0.0)).xyz;
+  float3 sourceFromCamera = sourceRelative - cameraRelative;
+  float sourceProjection = dot(sourceFromCamera, rayDirectionWorld);
+  float sourcePerpendicularSquared = max(
+    dot(sourceFromCamera, sourceFromCamera) - sourceProjection * sourceProjection,
+    0.0
+  );
+  float sourceRadiusSquared = sourceRadius * sourceRadius;
+  if (!all(isfinite(sourceFromCamera)) || !isfinite(sourceProjection)
+      || !isfinite(sourcePerpendicularSquared) || !isfinite(sourceRadiusSquared)
+      || sourceRadius <= 0.0 || sourcePerpendicularSquared >= sourceRadiusSquared) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float sourceHalfChord = sqrt(max(sourceRadiusSquared - sourcePerpendicularSquared, 0.0));
+  float integrationStart = max(startDistance, sourceProjection - sourceHalfChord);
+  float integrationEnd = min(endpoint, sourceProjection + sourceHalfChord);
+  integrationEnd = min(integrationEnd, uniforms.integrationLimits.z);
+  if (!isfinite(integrationStart) || !isfinite(integrationEnd)
+      || integrationEnd <= integrationStart) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  // Local light has finite support. Spend the fixed sample budget only on the
+  // visible part of the ray that intersects its world-space influence sphere.
+  float sampleDistanceSpan = integrationEnd - integrationStart;
+  float extinction = isfinite(uniforms.medium.x) ? max(uniforms.medium.x, 0.0) : 0.0;
+  float scatteringAlbedo = isfinite(uniforms.medium.y)
+    ? clamp(uniforms.medium.y, 0.0, 1.0) : 0.0;
+  float scatteringCoefficient = extinction * scatteringAlbedo;
+  float sourceIntensity = uniforms.sourceColorAndIntensity.w;
+  float anisotropy = clamp(uniforms.medium.z, -0.85, 0.85);
+  float3 radiance = float3(0.0);
+  for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex) {
+    float sampleDistance = integrationStart
+      + (float(sampleIndex) + 0.5) * sampleDistanceSpan / float(sampleCount);
+    float3 sampleView = cameraOriginView + rayDirectionView * sampleDistance;
+    float3 sampleRelative = voxel.cameraFractionAndMinTrans.xyz
+      + (voxel.worldFromView * float4(sampleView, 0.0)).xyz;
+    float3 toSource = sourceRelative - sampleRelative;
+    float sourceDistance = length(toSource);
+    if (!(sourceDistance > 1.0e-4) || !isfinite(sourceDistance)
+        || sourceDistance >= sourceRadius) continue;
+    float visibility = godRayLocalVoxelVisibility(
+      sampleRelative, sourceRelative, uniforms.worldGenerationAndDda.w != 0u, voxel, uniforms,
+      occupancy0, occupancy1, occupancy2,
+      optical0, optical1, optical2,
+      metadata0, metadata1, metadata2);
+    if (visibility <= 0.0) continue;
+    float3 lightToEye = toSource / sourceDistance;
+    float cosineTheta = clamp(dot(lightToEye, rayDirectionWorld), -1.0, 1.0);
+    float phaseDenominator = max(1.0 + anisotropy * anisotropy
+      - 2.0 * anisotropy * cosineTheta, 1.0e-3);
+    float phase = (1.0 - anisotropy * anisotropy)
+      / (12.5663706144 * pow(phaseDenominator, 1.5));
+    float normalizedRange = sourceDistance / sourceRadius;
+    float rangeWeight = pow(max(1.0 - normalizedRange * normalizedRange, 0.0), 2.0);
+    float pointAttenuation = rangeWeight / (1.0 + sourceDistance * sourceDistance);
+    float viewTransmittance = exp(-extinction * sampleDistance);
+    float sourcePathTransmittance = exp(-extinction * sourceDistance);
+    float stepLength = sampleDistanceSpan / float(sampleCount);
+    radiance += godRayLocalFiniteNonnegative(uniforms.sourceColorAndIntensity.rgb)
+      * (sourceIntensity * scatteringCoefficient * uniforms.medium.w * phase
+         * pointAttenuation * visibility * viewTransmittance
+         * sourcePathTransmittance * stepLength);
+  }
+  return float4(godRayLocalFiniteNonnegative(radiance), endpoint);
+}
+
+static inline int godRayLocalGiBrickForSample(
+  device const GodRayLocalBatchParams& batch,
+  float3 sampleRelative,
+  uint cascade
+) {
+  if (cascade >= 3u) return -1;
+  int4 originAndCellSize = batch.giOriginAndCellSize[cascade];
+  int cellSize = originAndCellSize.w;
+  if (cellSize != 1 && cellSize != 4 && cellSize != 8) return -1;
+  float3 floored = floor(sampleRelative);
+  if (!all(isfinite(floored)) || any(abs(floored) > 1000000.0)) return -1;
+  int3 cell = int3(
+    godRayLocalFloorDiv(int(floored.x) - originAndCellSize.x, cellSize),
+    godRayLocalFloorDiv(int(floored.y) - originAndCellSize.y, cellSize),
+    godRayLocalFloorDiv(int(floored.z) - originAndCellSize.z, cellSize)
+  );
+  if (any(cell < int3(0)) || any(cell >= int3(32))) return -1;
+  int3 brick = cell / int3(8);
+  return int(cascade) * 64 + (brick.z * 4 + brick.y) * 4 + brick.x;
+}
+
+static inline float godRayLocalNextGiBrickBoundary(
+  device const GodRayLocalBatchParams& batch,
+  float3 cameraRelative,
+  float3 rayDirectionWorld,
+  float currentDistance,
+  float endDistance
+) {
+  float nextDistance = endDistance;
+  for (uint cascade = 0u; cascade < 3u; ++cascade) {
+    int4 originAndCellSize = batch.giOriginAndCellSize[cascade];
+    float brickSpan = float(originAndCellSize.w * 8);
+    for (uint axis = 0u; axis < 3u; ++axis) {
+      float direction = rayDirectionWorld[axis];
+      if (abs(direction) < 1.0e-6) continue;
+      float point = cameraRelative[axis] + direction * currentDistance;
+      float gridPosition = (point - float(originAndCellSize[axis])) / brickSpan;
+      float brickCoordinate = direction > 0.0
+        ? floor(gridPosition) : ceil(gridPosition) - 1.0;
+      float boundaryCoordinate = float(originAndCellSize[axis])
+        + (direction > 0.0 ? brickCoordinate + 1.0 : brickCoordinate) * brickSpan;
+      float boundaryDistance = (boundaryCoordinate - cameraRelative[axis]) / direction;
+      if (isfinite(boundaryDistance) && boundaryDistance > currentDistance + 1.0e-3) {
+        nextDistance = min(nextDistance, boundaryDistance);
+      }
+    }
+  }
+  return min(nextDistance, endDistance);
+}
+
+struct GodRayLocalSegmentSummary {
+  uint sourceCount;
+  uint unionCount;
+  float unionLength;
+};
+
+static inline GodRayLocalSegmentSummary godRayLocalBuildSegmentIntervals(
+  device const GodRayLocalBatchParams& batch,
+  float3 cameraRelative,
+  float3 rayDirectionWorld,
+  float segmentStart,
+  float segmentEnd,
+  uint sourcePoolCount,
+  thread uint* sourceIndices,
+  thread float* sourceStarts,
+  thread float* sourceEnds,
+  thread float* intervalStarts,
+  thread float* intervalEnds,
+  thread uint* unionSampleCounts,
+  thread bool* invalidSelection
+) {
+  GodRayLocalSegmentSummary summary = { 0u, 0u, 0.0 };
+  float segmentMidpoint = (segmentStart + segmentEnd) * 0.5;
+  float3 sampleRelative = cameraRelative + rayDirectionWorld * segmentMidpoint;
+  uint candidateCount = 0u;
+  uint4 candidateIdBits = uint4(0u);
+  for (uint cascade = 0u; cascade < 3u; ++cascade) {
+    int brickId = godRayLocalGiBrickForSample(batch, sampleRelative, cascade);
+    if (brickId < 0) continue;
+    GodRayLocalBatchBrickBucket bucket = batch.bricks[uint(brickId)];
+    if (bucket.sourceCount > 16u) {
+      *invalidSelection = true;
+      return summary;
+    }
+    for (uint slot = 0u; slot < bucket.sourceCount; ++slot) {
+      uint sourceIndex = bucket.sourceIndices[slot];
+      if (sourceIndex >= sourcePoolCount) {
+        *invalidSelection = true;
+        return summary;
+      }
+      GodRayLocalBatchSource source = batch.sources[sourceIndex];
+      ulong stableId = source.stableId;
+      if (stableId == 0ul) {
+        *invalidSelection = true;
+        return summary;
+      }
+      uint hash = uint(stableId) ^ uint(stableId >> 32u);
+      hash ^= hash >> 16u;
+      uint bit = hash & 127u;
+      uint word = bit >> 5u;
+      uint mask = 1u << (bit & 31u);
+      bool duplicate = false;
+      // A missing bit proves there was no equal ID. On collisions, keep the
+      // exact stable-ID and generation checks before deduplicating.
+      if ((candidateIdBits[word] & mask) != 0u) {
+        for (uint prior = 0u; prior < candidateCount; ++prior) {
+          GodRayLocalBatchSource previous = batch.sources[sourceIndices[prior]];
+          if (previous.stableId != stableId) continue;
+          if (previous.generationAndEmitter != source.generationAndEmitter) {
+            *invalidSelection = true;
+            return summary;
+          }
+          duplicate = true;
+          break;
+        }
+      }
+      candidateIdBits[word] |= mask;
+      // Cascades are visited fine-to-coarse. Equal stable-ID/generation records share one pool
+      // entry, while sources admitted only by a coarser brick remain in the segment set.
+      if (duplicate) continue;
+      if (candidateCount >= 48u) {
+        *invalidSelection = true;
+        return summary;
+      }
+      sourceIndices[candidateCount++] = sourceIndex;
+    }
+  }
+  uint activeCount = 0u;
+  for (uint sourceIndex = 0u; sourceIndex < candidateCount; ++sourceIndex) {
+    float4 positionAndRadius = batch.sources[sourceIndices[sourceIndex]].sourcePositionAndRadius;
+    float3 sourceFromCamera = positionAndRadius.xyz - cameraRelative;
+    float sourceProjection = dot(sourceFromCamera, rayDirectionWorld);
+    float sourcePerpendicularSquared = max(
+      dot(sourceFromCamera, sourceFromCamera) - sourceProjection * sourceProjection, 0.0
+    );
+    float sourceRadiusSquared = positionAndRadius.w * positionAndRadius.w;
+    if (!all(isfinite(sourceFromCamera)) || !isfinite(sourceProjection)
+        || !isfinite(sourcePerpendicularSquared) || !isfinite(sourceRadiusSquared)
+        || !(positionAndRadius.w > 0.0) || sourcePerpendicularSquared >= sourceRadiusSquared) continue;
+    float halfChord = sqrt(max(sourceRadiusSquared - sourcePerpendicularSquared, 0.0));
+    float chordStart = max(segmentStart, sourceProjection - halfChord);
+    float chordEnd = min(segmentEnd, sourceProjection + halfChord);
+    if (!isfinite(chordStart) || !isfinite(chordEnd) || chordEnd <= chordStart) continue;
+    // Compact intersecting sources in their original shading order. The write
+    // index cannot overtake the source index, so unread candidates stay intact.
+    sourceIndices[activeCount] = sourceIndices[sourceIndex];
+    sourceStarts[activeCount] = chordStart;
+    sourceEnds[activeCount] = chordEnd;
+    ++activeCount;
+    // Maintain the sorted union directly. Overlapping light spheres usually
+    // produce one interval, even if all 48 candidates intersect this segment.
+    uint first = 0u;
+    while (first < summary.unionCount && intervalEnds[first] < chordStart) ++first;
+    uint past = first;
+    while (past < summary.unionCount && intervalStarts[past] <= chordEnd) {
+      chordStart = min(chordStart, intervalStarts[past]);
+      chordEnd = max(chordEnd, intervalEnds[past]);
+      ++past;
+    }
+    uint merged = past - first;
+    if (merged == 0u) {
+      for (uint at = summary.unionCount; at > first; --at) {
+        intervalStarts[at] = intervalStarts[at - 1u];
+        intervalEnds[at] = intervalEnds[at - 1u];
+      }
+      ++summary.unionCount;
+    } else if (merged > 1u) {
+      for (uint at = past; at < summary.unionCount; ++at) {
+        intervalStarts[at - merged + 1u] = intervalStarts[at];
+        intervalEnds[at - merged + 1u] = intervalEnds[at];
+      }
+      summary.unionCount -= merged - 1u;
+    }
+    intervalStarts[first] = chordStart;
+    intervalEnds[first] = chordEnd;
+  }
+  summary.sourceCount = activeCount;
+
+  for (uint unionIndex = 0u; unionIndex < summary.unionCount; ++unionIndex) {
+    unionSampleCounts[unionIndex] = 1u;
+    summary.unionLength += intervalEnds[unionIndex] - intervalStarts[unionIndex];
+  }
+  return summary;
+}
+
+static inline float4 godRayLocalIntegrateBatchSample(
+  uint2 lowPixel,
+  bool farCandidate,
+  depth2d<float> sceneDepth,
+  texture2d<uint, access::read> reducedDepth,
+  constant GodRayLocalPrototypeUniforms& uniforms,
+  device const GodRayLocalBatchParams& batch,
+  constant GodRayLocalVoxelParams& voxel,
+  device const uint* occupancy0,
+  device const uint* occupancy1,
+  device const uint* occupancy2,
+  device const uint* optical0,
+  device const uint* optical1,
+  device const uint* optical2,
+  device const uint4* metadata0,
+  device const uint4* metadata1,
+  device const uint4* metadata2
+) {
+  uint sourcePoolCount = batch.sourceCountBucketAndRevision.x;
+  uint bucketCount = batch.sourceCountBucketAndRevision.y;
+  if (sourcePoolCount == 0u || sourcePoolCount > 3072u || bucketCount != 192u) {
+    return float4(0.0);
+  }
+  uint2 sourceSize = max(uniforms.sourceAndTargetSize.xy, uint2(1u));
+  uint2 targetSize = max(uniforms.sourceAndTargetSize.zw, uint2(1u));
+  lowPixel = min(lowPixel, targetSize - 1u);
+  uint4 reduced = reducedDepth.read(lowPixel);
+  if (reduced.w == 0xffffffffu) return float4(0.0);
+  float nearestDepth;
+  float2 nearestUv;
+  if (godRayLocalDepthHasPlane(reduced)) {
+    if (farCandidate) return float4(0.0);
+    nearestDepth = as_type<float>(reduced.x);
+    nearestUv = (float2(godRayLocalDepthPlaneCenter(reduced)) + 0.5) / float2(sourceSize);
+  } else if (farCandidate) {
+    uint farthestIndex = reduced.w;
+    uint2 farthestPixel = uint2(farthestIndex % sourceSize.x, farthestIndex / sourceSize.x);
+    float farthestDepth = sceneDepth.read(farthestPixel);
+    float2 farthestUv = (float2(farthestPixel) + 0.5) / float2(sourceSize);
+    float nearestDepthForRange = as_type<float>(reduced.y);
+    uint nearestIndex = reduced.z;
+    float2 nearestUvForRange = nearestIndex != 0xffffffffu
+      ? (float2(uint2(nearestIndex % sourceSize.x, nearestIndex / sourceSize.x)) + 0.5)
+          / float2(sourceSize)
+      : (float2(lowPixel) + 0.5) / float2(targetSize);
+    float3 cameraOriginForRange;
+    float nearestEndpointForRange;
+    float farthestEndpointForRange;
+    if (!godRayLocalCameraOriginView(uniforms, cameraOriginForRange)
+        || !godRayLocalEndpoint(nearestDepthForRange, nearestUvForRange,
+                                cameraOriginForRange, uniforms, nearestEndpointForRange)
+        || !godRayLocalEndpoint(farthestDepth, farthestUv,
+                                cameraOriginForRange, uniforms, farthestEndpointForRange)) {
+      return float4(0.0);
+    }
+    float heterogeneityRange = max(0.75, nearestEndpointForRange * 0.02);
+    if (farthestEndpointForRange <= nearestEndpointForRange + heterogeneityRange) {
+      return float4(0.0);
+    }
+    nearestDepth = farthestDepth;
+    nearestUv = farthestUv;
+  } else {
+    nearestDepth = as_type<float>(reduced.y);
+    if (reduced.z != 0xffffffffu) {
+      uint nearestIndex = reduced.z;
+      uint2 nearestPixel = uint2(nearestIndex % sourceSize.x, nearestIndex / sourceSize.x);
+      nearestUv = (float2(nearestPixel) + 0.5) / float2(sourceSize);
+    } else {
+      nearestUv = (float2(lowPixel) + 0.5) / float2(targetSize);
+    }
+  }
+  float3 cameraOriginView;
+  if (!godRayLocalCameraOriginView(uniforms, cameraOriginView)) return float4(0.0);
+  float endpoint;
+  if (!godRayLocalEndpoint(nearestDepth, nearestUv, cameraOriginView, uniforms, endpoint)) {
+    return float4(0.0);
+  }
+  float3 nearView;
+  if (!godRayLocalUnprojectView(nearestUv, 1.0, uniforms, nearView)) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float3 nearOffset = nearView - cameraOriginView;
+  float nearDistance = length(nearOffset);
+  if (!(nearDistance > 0.0) || !isfinite(nearDistance) || endpoint <= nearDistance) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float3 rayDirectionView = nearOffset / nearDistance;
+  float3 rayDirectionWorldRaw = (uniforms.viewToWorldMatrix * float4(rayDirectionView, 0.0)).xyz;
+  float directionLengthSquared = dot(rayDirectionWorldRaw, rayDirectionWorldRaw);
+  if (!all(isfinite(rayDirectionWorldRaw)) || !(directionLengthSquared > 1.0e-12)) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+  float3 rayDirectionWorld = rayDirectionWorldRaw * rsqrt(directionLengthSquared);
+  float3 cameraRelative = voxel.cameraFractionAndMinTrans.xyz
+    + (voxel.worldFromView * float4(cameraOriginView, 0.0)).xyz;
+  float integrationStart = max(nearDistance, uniforms.integrationLimits.x);
+  float integrationEnd = min(endpoint, uniforms.integrationLimits.z);
+  if (!all(isfinite(cameraRelative)) || !isfinite(integrationStart)
+      || !isfinite(integrationEnd) || integrationEnd <= integrationStart) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+
+  uint sampleCount = clamp(uint(uniforms.integrationLimits.w), 1u, 12u);
+  uint totalUnionCount = 0u;
+  float totalUnionLength = 0.0;
+  thread uint sourceIndices[48];
+  thread float sourceStarts[48];
+  thread float sourceEnds[48];
+  thread float intervalStarts[48];
+  thread float intervalEnds[48];
+  thread uint unionSampleCounts[48];
+  bool invalidSelection = false;
+
+  float segmentStart = integrationStart;
+  bool completedTraversal = false;
+  for (uint segmentIndex = 0u; segmentIndex < 64u; ++segmentIndex) {
+    if (segmentStart >= integrationEnd) {
+      completedTraversal = true;
+      break;
+    }
+    float segmentEnd = godRayLocalNextGiBrickBoundary(
+      batch, cameraRelative, rayDirectionWorld, segmentStart, integrationEnd
+    );
+    if (!isfinite(segmentEnd) || segmentEnd < segmentStart) {
+      return float4(0.0, 0.0, 0.0, endpoint);
+    }
+    if (segmentEnd <= segmentStart + 1.0e-4) {
+      if (segmentEnd > segmentStart && integrationEnd - segmentStart <= 1.0e-4
+          && integrationEnd - segmentEnd <= 1.0e-4) {
+        segmentStart = integrationEnd;
+        completedTraversal = true;
+        break;
+      }
+      if (!(segmentEnd > segmentStart)) return float4(0.0, 0.0, 0.0, endpoint);
+      segmentStart = segmentEnd;
+      continue;
+    }
+    GodRayLocalSegmentSummary summary = godRayLocalBuildSegmentIntervals(
+      batch, cameraRelative, rayDirectionWorld, segmentStart, segmentEnd,
+      sourcePoolCount, sourceIndices, sourceStarts, sourceEnds,
+      intervalStarts, intervalEnds, unionSampleCounts,
+      &invalidSelection
+    );
+    if (invalidSelection) return float4(0.0, 0.0, 0.0, endpoint);
+    totalUnionCount += summary.unionCount;
+    totalUnionLength += summary.unionLength;
+    segmentStart = segmentEnd;
+  }
+  if (segmentStart >= integrationEnd) completedTraversal = true;
+  if (!completedTraversal || totalUnionCount == 0u
+      || !(totalUnionLength > 0.0) || !isfinite(totalUnionLength)) {
+    return float4(0.0, 0.0, 0.0, endpoint);
+  }
+
+  uint boundedSampleCount = max(sampleCount, totalUnionCount);
+  uint remainingExtraSamples = boundedSampleCount - totalUnionCount;
+  float remainingUnionLength = totalUnionLength;
+  float extinction = isfinite(uniforms.medium.x) ? max(uniforms.medium.x, 0.0) : 0.0;
+  float scatteringAlbedo = isfinite(uniforms.medium.y)
+    ? clamp(uniforms.medium.y, 0.0, 1.0) : 0.0;
+  float scatteringCoefficient = extinction * scatteringAlbedo;
+  float anisotropy = clamp(uniforms.medium.z, -0.85, 0.85);
+  float3 radiance = float3(0.0);
+
+  // Only the default isotropic, nonnegative medium admits this bound.
+  const float budget = 0.0005;
+  float remainingError = anisotropy == 0.0 && isfinite(uniforms.medium.w)
+      && uniforms.medium.w > 0.0 ? budget : 0.0;
+
+  segmentStart = integrationStart;
+  completedTraversal = false;
+  for (uint segmentIndex = 0u; segmentIndex < 64u; ++segmentIndex) {
+    if (segmentStart >= integrationEnd) {
+      completedTraversal = true;
+      break;
+    }
+    float segmentEnd = godRayLocalNextGiBrickBoundary(
+      batch, cameraRelative, rayDirectionWorld, segmentStart, integrationEnd
+    );
+    if (!isfinite(segmentEnd) || segmentEnd < segmentStart) {
+      return float4(0.0, 0.0, 0.0, endpoint);
+    }
+    if (segmentEnd <= segmentStart + 1.0e-4) {
+      if (segmentEnd > segmentStart && integrationEnd - segmentStart <= 1.0e-4
+          && integrationEnd - segmentEnd <= 1.0e-4) {
+        segmentStart = integrationEnd;
+        completedTraversal = true;
+        break;
+      }
+      if (!(segmentEnd > segmentStart)) return float4(0.0, 0.0, 0.0, endpoint);
+      segmentStart = segmentEnd;
+      continue;
+    }
+    GodRayLocalSegmentSummary summary = godRayLocalBuildSegmentIntervals(
+      batch, cameraRelative, rayDirectionWorld, segmentStart, segmentEnd,
+      sourcePoolCount, sourceIndices, sourceStarts, sourceEnds,
+      intervalStarts, intervalEnds, unionSampleCounts,
+      &invalidSelection
+    );
+    if (invalidSelection) return float4(0.0, 0.0, 0.0, endpoint);
+    if (summary.unionCount > 0u) {
+      uint localExtraSamples = 0u;
+      if (remainingExtraSamples > 0u && remainingUnionLength > 0.0) {
+        localExtraSamples = summary.unionLength >= remainingUnionLength - 1.0e-4
+          ? remainingExtraSamples
+          : min(remainingExtraSamples,
+                uint(floor(float(remainingExtraSamples)
+                    * summary.unionLength / remainingUnionLength)));
+      }
+      remainingExtraSamples -= localExtraSamples;
+      remainingUnionLength = max(remainingUnionLength - summary.unionLength, 0.0);
+      for (uint allocation = 0u; allocation < localExtraSamples; ++allocation) {
+        uint widestIndex = 0u;
+        float widestStep = (intervalEnds[0] - intervalStarts[0])
+          / float(unionSampleCounts[0]);
+        for (uint unionIndex = 1u; unionIndex < summary.unionCount; ++unionIndex) {
+          float step = (intervalEnds[unionIndex] - intervalStarts[unionIndex])
+            / float(unionSampleCounts[unionIndex]);
+          if (step > widestStep) {
+            widestIndex = unionIndex;
+            widestStep = step;
+          }
+        }
+        ++unionSampleCounts[widestIndex];
+      }
+
+      for (uint unionIndex = 0u; unionIndex < summary.unionCount; ++unionIndex) {
+        float unionLength = intervalEnds[unionIndex] - intervalStarts[unionIndex];
+        float stepLength = unionLength / float(unionSampleCounts[unionIndex]);
+        for (uint sampleIndex = 0u; sampleIndex < unionSampleCounts[unionIndex]; ++sampleIndex) {
+          float sampleDistance = intervalStarts[unionIndex]
+            + (float(sampleIndex) + 0.5) * stepLength;
+          float3 sampleRelative = cameraRelative + rayDirectionWorld * sampleDistance;
+          float viewTransmittance = exp(-extinction * sampleDistance);
+          for (uint candidateIndex = 0u; candidateIndex < summary.sourceCount; ++candidateIndex) {
+            if (sampleDistance < sourceStarts[candidateIndex]
+                || sampleDistance > sourceEnds[candidateIndex]) continue;
+            GodRayLocalBatchSource source = batch.sources[sourceIndices[candidateIndex]];
+            float3 toSource = source.sourcePositionAndRadius.xyz - sampleRelative;
+            float sourceDistance = length(toSource);
+            if (!(sourceDistance > 1.0e-4) || !isfinite(sourceDistance)
+                || sourceDistance >= source.sourcePositionAndRadius.w) continue;
+            float normalizedRange = sourceDistance / source.sourcePositionAndRadius.w;
+            float rangeWeight = pow(max(1.0 - normalizedRange * normalizedRange, 0.0), 2.0);
+            float pointAttenuation = rangeWeight / (1.0 + sourceDistance * sourceDistance);
+
+            if (remainingError > 0.0 && source.sourceColorAndIntensity.w >= 0.0) {
+              float3 sourceRgb = godRayLocalFiniteNonnegative(source.sourceColorAndIntensity.rgb);
+              float peak = max(sourceRgb.x, max(sourceRgb.y, sourceRgb.z));
+              float sourceDepth = extinction * sourceDistance;
+              // 1/(1+x+x*x/2) bounds exp(-x) for nonnegative x.
+              // 0.08 rounds the isotropic phase up from 1/(4*pi).
+              float upper = 0.08 * peak * source.sourceColorAndIntensity.w
+                * scatteringCoefficient * uniforms.medium.w * pointAttenuation
+                * viewTransmittance * stepLength
+                / (1.0 + sourceDepth * (1.0 + 0.5 * sourceDepth));
+              upper = upper * 1.0001 + 1.0e-9;
+              if (isfinite(upper) && upper > 0.0 && upper <= remainingError) {
+                remainingError -= upper;
+                continue;
+              }
+            }
+            float visibility = godRayLocalVoxelVisibility(
+              sampleRelative, source.sourcePositionAndRadius.xyz,
+              (source.generationAndEmitter & 0x8000000000000000ul) != 0ul, voxel, uniforms,
+              occupancy0, occupancy1, occupancy2,
+              optical0, optical1, optical2,
+              metadata0, metadata1, metadata2);
+            if (visibility <= 0.0) continue;
+            float3 lightToEye = toSource / sourceDistance;
+            float cosineTheta = clamp(dot(lightToEye, rayDirectionWorld), -1.0, 1.0);
+            float phaseDenominator = max(1.0 + anisotropy * anisotropy
+              - 2.0 * anisotropy * cosineTheta, 1.0e-3);
+            float phase = (1.0 - anisotropy * anisotropy)
+              / (12.5663706144 * pow(phaseDenominator, 1.5));
+            float sourcePathTransmittance = exp(-extinction * sourceDistance);
+            radiance += godRayLocalFiniteNonnegative(source.sourceColorAndIntensity.rgb)
+              * (source.sourceColorAndIntensity.w * scatteringCoefficient * uniforms.medium.w * phase
+                 * pointAttenuation * visibility * viewTransmittance
+                 * sourcePathTransmittance * stepLength);
+          }
+        }
+      }
+    }
+    segmentStart = segmentEnd;
+  }
+  if (segmentStart >= integrationEnd) completedTraversal = true;
+  if (!completedTraversal) return float4(0.0, 0.0, 0.0, endpoint);
+  return float4(godRayLocalFiniteNonnegative(radiance), endpoint);
+}
+
+fragment float4 metallum_god_ray_local_integrate_fs(
+  HdrVertexOut in [[stage_in]],
+  depth2d<float> sceneDepth [[texture(0)]],
+  texture2d<uint, access::read> reducedDepth [[texture(1)]],
+  constant GodRayLocalPrototypeUniforms& uniforms [[buffer(0)]],
+  constant GodRayLocalVoxelParams& voxel [[buffer(16)]],
+  device const uint* occupancy0 [[buffer(17)]],
+  device const uint* occupancy1 [[buffer(18)]],
+  device const uint* occupancy2 [[buffer(19)]],
+  device const uint* optical0 [[buffer(20)]],
+  device const uint* optical1 [[buffer(21)]],
+  device const uint* optical2 [[buffer(22)]],
+  device const uint4* metadata0 [[buffer(23)]],
+  device const uint4* metadata1 [[buffer(24)]],
+  device const uint4* metadata2 [[buffer(25)]]
+) {
+  return godRayLocalIntegrateSample(
+    uint2(in.position.xy), false, sceneDepth, reducedDepth, uniforms, voxel,
+    occupancy0, occupancy1, occupancy2, optical0, optical1, optical2,
+    metadata0, metadata1, metadata2);
+}
+
+fragment float4 metallum_god_ray_local_edge_integrate_fs(
+  HdrVertexOut in [[stage_in]],
+  depth2d<float> sceneDepth [[texture(0)]],
+  texture2d<uint, access::read> reducedDepth [[texture(1)]],
+  constant GodRayLocalPrototypeUniforms& uniforms [[buffer(0)]],
+  constant GodRayLocalVoxelParams& voxel [[buffer(16)]],
+  device const uint* occupancy0 [[buffer(17)]],
+  device const uint* occupancy1 [[buffer(18)]],
+  device const uint* occupancy2 [[buffer(19)]],
+  device const uint* optical0 [[buffer(20)]],
+  device const uint* optical1 [[buffer(21)]],
+  device const uint* optical2 [[buffer(22)]],
+  device const uint4* metadata0 [[buffer(23)]],
+  device const uint4* metadata1 [[buffer(24)]],
+  device const uint4* metadata2 [[buffer(25)]]
+) {
+  return godRayLocalIntegrateSample(
+    uint2(in.position.xy), true, sceneDepth, reducedDepth, uniforms, voxel,
+    occupancy0, occupancy1, occupancy2, optical0, optical1, optical2,
+    metadata0, metadata1, metadata2);
+}
+
+fragment float4 metallum_god_ray_local_multi_integrate_fs(
+  HdrVertexOut in [[stage_in]],
+  depth2d<float> sceneDepth [[texture(0)]],
+  texture2d<uint, access::read> reducedDepth [[texture(1)]],
+  constant GodRayLocalPrototypeUniforms& uniforms [[buffer(0)]],
+  constant GodRayLocalVoxelParams& voxel [[buffer(16)]],
+  device const uint* occupancy0 [[buffer(17)]],
+  device const uint* occupancy1 [[buffer(18)]],
+  device const uint* occupancy2 [[buffer(19)]],
+  device const uint* optical0 [[buffer(20)]],
+  device const uint* optical1 [[buffer(21)]],
+  device const uint* optical2 [[buffer(22)]],
+  device const uint4* metadata0 [[buffer(23)]],
+  device const uint4* metadata1 [[buffer(24)]],
+  device const uint4* metadata2 [[buffer(25)]],
+  device const GodRayLocalBatchParams& batch [[buffer(26)]]
+) {
+  return godRayLocalIntegrateBatchSample(
+    uint2(in.position.xy), false, sceneDepth, reducedDepth, uniforms, batch, voxel,
+    occupancy0, occupancy1, occupancy2, optical0, optical1, optical2,
+    metadata0, metadata1, metadata2);
+}
+
+fragment float4 metallum_god_ray_local_multi_edge_integrate_fs(
+  HdrVertexOut in [[stage_in]],
+  depth2d<float> sceneDepth [[texture(0)]],
+  texture2d<uint, access::read> reducedDepth [[texture(1)]],
+  constant GodRayLocalPrototypeUniforms& uniforms [[buffer(0)]],
+  constant GodRayLocalVoxelParams& voxel [[buffer(16)]],
+  device const uint* occupancy0 [[buffer(17)]],
+  device const uint* occupancy1 [[buffer(18)]],
+  device const uint* occupancy2 [[buffer(19)]],
+  device const uint* optical0 [[buffer(20)]],
+  device const uint* optical1 [[buffer(21)]],
+  device const uint* optical2 [[buffer(22)]],
+  device const uint4* metadata0 [[buffer(23)]],
+  device const uint4* metadata1 [[buffer(24)]],
+  device const uint4* metadata2 [[buffer(25)]],
+  device const GodRayLocalBatchParams& batch [[buffer(26)]]
+) {
+  return godRayLocalIntegrateBatchSample(
+    uint2(in.position.xy), true, sceneDepth, reducedDepth, uniforms, batch, voxel,
+    occupancy0, occupancy1, occupancy2, optical0, optical1, optical2,
+    metadata0, metadata1, metadata2);
+}
+
+static inline bool godRayLocalPreferFarSideCandidate(
+  float nearEndpoint,
+  float farEndpoint,
+  float fullResolutionEndpoint
+) {
+  return isfinite(nearEndpoint) && isfinite(farEndpoint) && isfinite(fullResolutionEndpoint)
+    && abs(farEndpoint - fullResolutionEndpoint) < abs(nearEndpoint - fullResolutionEndpoint);
+}
+
+struct GodRayLocalFilteredRadiance {
+  float4 nearRadiance [[color(0)]];
+  float4 farRadiance [[color(1)]];
+};
+
+static inline void godRayLocalAccumulateRadianceNeighbor(
+  float4 nearSample,
+  float4 farSample,
+  float2 sampleDepth,
+  float receiverDepth,
+  float receiverEndpoint,
+  float spatialWeight,
+  thread float4& sum
+) {
+  // A valid filtered layer must still end at or before its center texel's
+  // surface. The full-resolution composite uses that same depth witness.
+  if (sampleDepth.y < receiverDepth) return;
+  float4 sample = nearSample;
+  if (farSample.a > 0.0 && sampleDepth.x >= receiverDepth
+      && godRayLocalPreferFarSideCandidate(nearSample.a, farSample.a, receiverEndpoint)) {
+    sample = farSample;
+  }
+  float depthRange = max(1.5, receiverEndpoint * 0.08);
+  float weight = spatialWeight * saturate(1.0 - abs(sample.a - receiverEndpoint) / depthRange);
+  sum += float4(sample.rgb * weight, weight);
+}
+
+fragment GodRayLocalFilteredRadiance metallum_god_ray_local_filter_fs(
+  HdrVertexOut in [[stage_in]],
+  texture2d<float> nearRadiance [[texture(0)]],
+  texture2d<float> farRadiance [[texture(1)]],
+  texture2d<uint, access::read> reducedDepth [[texture(2)]]
+) {
+  int2 limit = int2(nearRadiance.get_width(), nearRadiance.get_height()) - 1;
+  int2 center = clamp(int2(in.position.xy), int2(0), limit);
+  float4 nearCenter = nearRadiance.read(uint2(center));
+  float4 farCenter = farRadiance.read(uint2(center));
+  if (!(nearCenter.a > 0.0)) return {float4(0.0), float4(0.0)};
+
+  uint4 centerWitness = reducedDepth.read(uint2(center));
+  // A verified surface uses center-ray reconstruction at full resolution.
+  if (godRayLocalDepthHasPlane(centerWitness)) return {nearCenter, float4(0.0)};
+  float2 centerDepth = as_type<float2>(centerWitness.xy);
+  float4 nearSum = float4(nearCenter.rgb, 1.0) * 4.0;
+  float4 farSum = float4(farCenter.rgb, 1.0) * 4.0;
+  for (int y = -1; y <= 1; ++y) {
+    for (int x = -1; x <= 1; ++x) {
+      if (x == 0 && y == 0) continue;
+      uint2 tap = uint2(clamp(center + int2(x, y), int2(0), limit));
+      float4 nearSample = nearRadiance.read(tap);
+      if (!(nearSample.a > 0.0)) continue;
+      uint4 witness = reducedDepth.read(tap);
+      bool planar = godRayLocalDepthHasPlane(witness);
+      float4 farSample = planar ? float4(0.0) : farRadiance.read(tap);
+      float2 sampleDepth = planar ? float2(0.0, as_type<float>(witness.x)) : as_type<float2>(witness.xy);
+      float spatialWeight = x == 0 || y == 0 ? 2.0 : 1.0;
+      godRayLocalAccumulateRadianceNeighbor(
+        nearSample, farSample, sampleDepth, centerDepth.y, nearCenter.a, spatialWeight, nearSum
+      );
+      if (farCenter.a > 0.0) {
+        godRayLocalAccumulateRadianceNeighbor(
+          nearSample, farSample, sampleDepth, centerDepth.x, farCenter.a, spatialWeight, farSum
+        );
+      }
+    }
+  }
+  return {
+    float4(godRayLocalFiniteNonnegative(nearSum.rgb / nearSum.a), nearCenter.a),
+    farCenter.a > 0.0
+      ? float4(godRayLocalFiniteNonnegative(farSum.rgb / farSum.a), farCenter.a)
+      : float4(0.0)
+  };
+}
+
+fragment float4 metallum_god_ray_local_composite_fs(
+  HdrVertexOut in [[stage_in]],
+  texture2d<float> lowResolutionRadiance [[texture(0)]],
+  depth2d<float> worldDepth [[texture(1)]],
+  depth2d<float> foregroundDepth [[texture(2)]],
+  texture2d<float> farSideRadiance [[texture(3)]],
+  texture2d<uint, access::read> reducedDepth [[texture(4)]],
+  constant GodRayLocalPrototypeUniforms& uniforms [[buffer(0)]]
+) {
+  uint2 sourceSize = max(uniforms.sourceAndTargetSize.xy, uint2(1u));
+  uint2 lowSize = max(uniforms.sourceAndTargetSize.zw, uint2(1u));
+  // Convert this world/depth-only pass from fullscreen NDC UVs to Metal's top-origin texture rows.
+  // It never samples the seeded SDR GUI or changes final presentation/UI orientation.
+  float2 uv = float2(in.uv.x, 1.0 - in.uv.y);
+  uint2 depthCoord = min(uint2(uv * float2(sourceSize)), sourceSize - 1u);
+  float rawDepth = worldDepth.read(depthCoord);
+  float rawForegroundDepth = foregroundDepth.read(depthCoord);
+  if (godRayLocalForegroundOccludes(rawDepth, rawForegroundDepth)) return float4(0.0);
+  float3 cameraOriginView;
+  if (!godRayLocalCameraOriginView(uniforms, cameraOriginView)) return float4(0.0);
+  float endpoint;
+  if (!godRayLocalEndpoint(rawDepth, (float2(depthCoord) + 0.5) / float2(sourceSize),
+                           cameraOriginView, uniforms, endpoint)) return float4(0.0);
+  float2 lowPosition = uv * float2(lowSize) - 0.5;
+  int2 lowBase = int2(floor(lowPosition));
+  float2 fraction = fract(lowPosition);
+  float depthRange = max(0.75, endpoint * 0.02);
+  bool opaqueDepth = rawDepth > 1.0e-7;
+  float2 footprint = float2(sourceSize) / float2(lowSize);
+  // Invert the reduction's floor partitions with a half-unit bias. The
+  // owner supplies the current pixel's verified surface, even near a crease.
+  uint2 owningTile = min(uint2(((float2(depthCoord) + 1.0) * float2(lowSize) - 0.5)
+                              / float2(sourceSize)), lowSize - 1u);
+  float4 owningSample = opaqueDepth ? lowResolutionRadiance.read(owningTile) : float4(0.0);
+  uint4 owningWitness = owningSample.a > 0.0 ? reducedDepth.read(owningTile) : uint4(0u);
+  bool planarOwner = godRayLocalDepthHasPlane(owningWitness);
+  float2 owningSlope = as_type<float2>(owningWitness.yz);
+  float3 weightedRadiance = float3(0.0);
+  float weightSum = 0.0;
+  for (uint y = 0u; y < 2u; ++y) {
+    for (uint x = 0u; x < 2u; ++x) {
+      uint2 tap = uint2(clamp(lowBase + int2(x, y), int2(0), int2(lowSize) - 1));
+      bool owningTap = opaqueDepth && all(tap == owningTile);
+      float4 sample = owningTap ? owningSample : lowResolutionRadiance.read(tap);
+      if (!(sample.a > 0.0)) continue; // Positive alpha marks a populated depth interval.
+      bool allowFar = true;
+      bool samePlane = false;
+      if (opaqueDepth) {
+        uint4 witness = owningTap ? owningWitness : reducedDepth.read(tap);
+        if (godRayLocalDepthHasPlane(witness)) {
+          allowFar = false;
+          float centerDepth = as_type<float>(witness.x);
+          float2 slope = as_type<float2>(witness.yz);
+          float2 offset = float2(depthCoord) - float2(godRayLocalDepthPlaneCenter(witness));
+          float predicted = centerDepth + dot(slope, offset);
+          float slopeError = dot(abs(owningSlope - slope), footprint);
+          float allowedError = godRayLocalDepthPlaneTolerance(predicted, rawDepth);
+          samePlane = planarOwner && abs(predicted - rawDepth) + slopeError <= allowedError;
+          // Interpolate first-surface rays on one plane. At a discontinuity
+          // the center ray must still end at or before this pixel's surface.
+          if (!samePlane && centerDepth < rawDepth) continue;
+        } else {
+          float2 tileDepth = as_type<float2>(witness.xy);
+          if (tileDepth.y < rawDepth) continue;
+          allowFar = tileDepth.x >= rawDepth;
+        }
+      }
+      // A mixed owning footprint can contain a foreground edge and a sloped
+      // background. Reconstruct the integral up to this pixel's endpoint from
+      // the two endpoint witnesses instead of spreading the short foreground
+      // ray over the entire background side of the tile. At either witness the
+      // result is exact; between them this is an approximation of the integral.
+      // Keep other tiles on the conservative depth test below so a neighboring
+      // background ray cannot be pulled across an opaque silhouette.
+      bool reconstructedOwner = false;
+      if (owningTap && !planarOwner) {
+        float4 farSample = farSideRadiance.read(tap);
+        float interval = farSample.a - sample.a;
+        if (sample.a > 0.0 && interval > 1.0e-4
+            && endpoint >= sample.a && endpoint <= farSample.a) {
+          float portion = saturate((endpoint - sample.a) / interval);
+          sample = float4(mix(sample.rgb, farSample.rgb, portion), endpoint);
+          reconstructedOwner = true;
+        }
+      }
+      if (allowFar && !reconstructedOwner) {
+        float4 farSample = farSideRadiance.read(tap);
+        if (farSample.a > 0.0 && godRayLocalPreferFarSideCandidate(sample.a, farSample.a, endpoint)) {
+          sample = farSample;
+        }
+      }
+      float2 axisWeight = mix(1.0 - fraction, fraction, float2(float(x), float(y)));
+      float depthWeight = samePlane ? 1.0 : exp(-abs(sample.a - endpoint) / depthRange);
+      float weight = axisWeight.x * axisWeight.y * depthWeight;
+      weightedRadiance += sample.rgb * weight;
+      weightSum += weight;
+    }
+  }
+  float3 result = weightSum > 0.0 ? weightedRadiance / weightSum : float3(0.0);
+  return float4(godRayLocalFiniteNonnegative(result), 0.0);
+}
+
+struct GodRayTemporalReactiveParams {
+  uint4 activeAndPreviousExtent; // current render extent, previous render extent
+  uint4 physicalExtentAndFlags;  // history extent, previous valid, current valid/force-reactive flags
+  float4 jitterCurrentPrevious;
+};
+
+struct GodRayTemporalReactiveOutput {
+  float reactive [[color(0)]];
+  float currentOnly [[color(1)]];
+};
+
+static inline float godRayTemporalReprojectPreviousMask(
+  uint2 pixel,
+  texture2d<float, access::read> motionTexture,
+  texture2d<float, access::read> previousRayMask,
+  constant GodRayTemporalReactiveParams& params
+) {
+  uint2 activeSize = max(params.activeAndPreviousExtent.xy, uint2(1u));
+  uint2 previousActiveSize = max(params.activeAndPreviousExtent.zw, uint2(1u));
+  uint2 physicalSize = max(params.physicalExtentAndFlags.xy, uint2(1u));
+  if (params.physicalExtentAndFlags.z == 0u || any(pixel >= activeSize)) return 0.0;
+  float2 motion = motionTexture.read(pixel).xy;
+  if (!all(isfinite(motion))) return 0.0;
+  // Motion is previous-minus-current in unjittered render pixels. Map its
+  // displacement through the previous/current DRS ratio, then restore the
+  // two raster jitter offsets before looking up the previous mask.
+  float2 previousPosition = ((float2(pixel) + 0.5 + motion + params.jitterCurrentPrevious.xy)
+      / float2(activeSize)) * float2(previousActiveSize)
+      - params.jitterCurrentPrevious.zw - 0.5;
+  if (any(previousPosition < -1.0)
+      || previousPosition.x >= float(previousActiveSize.x)
+      || previousPosition.y >= float(previousActiveSize.y)) return 0.0;
+  // A fractional reprojection can sample four prior history pixels. Treat the
+  // union as reactive so a disappearing shaft cannot leave a subpixel fringe.
+  int2 base = int2(floor(previousPosition));
+  int2 last = int2(min(previousActiveSize, physicalSize)) - 1;
+  float result = 0.0;
+  for (int y = 0; y < 2; ++y) {
+    for (int x = 0; x < 2; ++x) {
+      uint2 tap = uint2(clamp(base + int2(x, y), int2(0), last));
+      result = max(result, previousRayMask.read(tap).x);
+    }
+  }
+  return result;
+}
+
+static inline float godRayTemporalCurrentMask(
+  uint2 pixel,
+  texture2d<float, access::read> currentNearRadiance,
+  texture2d<float, access::read> currentFarRadiance,
+  depth2d<float> worldDepth,
+  depth2d<float> foregroundDepth,
+  constant GodRayTemporalReactiveParams& params
+) {
+  uint2 activeSize = max(params.activeAndPreviousExtent.xy, uint2(1u));
+  if (any(pixel >= activeSize)) return 0.0;
+  float world = worldDepth.read(pixel);
+  float foreground = foregroundDepth.read(pixel);
+  if (godRayLocalForegroundOccludes(world, foreground)) return 0.0;
+  uint2 lowSize = uint2(currentNearRadiance.get_width(), currentNearRadiance.get_height());
+  float2 lowPosition = (float2(pixel) + 0.5) / float2(activeSize) * float2(lowSize) - 0.5;
+  int2 lowBase = int2(floor(lowPosition));
+  for (uint y = 0u; y < 2u; ++y) {
+    for (uint x = 0u; x < 2u; ++x) {
+      uint2 tap = uint2(clamp(lowBase + int2(x, y), int2(0), int2(lowSize) - 1));
+      float4 nearRay = currentNearRadiance.read(tap);
+      float4 farRay = currentFarRadiance.read(tap);
+      bool nearVisible = all(isfinite(nearRay)) && nearRay.a > 0.0
+          && max(nearRay.r, max(nearRay.g, nearRay.b)) > 0.0;
+      bool farVisible = all(isfinite(farRay)) && farRay.a > 0.0
+          && max(farRay.r, max(farRay.g, farRay.b)) > 0.0;
+      if (nearVisible || farVisible) return 1.0;
+    }
+  }
+  return 0.0;
+}
+
+fragment GodRayTemporalReactiveOutput metallum_god_ray_local_temporal_reactive_current_fs(
+  HdrVertexOut in [[stage_in]],
+  texture2d<float, access::read> motionTexture [[texture(0)]],
+  texture2d<float, access::read> previousRayMask [[texture(1)]],
+  texture2d<float, access::read> currentNearRadiance [[texture(2)]],
+  texture2d<float, access::read> currentFarRadiance [[texture(3)]],
+  depth2d<float> worldDepth [[texture(4)]],
+  depth2d<float> foregroundDepth [[texture(5)]],
+  constant GodRayTemporalReactiveParams& params [[buffer(1)]]
+) {
+  uint2 pixel = uint2(in.position.xy);
+  uint2 activeSize = max(params.activeAndPreviousExtent.xy, uint2(1u));
+  float currentMask = godRayTemporalCurrentMask(
+      pixel, currentNearRadiance, currentFarRadiance, worldDepth, foregroundDepth, params);
+  float previousMask = godRayTemporalReprojectPreviousMask(pixel, motionTexture, previousRayMask, params);
+  bool forceReactive = (params.physicalExtentAndFlags.w & 2u) != 0u;
+  GodRayTemporalReactiveOutput output;
+  output.reactive = max(max(currentMask, previousMask), forceReactive && all(pixel < activeSize) ? 1.0 : 0.0);
+  output.currentOnly = currentMask;
+  return output;
+}
+
+fragment GodRayTemporalReactiveOutput metallum_god_ray_local_temporal_reactive_history_fs(
+  HdrVertexOut in [[stage_in]],
+  texture2d<float, access::read> motionTexture [[texture(0)]],
+  texture2d<float, access::read> previousRayMask [[texture(1)]],
+  constant GodRayTemporalReactiveParams& params [[buffer(1)]]
+) {
+  uint2 pixel = uint2(in.position.xy);
+  uint2 activeSize = max(params.activeAndPreviousExtent.xy, uint2(1u));
+  float previousMask = godRayTemporalReprojectPreviousMask(pixel, motionTexture, previousRayMask, params);
+  bool forceReactive = (params.physicalExtentAndFlags.w & 2u) != 0u;
+  GodRayTemporalReactiveOutput output;
+  output.reactive = max(previousMask, forceReactive && all(pixel < activeSize) ? 1.0 : 0.0);
+  output.currentOnly = 0.0;
+  return output;
+}
+
+// The copied area is in top-left pixel coordinates. Per-instance endpoints are
+// projected with the same jitter and reversed depth used to draw terrain.
+struct HeatPlume {
+  float4 bottom;
+  float4 top;
+  float4 phaseSeedAmplitudeOpacity;
+};
+struct HeatPacket {
+  float4 rectangle;
+  HeatPlume plumes[128];
+};
+struct HeatVertex {
+  float4 position [[position]];
+  float2 local;
+  float4 parameters [[flat]];
+};
+
+vertex HeatVertex metallum_heat_haze_vs(uint id [[vertex_id]], uint instance [[instance_id]],
+                                      constant HeatPacket& packet [[buffer(0)]]) {
+  constexpr float2 corners[] = {
+    float2(-1,0), float2(1,0), float2(-1,1),
+    float2(-1,1), float2(1,0), float2(1,1)
+  };
+  float2 local = corners[id];
+  HeatPlume plume = packet.plumes[instance];
+  float4 p = mix(plume.bottom, plume.top, local.y);
+  HeatVertex out;
+  out.position = float4(p.x + local.x * p.w, -p.y, p.z, 1.0f);
+  out.local = local;
+  out.parameters = plume.phaseSeedAmplitudeOpacity;
+  return out;
+}
+
+fragment float4 metallum_heat_haze_fs(HeatVertex in [[stage_in]],
+                                      constant HeatPacket& packet [[buffer(0)]],
+                                      texture2d<float> scene [[texture(0)]],
+                                      depth2d<float> depth [[texture(1)]]) {
+  float2 pixel = in.position.xy;
+  float z = depth.read(uint2(pixel));
+  // Fade at the contact with the emitting block and hard-reject foreground.
+  float clearance = in.position.z - z;
+  if (!(clearance > 0.0f)) discard_fragment();
+  float2 q = in.local;
+  float height = smoothstep(0.0f, 0.22f, q.y) * (1.0f - smoothstep(0.45f, 1.0f, q.y));
+  float side = 1.0f - smoothstep(0.12f, 1.0f, abs(q.x));
+  float opacity = height * side * in.parameters.w * smoothstep(0.0f, 0.08f * in.position.z, clearance);
+  if (opacity < 0.002f) discard_fragment();
+
+  // Different integer phase rates loop seamlessly over 64 s. Rising eddies
+  // displace background detail mostly sideways without tinting the scene.
+  float t = in.parameters.x * 6.2831853f;
+  float seed = in.parameters.y * 6.2831853f;
+  float curl = sin(6.3f * q.y + 2.8f * q.x - 21.0f * t + seed);
+  float2 bend = float2(
+      0.64f * sin(14.0f * q.y + 4.0f * q.x - 46.0f * t + 2.3f * curl + seed)
+    + 0.36f * sin(23.0f * q.y - 7.0f * q.x - 77.0f * t - 1.6f * curl),
+      0.32f * sin(10.0f * q.x + 9.0f * q.y - 33.0f * t + 1.7f * curl + seed));
+  float2 sampleAt = clamp(pixel + bend * in.parameters.z, packet.rectangle.xy + 0.5f,
+                         packet.rectangle.zw - 0.5f);
+  // Check the entire bilinear footprint. A displaced tap must never pull
+  // foreground silhouettes into the heat behind them.
+  uint2 a = uint2(sampleAt - 0.5f);
+  uint2 b = min(a + 1u, uint2(packet.rectangle.zw) - 1u);
+  float nearest = max(max(depth.read(a), depth.read(b)),
+                      max(depth.read(uint2(a.x,b.y)), depth.read(uint2(b.x,a.y))));
+  if (nearest >= in.position.z) discard_fragment();
+  constexpr sampler linearPixel(coord::pixel, address::clamp_to_edge, filter::linear);
+  return float4(scene.sample(linearPixel, sampleAt - packet.rectangle.xy).rgb, opacity);
 }

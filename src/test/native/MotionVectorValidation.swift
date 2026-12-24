@@ -24,6 +24,7 @@ private struct ReprojectionInput {
     var pixelCoord: SIMD2<Float>
     var depth: Float
     var reserved: UInt32 = 0
+    var expectedPreviousPixel: SIMD2<Float> = .zero
 }
 
 private struct MetallumTemporalDiagnosticUniforms {
@@ -38,7 +39,7 @@ private struct MetallumTemporalDiagnosticUniforms {
     var renderExtent: SIMD2<Float>
     var jitter: SIMD2<Float>
     var previousJitter: SIMD2<Float>
-    var reserved_padding: SIMD2<Float> = .zero
+    var previousRenderExtent: SIMD2<Float>
     var resetMask: UInt32
     var previousDepthValid: UInt32
     var reserved0: UInt32 = 0
@@ -207,7 +208,7 @@ private func ndc(_ projection: simd_float4x4, _ point: SIMD4<Float>) -> SIMD3<Fl
 private func pixelCoordinate(_ ndc: SIMD3<Float>, extent: SIMD2<Float>) -> SIMD2<Float> {
     SIMD2<Float>(
         (ndc.x * 0.5 + 0.5) * extent.x,
-        (1.0 - ndc.y) * 0.5 * extent.y
+        (1.0 + ndc.y) * 0.5 * extent.y
     )
 }
 
@@ -218,7 +219,7 @@ private func expectedMotionPixels(
 ) -> SIMD2<Float> {
     SIMD2<Float>(
         (previousUnjitteredNdc.x - currentUnjitteredNdc.x) * 0.5 * extent.x,
-        -(previousUnjitteredNdc.y - currentUnjitteredNdc.y) * 0.5 * extent.y
+        (previousUnjitteredNdc.y - currentUnjitteredNdc.y) * 0.5 * extent.y
     )
 }
 
@@ -303,7 +304,7 @@ private func validateCameraBobJitterReprojection(
         renderExtent: extent,
         jitter: jitter,
         previousJitter: previousJitter,
-        reserved_padding: .zero,
+        previousRenderExtent: extent,
         resetMask: 0,
         previousDepthValid: 0
     )
@@ -354,6 +355,50 @@ private func validateCameraBobJitterReprojection(
     let wrongOrderDepthSpread = (wrongOrderResiduals.max() ?? 0.0) - (wrongOrderResiduals.min() ?? 0.0)
     try require(wrongOrderMaximumResidual > 0.05 && wrongOrderDepthSpread > 0.04,
                 "camera-bob wrong-order guard is not depth-sensitive: max=\(wrongOrderMaximumResidual), spread=\(wrongOrderDepthSpread)")
+}
+
+// Independent oracle: project the same world point directly with each actual
+// jittered projection, then apply the geometry clip-Y flip and Metal viewport.
+private func validatePreviousDepthLookup(
+    device: MTLDevice, queue: MTLCommandQueue, pipeline: MTLComputePipelineState
+) throws {
+    let extent = SIMD2<Float>(1512, 949)
+    let projection = perspectiveProjection(verticalFovRadians: 70 * .pi / 180,
+        aspect: extent.x / extent.y, near: 0.05, far: 1024)
+    let identity = matrix_identity_float4x4
+    let points: [SIMD4<Float>] = [SIMD4(0.2, -0.3, -3, 1), SIMD4(-1, 1, -10, 1),
+                                   SIMD4(0.3, 0.9, -5, 1)]
+    func halton(_ index: Int, _ base: Int) -> Float {
+        var i = index, factor: Float = 1, value: Float = 0
+        while i > 0 { factor /= Float(base); value += factor * Float(i % base); i /= base }
+        return value - 0.5
+    }
+    for phase in 1...32 {
+        let previousPhase = phase == 1 ? 32 : phase - 1
+        let jitter = SIMD2<Float>(halton(phase, 2), halton(phase, 3))
+        let previousJitter = SIMD2<Float>(halton(previousPhase, 2), halton(previousPhase, 3))
+        let current = jitterBeforeBobbing(projection, jitter: jitter, extent: extent)
+        let previous = jitterBeforeBobbing(projection, jitter: previousJitter, extent: extent)
+        let inputs = points.map { point in
+            let currentNdc = ndc(current, point)
+            return ReprojectionInput(pixelCoord: pixelCoordinate(currentNdc, extent: extent),
+                depth: currentNdc.z, expectedPreviousPixel: pixelCoordinate(ndc(previous, point), extent: extent))
+        }
+        let uniforms = MetallumTemporalDiagnosticUniforms(
+            currentView: identity, currentProjection: current, inverseCurrentView: identity,
+            inverseCurrentProjection: current.inverse, previousView: identity, previousProjection: projection,
+            inversePreviousJitteredProjection: previous.inverse, cameraDelta: .zero,
+            renderExtent: extent, jitter: jitter, previousJitter: previousJitter,
+            previousRenderExtent: extent, resetMask: 0, previousDepthValid: 1
+        )
+        let outputs = try dispatchReprojection(device: device, queue: queue, pipeline: pipeline,
+                                               inputs: inputs, uniforms: uniforms)
+        for (index, output) in outputs.enumerated() {
+            try validate(output, expected: .zero, reactive: 0, name: "Halton \(phase) point \(index)")
+            try require(output.reserved.isFinite && output.reserved < 0.01,
+                        "Previous depth lookup differs by \(output.reserved) pixels at phase \(phase) point \(index)")
+        }
+    }
 }
 
 @main
@@ -436,7 +481,7 @@ private enum MotionVectorValidationMain {
                 renderExtent: SIMD2<Float>(1280, 720),
                 jitter: .zero,
                 previousJitter: .zero,
-                reserved_padding: .zero,
+                previousRenderExtent: SIMD2<Float>(1280, 720),
                 resetMask: 0,
                 previousDepthValid: 0
             )
@@ -452,7 +497,8 @@ private enum MotionVectorValidationMain {
                 device: device, queue: queue, pipeline: reprojPipeline
             )
 
-            print("GPU motion-vector validation passed (11 scalar cases + camera-bob depth grid)")
+            try validatePreviousDepthLookup(device: device, queue: queue, pipeline: reprojPipeline)
+            print("GPU motion-vector validation passed (scalar, camera bob, 32 Halton depth lookups)")
         } catch {
             fputs("GPU motion-vector validation FAILED: \(error)\n", stderr)
             exit(EXIT_FAILURE)

@@ -68,8 +68,9 @@ POSITION_PAYLOAD_MASK = 0x3FFF_FFFF
 POSITION_SPARE_MASK = 0xC000_0000
 POSITION_FACE_MASK = 0x7
 POSITION_G5_BIT = 0x8
+POSITION_CROSS_PLANT = 0x7
 VALID_POSITION_CARRIER_CODES = frozenset(
-    {0, *range(1, 7), *(POSITION_G5_BIT | face for face in range(1, 7))}
+    {0, *range(1, 7), POSITION_CROSS_PLANT, 8, 15, *(POSITION_G5_BIT | face for face in range(1, 7))}
 )
 
 
@@ -387,9 +388,10 @@ def verify_java_sources(root: Path) -> None:
         "src/main/java/com/metallum/client/lighting/shader/"
         "AdvancedDirectLightingShaderPatcher.java",
     )
+    environment_shader = text(root, "src/main/java/com/metallum/client/lighting/shader/EnvironmentLightingGlsl.java")
     require("vec3 diffuse = max(metallumEnvironment.ambientRadiance.rgb, vec3(0.0));"
-            in advanced, "G5 ambient composition anchor disappeared upstream")
-    require("return albedo * diffuse * 0.31830988618;" in advanced,
+            in environment_shader, "G5 ambient composition anchor disappeared upstream")
+    require("return albedo * diffuse * 0.31830988618;" in environment_shader,
             "Advanced receiver-albedo / pi composition site disappeared")
     require("0.31830988618" not in patcher and "INVERSE_PI" not in patcher
             and "receiverAlbedo" not in patcher,
@@ -461,11 +463,11 @@ def verify_java_sources(root: Path) -> None:
                 f"G5/L8 coexistence regression lost token {token}")
     require(re.search(
         r"for\s*\(\s*int\s+code\s*=\s*0\s*;\s*"
-        r"(?:code\s*<=\s*15|code\s*<\s*16)\s*;",
+        r"code\s*<=\s*16\s*;",
         carrier_test,
-    ) is not None, "G5 carrier regression no longer exercises every code 0..15")
+    ) is not None, "G5 carrier regression no longer exercises every code 0..15 and the out-of-range code 16")
 
-    semantic = text(root, "src/main/java/com/metallum/client/hdr/SodiumHdrSemantic.java")
+    semantic = text(root, "src/main/java/com/metallum/client/compat/sodium/SodiumHdrSemantic.java")
     obsolete_carrier_scope = "\n".join((
         patcher, advanced, semantic,
     ))
@@ -554,12 +556,13 @@ def verify_java_sources(root: Path) -> None:
     ):
         require(token in carrier_code_body,
                 f"G5 quad-level position carrier mapping lost token {token}")
+    require("return code >= 9 && code <= 14;" in extract_braced_declaration(
+        semantic, "boolean isStrictAxisCarrier("), "G5 must exclude wind codes 8 and 15")
     write_carrier_body = extract_braced_declaration(
         semantic, "boolean writeCompactPositionCarrier("
     )
     for token in (
-            "int faceCode = carrierCode & POSITION_CARRIER_FACE_MASK;",
-            "boolean validCode = carrierCode == 0",
+            "if (isStrictAxisCarrier(carrierCode))",
             "(carrierCode & ~0x0f) != 0",
             "endPointer - pointer != (long) COMPACT_VERTEX_STRIDE * COMPACT_QUAD_VERTEX_COUNT",
             "(positionHi & POSITION_SPARE_MASK) != 0",
@@ -614,15 +617,17 @@ def verify_java_sources(root: Path) -> None:
                 f"G5 BSP semantic propagation lost fail-closed token {token}")
 
     encoder_hook = text(
-        root, "src/main/java/com/metallum/mixin/sodium/ChunkMeshBufferBuilderHdrMixin.java"
+        root, "src/main/java/com/metallum/client/compat/sodium/mixin/ChunkMeshBufferBuilderHdrMixin.java"
     )
     for token in (
             "@Mixin(ChunkMeshBufferBuilder.class)",
-            "boolean positionCarrier = SodiumHdrSemantic.compactPositionCarrierRequested();",
+            "boolean positionCarrier = SodiumHdrSemantic.compactPositionCarrierRequested()",
+            "|| SodiumHdrSemantic.hasCrossPlant(vertices)",
             "compactPositionCarrierCode(vertices)",
             "long endPointer = encoder.write(",
             "if (positionCarrier",
             "writeCompactPositionCarrier(",
+            "SodiumHdrSemantic.isStrictAxisCarrier(carrierCode)",
             "this.metallum$hasG5Carrier = false;",
             "this.metallum$hasG5Carrier = true;",
     ):
@@ -636,10 +641,10 @@ def verify_java_sources(root: Path) -> None:
             < encoder_hook.index("compactPositionCarrierCode(vertices)")
             and "? SodiumHdrSemantic.compactPositionCarrierCode(vertices) : 0"
             in encoder_hook,
-            "G5 default-off meshing still scans or reads compact position carrier data")
+            "compact position decoding must stay gated by a receiver mode or crossed-plant tag")
     bsp_hook = text(
         root,
-        "src/main/java/com/metallum/mixin/sodium/"
+        "src/main/java/com/metallum/client/compat/sodium/mixin/"
         "InnerPartitionBSPNodeSemanticMixin.java",
     )
     for token in (
@@ -678,10 +683,10 @@ def verify_java_sources(root: Path) -> None:
                 f"G5 BSP hot path reintroduced an allocating callback token {forbidden}")
 
     block_mixin = text(
-        root, "src/main/java/com/metallum/mixin/sodium/BlockRendererHdrMixin.java"
+        root, "src/main/java/com/metallum/client/compat/sodium/mixin/BlockRendererHdrMixin.java"
     )
     fluid_mixin = text(
-        root, "src/main/java/com/metallum/mixin/sodium/DefaultFluidRendererHdrMixin.java"
+        root, "src/main/java/com/metallum/client/compat/sodium/mixin/DefaultFluidRendererHdrMixin.java"
     )
     require("GiReceiverRuntime.isRequested() ? metallum$giAxisFace(quad) : 0"
             in block_mixin
@@ -704,7 +709,7 @@ def verify_java_sources(root: Path) -> None:
         "RenderRegionManagerG5CarrierMixin",
         "UpdatedQuadsListG5CarrierMixin",
     )
-    require(all(f'"com.metallum.mixin.sodium.{name}"' in mixin_gate
+    require(all(f'"com.metallum.client.compat.sodium.mixin.{name}"' in mixin_gate
                 for name in carrier_mixins)
             and "this.compactPositionCarrierCompatible = exactGiCaptureVersions"
             in mixin_gate
@@ -713,12 +718,12 @@ def verify_java_sources(root: Path) -> None:
             and "COMPACT_POSITION_CARRIER_MIXINS.contains(mixinClassName)"
             in mixin_gate,
             "G5 BSP hook lacks exact, requested-only compact-position admission")
-    mixin_config = text(root, "src/main/resources/metallum.mixins.json")
-    require(all(f'"sodium.{name}"' in mixin_config for name in carrier_mixins),
+    mixin_config = text(root, "src/main/resources/metallum.sodium.mixins.json")
+    require(all(f'"{name}"' in mixin_config for name in carrier_mixins),
             "G5 exact Sodium carrier chain is missing from mixin config")
 
     metadata = text(
-        root, "src/main/java/com/metallum/client/sodium/SodiumG5CarrierMetadata.java"
+        root, "src/main/java/com/metallum/client/compat/sodium/SodiumG5CarrierMetadata.java"
     )
     for token in (
             "INFO_SOLID_SHIFT = 8", "INFO_CUTOUT_SHIFT = 15",
@@ -739,7 +744,7 @@ def verify_java_sources(root: Path) -> None:
 
     bsp_workspace = text(
         root,
-        "src/main/java/com/metallum/mixin/sodium/BSPWorkspaceG5CarrierMixin.java",
+        "src/main/java/com/metallum/client/compat/sodium/mixin/BSPWorkspaceG5CarrierMixin.java",
     )
     for token in (
             "method = \"getFinalizedUpdatedQuads\"", "at = @At(\"RETURN\")",
@@ -755,7 +760,7 @@ def verify_java_sources(root: Path) -> None:
 
     updated_quads = text(
         root,
-        "src/main/java/com/metallum/mixin/sodium/UpdatedQuadsListG5CarrierMixin.java",
+        "src/main/java/com/metallum/client/compat/sodium/mixin/UpdatedQuadsListG5CarrierMixin.java",
     )
     require("private boolean metallum$liveHasG5Carrier;" in updated_quads
             and "metallum$setLiveHasG5Carrier(" in updated_quads
@@ -766,12 +771,12 @@ def verify_java_sources(root: Path) -> None:
 
     info_builder = text(
         root,
-        "src/main/java/com/metallum/mixin/sodium/"
+        "src/main/java/com/metallum/client/compat/sodium/mixin/"
         "BuiltSectionInfoBuilderG5CarrierMixin.java",
     )
     info_result = text(
         root,
-        "src/main/java/com/metallum/mixin/sodium/"
+        "src/main/java/com/metallum/client/compat/sodium/mixin/"
         "BuiltSectionInfoG5CarrierMixin.java",
     )
     require("private int metallum$packedG5CarrierMasks;" in info_builder
@@ -782,7 +787,7 @@ def verify_java_sources(root: Path) -> None:
 
     build_buffers = text(
         root,
-        "src/main/java/com/metallum/mixin/sodium/ChunkBuildBuffersG5CarrierMixin.java",
+        "src/main/java/com/metallum/client/compat/sodium/mixin/ChunkBuildBuffersG5CarrierMixin.java",
     )
     for token in (
             "method = \"init\"", "this.metallum$remainingG5Passes =",
@@ -800,7 +805,7 @@ def verify_java_sources(root: Path) -> None:
 
     resident_upload = text(
         root,
-        "src/main/java/com/metallum/mixin/sodium/"
+        "src/main/java/com/metallum/client/compat/sodium/mixin/"
         "RenderRegionManagerG5CarrierMixin.java",
     )
     for token in (
@@ -813,7 +818,7 @@ def verify_java_sources(root: Path) -> None:
 
     chunk_renderer = text(
         root,
-        "src/main/java/com/metallum/mixin/sodium/DefaultChunkRendererShadowMixin.java",
+        "src/main/java/com/metallum/client/compat/sodium/mixin/DefaultChunkRendererShadowMixin.java",
     )
     fill_census = extract_braced_declaration(
         chunk_renderer, "int metallum$captureDrawnG5CarrierSlices("
@@ -834,16 +839,16 @@ def verify_java_sources(root: Path) -> None:
 
     batch_access = text(
         root,
-        "src/main/java/com/metallum/client/sodium/"
+        "src/main/java/com/metallum/client/compat/sodium/"
         "SodiumIndexedIndirectBatchAccess.java",
     )
     batch_state = text(
         root,
-        "src/main/java/com/metallum/mixin/sodium/VKIndirectDrawBatchMixin.java",
+        "src/main/java/com/metallum/client/compat/sodium/mixin/VKIndirectDrawBatchMixin.java",
     )
     batcher = text(
         root,
-        "src/main/java/com/metallum/client/metal/render/"
+        "src/main/java/com/metallum/client/compat/sodium/"
         "SodiumIndexedIndirectBatcher.java",
     )
     for source, tokens, label in (
@@ -866,14 +871,29 @@ def verify_java_sources(root: Path) -> None:
     ):
         for token in tokens:
             require(token in source, f"G5 {label} lost token {token}")
-    require("sectionsWithGeometryIterator(" not in batcher,
+    prepare_start = batcher.find("public static void prepare(")
+    zero_sky_start = batcher.find("private static boolean provenZeroSky(")
+    draw_start = batcher.find("public static boolean drawPrepared(")
+    require(0 <= prepare_start < zero_sky_start < draw_start,
+            "Sodium batch preparation/zero-sky/draw boundaries changed")
+    prepare = batcher[prepare_start:zero_sky_start]
+    zero_sky = batcher[zero_sky_start:draw_start]
+    draw = batcher[draw_start:]
+    require("sectionsWithGeometryIterator(" not in prepare
+            and "sectionsWithGeometryIterator(" not in draw
+            and "access.metallum$getDrawnG5CarrierSlices()" in prepare
+            and "access.metallum$getPreparedDrawnG5CarrierSlices(" in draw,
             "G5 private snapshot recomputes carrier residency after command emission")
+    require("sectionsWithGeometryIterator(" in zero_sky
+            and "G5Carrier" not in zero_sky
+            and "metallum$setPreparedZeroSky(provenZeroSky(" in prepare,
+            "zero-sky mesh proof is no longer independent from G5 carrier evidence")
 
     draw_context = text(
-        root, "src/main/java/com/metallum/client/metal/render/MetalDrawContext.java"
+        root, "src/main/java/com/metallum/client/compat/sodium/MetalDrawContext.java"
     )
     require("final long drawnG5CarrierSlices" in draw_context
-            and "drawIndexedIndirectOwned(commands, drawCount, drawnG5CarrierSlices)"
+            and "drawIndexedIndirectOwned(commands, drawCount, drawnG5CarrierSlices, zeroSky, waterOnly)"
             in draw_context,
             "G5 exact drawn-slice count is not carried into the Metal render pass")
     compatibility = text(
@@ -1124,12 +1144,13 @@ def verify_java_sources(root: Path) -> None:
 
 def verify_native_sources(root: Path) -> None:
     bridge = text(root, "src/main/java/com/metallum/client/metal/render/bridge/MetalNativeBridge.java")
-    native = text(root, "src/main/native/MetallumNative.swift")
+    native = text(root, "src/main/native/gi/GiReceiver.swift")
     for symbol in NATIVE_SYMBOLS:
         require(symbol in bridge, f"Java bridge is missing G5 symbol {symbol}")
         require(symbol in native, f"native implementation is missing G5 symbol {symbol}")
     require("metallumGiReceiverLifetimeOverheadBytesV1: UInt64 = 65_536" in native,
             "native G5 census lost its conservative lifetime charge")
+    frozen = text(root, "src/main/native/reflections/FrozenReflection.swift")
     radiance = text(root, "src/main/java/com/metallum/client/radiance/RadianceGpuResources.java")
     for token in (
             "final boolean contributionAllowed",
@@ -1144,7 +1165,7 @@ def verify_native_sources(root: Path) -> None:
             "encoder.setVertexSamplerState(vertexSampler, index: 10)",
             "contributionAllowed: contributionAllowed != 0",
     ):
-        require(token in native,
+        require(token in frozen,
                 f"native L8 zero-contribution layout bind lost token {token}")
     require("ValueLayout.ADDRESS, ValueLayout.ADDRESS, INT" in bridge
             and "contributionAllowed ? 1 : 0" in bridge,
@@ -1673,10 +1694,10 @@ def expect_contract_error(action: Callable[[], None], label: str) -> None:
 
 def run_self_test() -> None:
     # Exhaust the complete four-bit carrier namespace. The only admitted values
-    # are empty, L8 dominant-face 1..6, and exact G5 axis-face 9..14.
+    # are empty, L8 dominant-face 1..6, plants 7, 8, 15, and G5 axis-face 9..14.
     base_hi = 0x1234_5678
     base_lo = 0x2ABC_DEF0
-    for carrier_code in range(16):
+    for carrier_code in range(-1, 17):
         if carrier_code not in VALID_POSITION_CARRIER_CODES:
             expect_contract_error(
                 lambda code=carrier_code: encode_position_carrier_words(

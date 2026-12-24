@@ -7,59 +7,26 @@ import net.fabricmc.api.Environment;
 import org.jspecify.annotations.Nullable;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 
 @Environment(EnvType.CLIENT)
 public final class MetalNativeBridge {
-    private static final String RESOURCE_PATH = "/natives/macos/libmetallum.dylib";
-    private static final String BUILTIN_LIBRARY_RESOURCE_PATH = "/natives/macos/metallum.metallib";
-    private static final String[] BUILTIN_SHADER_RESOURCE_PATHS = {
-            "/natives/macos/shaders/MetallumPresent.metal",
-            "/natives/macos/shaders/MetallumHdrEffects.metal",
-            "/natives/macos/shaders/MetallumClear.metal",
-            "/natives/macos/shaders/MetallumSodiumLightPatch.metal",
-            "/natives/macos/shaders/MetallumTemporalDiagnostics.metal",
-            "/natives/macos/shaders/MetallumClusterBuild.metal",
-            "/natives/macos/shaders/MetallumVoxelOccupancy.metal",
-            "/natives/macos/shaders/MetallumDynamicVoxelShadow.metal",
-            "/natives/macos/shaders/MetallumGiField.metal",
-            "/natives/macos/shaders/MetallumGiTransport.metal",
-            "/natives/macos/shaders/MetallumRadianceClipmap.metal"
-    };
     private static final ValueLayout.OfInt INT = ValueLayout.JAVA_INT;
     private static final ValueLayout.OfLong LONG = ValueLayout.JAVA_LONG;
     private static final ValueLayout.OfFloat FLOAT = ValueLayout.JAVA_FLOAT;
     private static final ValueLayout.OfDouble DOUBLE = ValueLayout.JAVA_DOUBLE;
     private static final Linker LINKER = Linker.nativeLinker();
+    private static final SymbolLookup LAB_LOOKUP;
+    private static final int FRAME_INTERPOLATION_ADAPTIVE_SNAPSHOT_FIELDS = 30;
+    private static final MemorySegment FRAME_INTERPOLATION_ADAPTIVE_SNAPSHOT_BUFFER =
+            Arena.global().allocate(FRAME_INTERPOLATION_ADAPTIVE_SNAPSHOT_FIELDS * LONG.byteSize());
 
     static {
         try {
-            Path tempDirectory = Files.createTempDirectory("metallum-native-");
-            tempDirectory.toFile().deleteOnExit();
-            Path shaderDirectory = Files.createDirectories(tempDirectory.resolve("shaders"));
-            shaderDirectory.toFile().deleteOnExit();
-
-            Path tempLib = tempDirectory.resolve("libmetallum.dylib");
-            tempLib.toFile().deleteOnExit();
-            copyRequiredResource(RESOURCE_PATH, tempLib);
-
-            Path tempMetallib = tempDirectory.resolve("metallum.metallib");
-            if (copyOptionalResource(BUILTIN_LIBRARY_RESOURCE_PATH, tempMetallib)) {
-                tempMetallib.toFile().deleteOnExit();
-            }
-            for (String shaderResourcePath : BUILTIN_SHADER_RESOURCE_PATHS) {
-                Path shaderPath = shaderDirectory.resolve(Path.of(shaderResourcePath).getFileName());
-                copyRequiredResource(shaderResourcePath, shaderPath);
-                shaderPath.toFile().deleteOnExit();
-            }
-
-            SymbolLookup lookup = SymbolLookup.libraryLookup(tempLib, Arena.global());
+            SymbolLookup lookup = NativeLibraryResources.load();
+            LAB_LOOKUP = lookup;
 
 
             createSystemDefaultDevice = downcall(lookup, "metallum_create_system_default_device", FunctionDescriptor.of(ValueLayout.ADDRESS));
@@ -77,7 +44,7 @@ public final class MetalNativeBridge {
                     FunctionDescriptor.of(LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
             );
             createMetalLayer = downcall(lookup, "metallum_create_metal_layer", FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, DOUBLE));
-            fullscreenCreate = downcall(lookup, "metallum_fullscreen_create", FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            fullscreenCreate = downcallWithoutCritical(lookup, "metallum_fullscreen_create", FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
             fullscreenSet = downcall(lookup, "metallum_fullscreen_set", FunctionDescriptor.of(INT, ValueLayout.ADDRESS, INT));
             fullscreenToggle = downcall(lookup, "metallum_fullscreen_toggle", FunctionDescriptor.of(INT, ValueLayout.ADDRESS));
             fullscreenQuery = downcallWithoutCritical(lookup, "metallum_fullscreen_query", FunctionDescriptor.of(LONG, ValueLayout.ADDRESS));
@@ -90,10 +57,18 @@ public final class MetalNativeBridge {
                     "metallum_drs_consume_completed_frame_time_seconds",
                     FunctionDescriptor.of(DOUBLE)
             );
+            renderWaitBegin = optionalDowncallWithoutCritical(
+                    lookup, "metallum_render_wait_begin_v1", FunctionDescriptor.ofVoid());
+            renderWaitEnd = optionalDowncallWithoutCritical(
+                    lookup, "metallum_render_wait_end_v1", FunctionDescriptor.of(LONG));
             setGpuTimingBenchmarkState = downcall(
                     lookup,
                     "metallum_gpu_timing_set_benchmark_state",
                     FunctionDescriptor.ofVoid(INT, INT, ValueLayout.ADDRESS)
+            );
+            closedMeasurementStatusV1 = downcallWithoutCritical(
+                    lookup, "metallum_gpu_timing_closed_measurement_status_v1",
+                    FunctionDescriptor.of(INT, INT, LONG)
             );
             recordJavaWorkload = downcall(
                     lookup,
@@ -114,14 +89,19 @@ public final class MetalNativeBridge {
                     "metallum_validate_frame_graph_v1",
                     FunctionDescriptor.of(INT, ValueLayout.ADDRESS, LONG)
             );
-            validateFrameStateV3 = downcallWithoutCritical(
+            validateFrameStateV4 = downcallWithoutCritical(
                     lookup,
-                    "metallum_validate_frame_state_v3",
+                    "metallum_validate_frame_state_v4",
                     FunctionDescriptor.of(INT, ValueLayout.ADDRESS, LONG)
             );
-            setFrameStateV3 = downcallWithoutCritical(
+            setFrameStateV4 = downcallWithoutCritical(
                     lookup,
-                    "metallum_set_frame_state_v3",
+                    "metallum_set_frame_state_v4",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS, LONG)
+            );
+            setGeometryPresentFrameStateV1 = optionalDowncallWithoutCritical(
+                    lookup,
+                    "metallum_set_geometry_present_frame_state_v1",
                     FunctionDescriptor.of(INT, ValueLayout.ADDRESS, LONG)
             );
             lightingBatchAbiVersionV1 = downcallWithoutCritical(
@@ -302,9 +282,9 @@ public final class MetalNativeBridge {
                             LONG
                     )
             );
-            encodeTemporalDiagnosticsV2 = downcallWithoutCritical(
+            encodeTemporalDiagnosticsV3 = downcallWithoutCritical(
                     lookup,
-                    "metallum_encode_temporal_diagnostics_v2",
+                    "metallum_encode_temporal_diagnostics_v3",
                     FunctionDescriptor.of(
                             INT,
                             ValueLayout.ADDRESS,
@@ -313,7 +293,10 @@ public final class MetalNativeBridge {
                             ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS,
                             INT,
-                            ValueLayout.ADDRESS
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            LONG
                     )
             );
             commitEntityVelocityReplay = downcallWithoutCritical(
@@ -337,13 +320,14 @@ public final class MetalNativeBridge {
             );
             preheatTemporalDynamicWorkspace = downcallWithoutCritical(
                     lookup,
-                    "metallum_preheat_temporal_dynamic_workspace",
+                    "metallum_preheat_temporal_dynamic_workspace_v2",
                     FunctionDescriptor.of(
                             INT,
                             ValueLayout.ADDRESS,
                             INT,
                             INT,
-                            INT
+                            INT,
+                            ValueLayout.ADDRESS
                     )
             );
             releaseDeviceCaches = downcall(lookup, "metallum_release_device_caches", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
@@ -684,6 +668,10 @@ public final class MetalNativeBridge {
                             INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG
                     )
             );
+            giLiveDiscardReceiverHistoryV1 = downcallWithoutCritical(
+                    lookup, "metallum_gi_live_discard_receiver_history_v1",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS, INT, LONG)
+            );
             giLiveEncodeCascadeV1 = downcallWithoutCritical(
                     lookup,
                     "metallum_gi_live_encode_cascade_v1",
@@ -707,7 +695,7 @@ public final class MetalNativeBridge {
                     lookup,
                     "metallum_gi_live_bind_vertex_v1",
                     FunctionDescriptor.of(
-                            INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, INT, INT
+                            INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, INT, INT, LONG, LONG, LONG
                     )
             );
             giLiveGetStatsV1 = downcallWithoutCritical(
@@ -799,6 +787,11 @@ public final class MetalNativeBridge {
             );
 
             MTLDeviceMaxMemoryAllocationSize = downcall(lookup, "metallum_MTLDevice_maxMemoryAllocationSize", FunctionDescriptor.of(LONG, ValueLayout.ADDRESS));
+            MTLDeviceSupports32BitFloatFiltering = downcall(
+                    lookup,
+                    "metallum_MTLDevice_supports32BitFloatFiltering",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS)
+            );
             MTLFXSpatialScalerSupportsDevice = downcall(
                     lookup,
                     "metallum_MTLFXSpatialScaler_supportsDevice",
@@ -910,10 +903,35 @@ public final class MetalNativeBridge {
                     "metallum_frame_interpolation_telemetry_counter_v1",
                     FunctionDescriptor.of(LONG, INT)
             );
+            frameInterpolationTimedIntervalPercentilesResetV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_frame_interpolation_timed_interval_percentiles_reset_v1",
+                    FunctionDescriptor.ofVoid()
+            );
+            frameInterpolationTimedIntervalPercentileV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_frame_interpolation_timed_interval_percentile_v1",
+                    FunctionDescriptor.of(LONG, INT)
+            );
+            frameInterpolationSourcePresentLatencyPercentileV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_frame_interpolation_source_present_latency_percentile_v1",
+                    FunctionDescriptor.of(LONG, INT)
+            );
+            frameInterpolationAdaptiveSnapshotV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_frame_interpolation_adaptive_snapshot_v1",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS)
+            );
             frameInterpolationRuntimeStatusV1 = downcallWithoutCritical(
                     lookup,
                     "metallum_frame_interpolation_runtime_status_v1",
                     FunctionDescriptor.of(LONG, ValueLayout.ADDRESS)
+            );
+            frameInterpolationManualSourceRateV1 = optionalDowncallWithoutCritical(
+                    lookup,
+                    "metallum_frame_interpolation_manual_source_rate_v1",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS, INT, INT, INT)
             );
             semaphoreWait = downcallWithoutCritical(lookup, "metallum_semaphore_wait", FunctionDescriptor.of(INT, ValueLayout.ADDRESS, LONG));
             MTLCommandBufferIsCompleted = downcall(lookup, "metallum_MTLCommandBuffer_isCompleted", FunctionDescriptor.of(INT, ValueLayout.ADDRESS));
@@ -933,6 +951,10 @@ public final class MetalNativeBridge {
                     )
             );
             MTLCommandBufferMakeBlitCommandEncoder = downcall(lookup, "metallum_MTLCommandBuffer_makeBlitCommandEncoder", FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            MTLCommandBufferMakeTimedBlitCommandEncoderV1 = downcall(
+                    lookup, "metallum_MTLCommandBuffer_makeTimedBlitCommandEncoder_v1",
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
+            );
             MTLCommandEncoderEndEncoding = downcall(lookup, "metallum_MTLCommandEncoder_endEncoding", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
             MTLBlitCommandEncoderCopyFromBufferToBuffer = downcall(
                     lookup,
@@ -947,12 +969,18 @@ public final class MetalNativeBridge {
             MTLBlitCommandEncoderCopyFromTextureToTexture = downcall(
                     lookup,
                     "metallum_MTLBlitCommandEncoder_copyFromTextureToTexture",
-                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, LONG, LONG, LONG, LONG, LONG, LONG)
+                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                            LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG)
             );
             MTLBlitCommandEncoderCopyFromTextureToBuffer = downcall(
                     lookup,
                     "metallum_MTLBlitCommandEncoder_copyFromTextureToBuffer",
                     FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG)
+            );
+            GiVisualImageCopy = downcall(
+                    lookup, "metallum_gi_visual_image_copy_v1",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, LONG, LONG, LONG, LONG)
             );
             MTLDeviceMakeDepthStencilState = downcall(lookup, "metallum_MTLDevice_makeDepthStencilState", FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, INT));
             MTLCommandBufferMakeRenderCommandEncoder = downcall(
@@ -980,13 +1008,14 @@ public final class MetalNativeBridge {
             MTLRenderCommandEncoderSetRenderPipelineState = downcall(lookup, "metallum_MTLRenderCommandEncoder_setRenderPipelineState", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
             MTLRenderCommandEncoderSetDepthStencilState = downcall(lookup, "metallum_MTLRenderCommandEncoder_setDepthStencilState", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
             MTLRenderCommandEncoderSetDepthBias = downcall(lookup, "metallum_MTLRenderCommandEncoder_setDepthBias", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, FLOAT, FLOAT, FLOAT));
-            MTLRenderCommandEncoderSetFrontFacingWinding = downcall(lookup, "metallum_MTLRenderCommandEncoder_setFrontFacingWinding", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, INT));
+            MTLRenderCommandEncoderSetFrontFacingWinding = downcall(lookup, "metallum_MTLRenderCommandEncoder_setFrontFacingWinding", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, LONG));
             MTLRenderCommandEncoderSetCullMode = downcall(lookup, "metallum_MTLRenderCommandEncoder_setCullMode", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, LONG));
-            MTLRenderCommandEncoderSetTriangleFillMode = downcall(lookup, "metallum_MTLRenderCommandEncoder_setTriangleFillMode", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, INT));
+            MTLRenderCommandEncoderSetTriangleFillMode = downcall(lookup, "metallum_MTLRenderCommandEncoder_setTriangleFillMode", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, LONG));
             MTLRenderCommandEncoderSetBuffer = downcall(lookup, "metallum_MTLRenderCommandEncoder_setBuffer", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, LONG, INT));
             MTLRenderCommandEncoderSetRegisteredBuffer = downcall(lookup, "metallum_MTLRenderCommandEncoder_setRegisteredBuffer", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, LONG, INT));
             MTLRenderCommandEncoderSetBufferOffset = downcall(lookup, "metallum_MTLRenderCommandEncoder_setBufferOffset", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, LONG, LONG, INT));
             MTLRenderCommandEncoderSetTexture = downcall(lookup, "metallum_MTLRenderCommandEncoder_setTexture", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, INT));
+            MTLRenderCommandEncoderSetSampler = downcall(lookup, "metallum_MTLRenderCommandEncoder_setSampler", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, INT));
             MTLRenderCommandEncoderSetTextureAndSampler = downcall(lookup, "metallum_MTLRenderCommandEncoder_setTextureAndSampler", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, INT));
             MTLRenderCommandEncoderApplyResourceBindings = downcall(
                     lookup,
@@ -1009,7 +1038,8 @@ public final class MetalNativeBridge {
                             FLOAT,
                             FLOAT,
                             INT,
-                            DOUBLE
+                            DOUBLE,
+                            INT, INT, INT, INT
                     )
             );
             MTLRenderCommandEncoderDrawPrimitives = downcall(lookup, "metallum_MTLRenderCommandEncoder_drawPrimitives", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, LONG, LONG, LONG, LONG, LONG));
@@ -1079,6 +1109,10 @@ public final class MetalNativeBridge {
                             FLOAT,
                             FLOAT
                     )
+            );
+            publishTemporalFirstPersonDepth = downcallWithoutCritical(
+                    lookup, "metallum_publish_temporal_first_person_depth",
+                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS)
             );
             MTLCommandBufferEncodeHdrUiBackdrop = downcallWithoutCritical(
                     lookup,
@@ -1153,6 +1187,106 @@ public final class MetalNativeBridge {
                             FLOAT
                     )
             );
+            metallumSetPostProcessConfigV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_set_post_process_config_v1",
+                    FunctionDescriptor.of(
+                            INT,
+                            ValueLayout.ADDRESS,
+                            INT,
+                            FLOAT,
+                            INT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT
+                    )
+            );
+            metallumSelectCachedLut3dV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_select_cached_lut_3d_v1",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS, LONG)
+            );
+            metallumIsLut3dCachedV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_is_lut_3d_cached_v1",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS, LONG)
+            );
+            metallumUploadLut3dV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_upload_lut_3d_v1",
+                    FunctionDescriptor.of(
+                            INT,
+                            ValueLayout.ADDRESS,
+                            LONG,
+                            INT,
+                            ValueLayout.ADDRESS,
+                            INT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT
+                    )
+            );
+            metallumCacheLut3dV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_cache_lut_3d_v1",
+                    FunctionDescriptor.of(
+                            INT,
+                            ValueLayout.ADDRESS,
+                            LONG,
+                            INT,
+                            ValueLayout.ADDRESS,
+                            INT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT,
+                            FLOAT
+                    )
+            );
+            metallumRenderStylePreviewV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_render_style_preview_v1",
+                    FunctionDescriptor.of(
+                            INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            INT,
+                            LONG,
+                            LONG,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            INT
+                    )
+            );
+            metallumCaptureLiveWorldPreviewV1 = downcallWithoutCritical(
+                    lookup,
+                    "metallum_capture_live_world_preview_v1",
+                    FunctionDescriptor.of(
+                            INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            INT,
+                            INT,
+                            FLOAT
+                    )
+            );
             createBuffer = downcall(lookup, "metallum_create_buffer", FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, LONG, LONG));
             createStaticGeometryBuffer = downcall(
                     lookup,
@@ -1200,6 +1334,35 @@ public final class MetalNativeBridge {
                     "metallum_create_shader_function",
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
             );
+            createTerrainShaderFunction = downcallWithoutCritical(
+                    lookup, "metallum_create_terrain_shader_function_v1",
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, INT, INT, INT)
+            );
+            createShaderFunctionsBatch = optionalDowncallWithoutCritical(
+                    lookup, "metallum_create_shader_functions_batch_v1",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS, INT, ValueLayout.ADDRESS)
+            );
+            beginPreflightBinaryArchive = optionalDowncallWithoutCritical(
+                    lookup, "metallum_preflight_binary_archive_begin_v1",
+                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+            );
+            endPreflightBinaryArchive = optionalDowncallWithoutCritical(
+                    lookup, "metallum_preflight_binary_archive_end_v1",
+                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS)
+            );
+            localGodRayDepthReductionPipelineCreate = optionalDowncallWithoutCritical(
+                    lookup,
+                    "metallum_local_god_ray_depth_reduction_pipeline_create",
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+            );
+            localGodRayDepthReductionEncode = optionalDowncallWithoutCritical(
+                    lookup,
+                    "metallum_local_god_ray_depth_reduction_encode",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                            LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG)
+            );
             MTLRenderPipelineDescriptorSetCompiledFunctions = downcall(
                     lookup,
                     "metallum_MTLRenderPipelineDescriptor_setCompiledFunctions",
@@ -1224,6 +1387,10 @@ public final class MetalNativeBridge {
                     lookup,
                     "metallum_MTLDevice_makeRenderPipelineState",
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+            );
+            MTLDeviceMakeRenderPipelineStatesBatch = optionalDowncallWithoutCritical(
+                    lookup, "metallum_MTLDevice_makeRenderPipelineStatesBatch_v1",
+                    FunctionDescriptor.of(INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, INT, ValueLayout.ADDRESS)
             );
             configureLayer = downcallWithoutCritical(
                     lookup,
@@ -1252,23 +1419,6 @@ public final class MetalNativeBridge {
         }
     }
 
-    private static void copyRequiredResource(final String resourcePath, final Path destination) throws IOException {
-        if (!copyOptionalResource(resourcePath, destination)) {
-            throw new IllegalStateException("Missing native resource: " + resourcePath);
-        }
-    }
-
-    private static boolean copyOptionalResource(final String resourcePath, final Path destination) throws IOException {
-        try (InputStream stream = MetalNativeBridge.class.getResourceAsStream(resourcePath)) {
-            if (stream == null) {
-                return false;
-            }
-            Files.copy(stream, destination, StandardCopyOption.REPLACE_EXISTING);
-            return true;
-        }
-    }
-
-
     private static final MethodHandle createSystemDefaultDevice;
     private static final MethodHandle copyDeviceName;
     private static final MethodHandle NSWindowBackingScaleFactor;
@@ -1285,11 +1435,15 @@ public final class MetalNativeBridge {
     private static final MethodHandle NSViewClearLayer;
     private static final MethodHandle setDebugLabelsEnabled;
     private static final MethodHandle consumeDrsCompletedFrameTimeSeconds;
+    private static final MethodHandle renderWaitBegin;
+    private static final MethodHandle renderWaitEnd;
     private static final MethodHandle setGpuTimingBenchmarkState;
+    private static final MethodHandle closedMeasurementStatusV1;
     private static final MethodHandle recordJavaWorkload;
     private static final MethodHandle validateFrameGraphV1;
-    private static final MethodHandle validateFrameStateV3;
-    private static final MethodHandle setFrameStateV3;
+    private static final MethodHandle validateFrameStateV4;
+    private static final MethodHandle setFrameStateV4;
+    private static final MethodHandle setGeometryPresentFrameStateV1;
     private static final MethodHandle lightingBatchAbiVersionV1;
     private static final MethodHandle lightingLayoutV1;
     private static final MethodHandle lightingCreateContextV1;
@@ -1314,7 +1468,7 @@ public final class MetalNativeBridge {
     private static final MethodHandle dynamicShadowReleaseContextV1;
     private static final MethodHandle dynamicShadowEncodeV1;
     private static final MethodHandle dynamicShadowUploadShapesV1;
-    private static final MethodHandle encodeTemporalDiagnosticsV2;
+    private static final MethodHandle encodeTemporalDiagnosticsV3;
     private static final MethodHandle commitEntityVelocityReplay;
     private static final MethodHandle giFieldAbiVersionV1;
     private static final MethodHandle giFieldLayoutV1;
@@ -1367,6 +1521,7 @@ public final class MetalNativeBridge {
     private static final MethodHandle giLiveLayoutV1;
     private static final MethodHandle giLiveCreateContextV1;
     private static final MethodHandle giLiveInvalidateV1;
+    private static final MethodHandle giLiveDiscardReceiverHistoryV1;
     private static final MethodHandle giLiveEncodeCascadeV1;
     private static final MethodHandle giLiveBeginDebugProbeV1;
     private static final MethodHandle giLivePollDebugProbeV1;
@@ -1386,6 +1541,7 @@ public final class MetalNativeBridge {
     private static final MethodHandle radianceContextBuildStatus;
     private static final MethodHandle radianceContextDestroy;
     private static final MethodHandle MTLDeviceMaxMemoryAllocationSize;
+    private static final MethodHandle MTLDeviceSupports32BitFloatFiltering;
     private static final MethodHandle MTLFXSpatialScalerSupportsDevice;
     private static final MethodHandle MTLDeviceMakeCommandQueue;
     private static final MethodHandle MTLCommandQueueMakeCommandBuffer;
@@ -1403,7 +1559,12 @@ public final class MetalNativeBridge {
     private static final MethodHandle frameInterpolationReleaseV1;
     private static final MethodHandle frameInterpolationPresentedGeneratedCountV1;
     private static final MethodHandle frameInterpolationTelemetryCounterV1;
+    private static final MethodHandle frameInterpolationTimedIntervalPercentilesResetV1;
+    private static final MethodHandle frameInterpolationTimedIntervalPercentileV1;
+    private static final MethodHandle frameInterpolationSourcePresentLatencyPercentileV1;
+    private static final MethodHandle frameInterpolationAdaptiveSnapshotV1;
     private static final MethodHandle frameInterpolationRuntimeStatusV1;
+    private static final MethodHandle frameInterpolationManualSourceRateV1;
     private static final MethodHandle semaphoreWait;
     private static final MethodHandle MTLCommandBufferIsCompleted;
     private static final MethodHandle MTLCommandBufferWaitUntilCompleted;
@@ -1411,11 +1572,13 @@ public final class MetalNativeBridge {
     private static final MethodHandle MTLCommandBufferPopDebugGroup;
     private static final MethodHandle MTLCommandBufferEncodeSodiumLightLegacyPatchBatch;
     private static final MethodHandle MTLCommandBufferMakeBlitCommandEncoder;
+    private static final MethodHandle MTLCommandBufferMakeTimedBlitCommandEncoderV1;
     private static final MethodHandle MTLCommandEncoderEndEncoding;
     private static final MethodHandle MTLBlitCommandEncoderCopyFromBufferToBuffer;
     private static final MethodHandle MTLBlitCommandEncoderCopyFromBufferToTexture;
     private static final MethodHandle MTLBlitCommandEncoderCopyFromTextureToTexture;
     private static final MethodHandle MTLBlitCommandEncoderCopyFromTextureToBuffer;
+    private static final MethodHandle GiVisualImageCopy;
     private static final MethodHandle MTLDeviceMakeDepthStencilState;
     private static final MethodHandle MTLCommandBufferMakeRenderCommandEncoder;
     private static final MethodHandle MTLRenderCommandEncoderSetRenderPipelineState;
@@ -1428,6 +1591,7 @@ public final class MetalNativeBridge {
     private static final MethodHandle MTLRenderCommandEncoderSetRegisteredBuffer;
     private static final MethodHandle MTLRenderCommandEncoderSetBufferOffset;
     private static final MethodHandle MTLRenderCommandEncoderSetTexture;
+    private static final MethodHandle MTLRenderCommandEncoderSetSampler;
     private static final MethodHandle MTLRenderCommandEncoderSetTextureAndSampler;
     private static final MethodHandle MTLRenderCommandEncoderApplyResourceBindings;
     private static final MethodHandle MTLRenderCommandEncoderSetScissorRect;
@@ -1440,11 +1604,19 @@ public final class MetalNativeBridge {
     private static final MethodHandle MTLRenderCommandEncoderDrawPrimitivesIndirect;
     private static final MethodHandle MTLCommandBufferClearColorDepthTexturesRegion;
     private static final MethodHandle MTLCommandBufferEncodePresentTextureToDrawable;
+    private static final MethodHandle publishTemporalFirstPersonDepth;
     private static final MethodHandle MTLCommandBufferEncodeHdrUiBackdrop;
     private static final MethodHandle MTLRenderCommandEncoderEncodePreparedHdrUiBackdrop;
     private static final MethodHandle MTLCommandBufferMaterializePreparedHdrUiBackdrop;
     private static final MethodHandle MTLCommandBufferEncodeCoherentMenuBlur;
     private static final MethodHandle MTLCommandBufferEncodeSpatialScreenshot;
+    private static final MethodHandle metallumSetPostProcessConfigV1;
+    private static final MethodHandle metallumSelectCachedLut3dV1;
+    private static final MethodHandle metallumIsLut3dCachedV1;
+    private static final MethodHandle metallumUploadLut3dV1;
+    private static final MethodHandle metallumCacheLut3dV1;
+    private static final MethodHandle metallumRenderStylePreviewV1;
+    private static final MethodHandle metallumCaptureLiveWorldPreviewV1;
     private static final MethodHandle createBuffer;
     private static final MethodHandle createStaticGeometryBuffer;
     private static final MethodHandle createTexture2d;
@@ -1456,11 +1628,18 @@ public final class MetalNativeBridge {
     private static final MethodHandle MTLVertexDescriptorSetLayout;
     private static final MethodHandle MTLRenderPipelineDescriptorCreate;
     private static final MethodHandle createShaderFunction;
+    private static final MethodHandle createTerrainShaderFunction;
+    private static final MethodHandle createShaderFunctionsBatch;
+    private static final MethodHandle beginPreflightBinaryArchive;
+    private static final MethodHandle endPreflightBinaryArchive;
+    private static final MethodHandle localGodRayDepthReductionPipelineCreate;
+    private static final MethodHandle localGodRayDepthReductionEncode;
     private static final MethodHandle MTLRenderPipelineDescriptorSetCompiledFunctions;
     private static final MethodHandle MTLRenderPipelineDescriptorSetVertexDescriptor;
     private static final MethodHandle MTLRenderPipelineDescriptorSetAttachmentFormats;
     private static final MethodHandle MTLRenderPipelineDescriptorSetBlendState;
     private static final MethodHandle MTLDeviceMakeRenderPipelineState;
+    private static final MethodHandle MTLDeviceMakeRenderPipelineStatesBatch;
     private static final MethodHandle configureLayer;
     private static final MethodHandle updateLayerContentsHeadroom;
     private static final MethodHandle releaseObject;
@@ -1476,6 +1655,78 @@ public final class MetalNativeBridge {
     private static final MethodHandle releaseDeviceCaches;
 
 
+    private static final class ReflectionHiZ {
+        private static final AddressLayout ADDRESS = ValueLayout.ADDRESS;
+        private static final MethodHandle CREATE = downcallWithoutCritical(LAB_LOOKUP, "metallum_reflection_hiz_create_v2",
+                FunctionDescriptor.of(ADDRESS, ADDRESS, INT, INT, INT, INT));
+        private static final MethodHandle OUTPUT = downcall(LAB_LOOKUP, "metallum_reflection_hiz_output_v1",
+                FunctionDescriptor.of(ADDRESS, ADDRESS));
+        private static final MethodHandle PYRAMID = downcall(LAB_LOOKUP, "metallum_reflection_hiz_pyramid_v1",
+                FunctionDescriptor.of(ADDRESS, ADDRESS));
+        private static final MethodHandle ENCODE = downcallWithoutCritical(LAB_LOOKUP, "metallum_reflection_hiz_encode_v7",
+                FunctionDescriptor.of(INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, INT, INT, INT,
+                        ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS,
+                        ADDRESS, INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, LONG, ADDRESS));
+    }
+
+    public static MemorySegment metallum_reflection_hiz_create_v2(MemorySegment device, int width, int height,
+            int receiverWidth, int receiverHeight) {
+        try {
+            return (MemorySegment) ReflectionHiZ.CREATE.invokeExact(device, width, height, receiverWidth, receiverHeight);
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_reflection_hiz_create_v2", failure);
+        }
+    }
+
+    public static MemorySegment metallum_reflection_hiz_output_v1(MemorySegment workspace) {
+        try {
+            return (MemorySegment) ReflectionHiZ.OUTPUT.invokeExact(workspace);
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_reflection_hiz_output_v1", failure);
+        }
+    }
+
+    public static MemorySegment metallum_reflection_hiz_pyramid_v1(MemorySegment workspace) {
+        try {
+            return (MemorySegment) ReflectionHiZ.PYRAMID.invokeExact(workspace);
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_reflection_hiz_pyramid_v1", failure);
+        }
+    }
+
+    public static int metallum_reflection_hiz_encode_v7(
+            MemorySegment workspace, MemorySegment commandBuffer, MemorySegment receiver,
+            MemorySegment color, MemorySegment depth, MemorySegment fence, MemorySegment view,
+            int viewBytes, int detailed, int receiverFlags, MemorySegment directory, MemorySegment arena,
+            MemorySegment blocks, MemorySegment chests, MemorySegment models,
+            MemorySegment modelTextures, MemorySegment modelSampler, MemorySegment environment,
+            int environmentOffset, MemorySegment shadow0, MemorySegment shadow1, MemorySegment shadow2,
+            MemorySegment shadowSampler, MemorySegment lodDepth, MemorySegment lodProjection, long lodOffset, MemorySegment lodFog) {
+        try {
+            return (int) ReflectionHiZ.ENCODE.invokeExact(workspace, commandBuffer, receiver, color,
+                    depth, fence, view, viewBytes, detailed, receiverFlags, directory, arena, blocks, chests,
+                    models, modelTextures, modelSampler, environment, environmentOffset,
+                    shadow0, shadow1, shadow2, shadowSampler, lodDepth, lodProjection, lodOffset, lodFog);
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_reflection_hiz_encode_v7", failure);
+        }
+    }
+
+    /** Optional additive lab ABI only; default initialization never requires these symbols. */
+    public static MemorySegment optionalMetalDeltaLabSymbol(final String name) {
+        if (!name.startsWith("metallum_metal_delta_lab_")) {
+            throw new IllegalArgumentException("restricted lab symbol namespace");
+        }
+        return LAB_LOOKUP.find(name).orElse(MemorySegment.NULL);
+    }
+
+    public static MethodHandle bindSparseSolidSymbol(final String symbol, final FunctionDescriptor descriptor) {
+        if (!symbol.startsWith("metallum_sparse_solid_")) {
+            throw new IllegalArgumentException("Unexpected sparse SOLID symbol");
+        }
+        return downcallWithoutCritical(LAB_LOOKUP, symbol, descriptor);
+    }
+
     private static MethodHandle downcall(final SymbolLookup lookup, final String symbol, final FunctionDescriptor descriptor) {
         return LINKER.downcallHandle(lookup.findOrThrow(symbol), descriptor, Linker.Option.critical(false));
     }
@@ -1484,11 +1735,36 @@ public final class MetalNativeBridge {
         return LINKER.downcallHandle(lookup.findOrThrow(symbol), descriptor);
     }
 
+    private static MethodHandle optionalDowncallWithoutCritical(
+            final SymbolLookup lookup, final String symbol, final FunctionDescriptor descriptor
+    ) {
+        MemorySegment address = lookup.find(symbol).orElse(null);
+        return address == null ? null : LINKER.downcallHandle(address, descriptor);
+    }
+
     public static MemorySegment metallum_create_system_default_device() {
         try {
             return (MemorySegment) createSystemDefaultDevice.invokeExact();
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_create_system_default_device", throwable);
+        }
+    }
+
+    public static void beginRenderWaitTiming() {
+        if (renderWaitBegin == null || renderWaitEnd == null) return;
+        try {
+            renderWaitBegin.invokeExact();
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_render_wait_begin_v1", failure);
+        }
+    }
+
+    public static long endRenderWaitTiming() {
+        if (renderWaitEnd == null) return -1L;
+        try {
+            return (long) renderWaitEnd.invokeExact();
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_render_wait_end_v1", failure);
         }
     }
 
@@ -1637,6 +1913,16 @@ public final class MetalNativeBridge {
         }
     }
 
+    public static int metallum_gpu_timing_closed_measurement_status_v1(
+            final int segmentIndex, final long expectedFrames
+    ) {
+        try {
+            return (int) closedMeasurementStatusV1.invokeExact(segmentIndex, expectedFrames);
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_gpu_timing_closed_measurement_status_v1", throwable);
+        }
+    }
+
     public static void metallum_gpu_timing_record_java_workload(
             final MemorySegment commandBuffer,
             final long cpuToSharedBytes,
@@ -1674,12 +1960,19 @@ public final class MetalNativeBridge {
         }
     }
 
-    public static int metallum_validate_frame_state_v3(final MemorySegment packet) {
-        return invokeFrameState("metallum_validate_frame_state_v3", validateFrameStateV3, packet);
+    public static int metallum_validate_frame_state_v4(final MemorySegment packet) {
+        return invokeFrameState("metallum_validate_frame_state_v4", validateFrameStateV4, packet);
     }
 
-    public static int metallum_set_frame_state_v3(final MemorySegment packet) {
-        return invokeFrameState("metallum_set_frame_state_v3", setFrameStateV3, packet);
+    public static int metallum_set_frame_state_v4(final MemorySegment packet) {
+        return invokeFrameState("metallum_set_frame_state_v4", setFrameStateV4, packet);
+    }
+
+    public static int publishFrameState(final MemorySegment packet, final boolean stableGeometry) {
+        if (!stableGeometry || setGeometryPresentFrameStateV1 == null) {
+            return metallum_set_frame_state_v4(packet);
+        }
+        return invokeFrameState("metallum_set_geometry_present_frame_state_v1", setGeometryPresentFrameStateV1, packet);
     }
 
     public static int metallum_lighting_batch_abi_version_v1() {
@@ -2718,6 +3011,16 @@ public final class MetalNativeBridge {
         }
     }
 
+    public static int metallum_gi_live_discard_receiver_history_v1(
+            final MemorySegment context, final int cascade, final long mask
+    ) {
+        try {
+            return (int) giLiveDiscardReceiverHistoryV1.invokeExact(context, cascade, mask);
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_gi_live_discard_receiver_history_v1", throwable);
+        }
+    }
+
     public static int metallum_gi_live_encode_cascade_v1(
             final MemorySegment context,
             final MemorySegment commandBuffer,
@@ -2766,11 +3069,15 @@ public final class MetalNativeBridge {
             final MemorySegment context,
             final MemorySegment encoder,
             final int inFlightSlot,
-            final boolean carrierSafe
+            final boolean carrierSafe,
+            final long suppressedNear,
+            final long suppressedMiddle,
+            final long suppressedFar
     ) {
         try {
             return (int) giLiveBindVertexV1.invokeExact(
-                    segment(context), segment(encoder), inFlightSlot, carrierSafe ? 1 : 0
+                    segment(context), segment(encoder), inFlightSlot, carrierSafe ? 1 : 0,
+                    suppressedNear, suppressedMiddle, suppressedFar
             );
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_gi_live_bind_vertex_v1", throwable);
@@ -2954,27 +3261,33 @@ public final class MetalNativeBridge {
         }
     }
 
-    public static int metallum_encode_temporal_diagnostics_v2(
+    public static int metallum_encode_temporal_diagnostics_v3(
             final MemorySegment commandBuffer,
             final MemorySegment depthTexture,
             final MemorySegment motionTexture,
             final MemorySegment reactiveTexture,
             final MemorySegment classificationTexture,
             final int preserveMaterialReactive,
-            final MemorySegment globalFence
+            final MemorySegment globalFence,
+            final MemorySegment lodDepth,
+            final MemorySegment lodProjection,
+            final long lodOffset
     ) {
         try {
-            return (int) encodeTemporalDiagnosticsV2.invokeExact(
+            return (int) encodeTemporalDiagnosticsV3.invokeExact(
                     segment(commandBuffer),
                     segment(depthTexture),
                     segment(motionTexture),
                     segment(reactiveTexture),
                     segment(classificationTexture),
                     preserveMaterialReactive,
-                    segment(globalFence)
+                    segment(globalFence),
+                    segment(lodDepth),
+                    segment(lodProjection),
+                    lodOffset
             );
         } catch (Throwable throwable) {
-            throw bridgeFailure("metallum_encode_temporal_diagnostics_v2", throwable);
+            throw bridgeFailure("metallum_encode_temporal_diagnostics_v3", throwable);
         }
     }
 
@@ -3029,18 +3342,20 @@ public final class MetalNativeBridge {
      * Creates the display-sized Dynamic-Temporal inputs before policy admission
      * so the later Native -> Temporal transition has no cold MetalFX work.
      */
-    public static int metallum_preheat_temporal_dynamic_workspace(
+    public static int metallum_preheat_temporal_dynamic_workspace_v2(
             final MemorySegment device,
             final int sourcePixelFormat,
             final int displayWidth,
-            final int displayHeight
+            final int displayHeight,
+            final MemorySegment reservedLayer
     ) {
         try {
             return (int) preheatTemporalDynamicWorkspace.invokeExact(
-                    segment(device), sourcePixelFormat, displayWidth, displayHeight
+                    segment(device), sourcePixelFormat, displayWidth, displayHeight,
+                    segment(reservedLayer)
             );
         } catch (Throwable throwable) {
-            throw bridgeFailure("metallum_preheat_temporal_dynamic_workspace", throwable);
+            throw bridgeFailure("metallum_preheat_temporal_dynamic_workspace_v2", throwable);
         }
     }
 
@@ -3058,6 +3373,14 @@ public final class MetalNativeBridge {
             return (long) MTLDeviceMaxMemoryAllocationSize.invokeExact(segment(device));
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_MTLDevice_maxMemoryAllocationSize", throwable);
+        }
+    }
+
+    public static boolean MTLDevice_supports32BitFloatFiltering(final MemorySegment device) {
+        try {
+            return (int) MTLDeviceSupports32BitFloatFiltering.invokeExact(segment(device)) == 1;
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_MTLDevice_supports32BitFloatFiltering", throwable);
         }
     }
 
@@ -3172,13 +3495,13 @@ public final class MetalNativeBridge {
             final int displayHeight,
             final long pixelFormat,
             final long rendererGeneration,
-            final boolean spatialInputs
+            final int inputMode
     ) {
         try {
             return (MemorySegment) frameInterpolationCreateV3.invokeExact(
                     segment(device), segment(layer), renderWidth, renderHeight,
                     displayWidth, displayHeight, pixelFormat, rendererGeneration,
-                    spatialInputs ? 1 : 0
+                    inputMode
             );
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_frame_interpolation_create_v3", throwable);
@@ -3210,7 +3533,7 @@ public final class MetalNativeBridge {
             final MemorySegment semanticTexture,
             final MemorySegment uiTexture,
             final MemorySegment globalFence,
-            final int spatialHdrPrecomposed,
+            final int sourceFlags,
             final int outputMode,
             final int sourceEncoding,
             final int materialGenerationActive,
@@ -3231,7 +3554,7 @@ public final class MetalNativeBridge {
                     segment(semanticTexture),
                     segment(uiTexture),
                     segment(globalFence),
-                    spatialHdrPrecomposed,
+                    sourceFlags,
                     outputMode,
                     sourceEncoding,
                     materialGenerationActive,
@@ -3307,6 +3630,60 @@ public final class MetalNativeBridge {
         }
     }
 
+    /** Starts a new fixed-size on-glass interval percentile window. */
+    public static void metallum_frame_interpolation_timed_interval_percentiles_reset_v1() {
+        try {
+            frameInterpolationTimedIntervalPercentilesResetV1.invokeExact();
+        } catch (Throwable throwable) {
+            throw bridgeFailure(
+                    "metallum_frame_interpolation_timed_interval_percentiles_reset_v1", throwable
+            );
+        }
+    }
+
+    /** Returns a nearest-rank on-glass interval percentile in nanoseconds. */
+    public static long metallum_frame_interpolation_timed_interval_percentile_v1(
+            final int percentile
+    ) {
+        try {
+            return (long) frameInterpolationTimedIntervalPercentileV1.invokeExact(percentile);
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_frame_interpolation_timed_interval_percentile_v1", throwable);
+        }
+    }
+
+    /** Returns a source-ready-to-real-on-glass latency percentile in nanoseconds. */
+    public static long metallum_frame_interpolation_source_present_latency_percentile_v1(
+            final int percentile
+    ) {
+        try {
+            return (long) frameInterpolationSourcePresentLatencyPercentileV1.invokeExact(percentile);
+        } catch (Throwable throwable) {
+            throw bridgeFailure(
+                    "metallum_frame_interpolation_source_present_latency_percentile_v1", throwable
+            );
+        }
+    }
+
+    /** Updates the reused native snapshot buffer in one FFI call. */
+    public static synchronized int metallum_frame_interpolation_adaptive_snapshot_v1() {
+        try {
+            return (int) frameInterpolationAdaptiveSnapshotV1.invokeExact(
+                    FRAME_INTERPOLATION_ADAPTIVE_SNAPSHOT_BUFFER
+            );
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_frame_interpolation_adaptive_snapshot_v1", throwable);
+        }
+    }
+
+    /** Reads one field from the last adaptive snapshot without allocating. */
+    public static long metallum_frame_interpolation_adaptive_snapshot_field_v1(final int field) {
+        if (field < 0 || field >= FRAME_INTERPOLATION_ADAPTIVE_SNAPSHOT_FIELDS) {
+            throw new IllegalArgumentException("unknown adaptive FI snapshot field " + field);
+        }
+        return FRAME_INTERPOLATION_ADAPTIVE_SNAPSHOT_BUFFER.get(LONG, (long) field * LONG.byteSize());
+    }
+
     /** Returns the packed state/reason for one live FI coordinator generation. */
     public static long metallum_frame_interpolation_runtime_status_v1(
             final MemorySegment context
@@ -3315,6 +3692,19 @@ public final class MetalNativeBridge {
             return (long) frameInterpolationRuntimeStatusV1.invokeExact(segment(context));
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_frame_interpolation_runtime_status_v1", throwable);
+        }
+    }
+
+    public static int metallum_frame_interpolation_manual_source_rate_v1(
+            final MemorySegment layer, final int outputTarget, final int userLimit,
+            final boolean allowSteadyThirty
+    ) {
+        if (frameInterpolationManualSourceRateV1 == null) return 0;
+        try {
+            return (int) frameInterpolationManualSourceRateV1.invokeExact(
+                    segment(layer), outputTarget, userLimit, allowSteadyThirty ? 1 : 0);
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_frame_interpolation_manual_source_rate_v1", throwable);
         }
     }
 
@@ -3388,6 +3778,18 @@ public final class MetalNativeBridge {
         }
     }
 
+    public static MemorySegment MTLCommandBuffer_makeTimedBlitCommandEncoder_v1(
+            final MemorySegment commandBuffer, final int gpuTimingStage
+    ) {
+        try {
+            return (MemorySegment) MTLCommandBufferMakeTimedBlitCommandEncoderV1.invokeExact(
+                    segment(commandBuffer), gpuTimingStage
+            );
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_MTLCommandBuffer_makeTimedBlitCommandEncoder_v1", throwable);
+        }
+    }
+
     public static void MTLCommandEncoder_endEncoding(final MemorySegment encoder) {
         try {
             MTLCommandEncoderEndEncoding.invokeExact(segment(encoder));
@@ -3457,8 +3859,10 @@ public final class MetalNativeBridge {
             final MemorySegment sourceTexture,
             final MemorySegment destinationTexture,
             final long mipLevel,
+            final long sourceSlice,
             final long sourceX,
             final long sourceY,
+            final long destinationSlice,
             final long destX,
             final long destY,
             final long width,
@@ -3470,8 +3874,10 @@ public final class MetalNativeBridge {
                     segment(sourceTexture),
                     segment(destinationTexture),
                     mipLevel,
+                    sourceSlice,
                     sourceX,
                     sourceY,
+                    destinationSlice,
                     destX,
                     destY,
                     width,
@@ -3513,6 +3919,21 @@ public final class MetalNativeBridge {
             );
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_MTLBlitCommandEncoder_copyFromTextureToBuffer", throwable);
+        }
+    }
+
+    public static int metallum_gi_visual_image_copy_v1(
+            final MemorySegment commandBuffer, final MemorySegment blit,
+            final MemorySegment source, final MemorySegment destination,
+            final long x, final long y, final long width, final long height, final long rowBytes
+    ) {
+        try {
+            return (int) GiVisualImageCopy.invokeExact(
+                    segment(commandBuffer), segment(blit), segment(source), segment(destination),
+                    x, y, width, height, rowBytes
+            );
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_gi_visual_image_copy_v1", throwable);
         }
     }
 
@@ -3680,7 +4101,11 @@ public final class MetalNativeBridge {
             final float clearColorBlue,
             final float clearColorAlpha,
             final int clearDepthEnabled,
-            final double clearDepth
+            final double clearDepth,
+            final int x,
+            final int y,
+            final int width,
+            final int height
     ) {
         try {
             MTLRenderCommandEncoderClearDraw.invokeExact(
@@ -3695,7 +4120,11 @@ public final class MetalNativeBridge {
                     clearColorBlue,
                     clearColorAlpha,
                     clearDepthEnabled,
-                    clearDepth
+                    clearDepth,
+                    x,
+                    y,
+                    width,
+                    height
             );
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_MTLRenderCommandEncoder_clearDraw", throwable);
@@ -3726,7 +4155,7 @@ public final class MetalNativeBridge {
         }
     }
 
-    public static void MTLRenderCommandEncoder_setFrontFacingWinding(final MemorySegment encoder, final int clockwise) {
+    public static void MTLRenderCommandEncoder_setFrontFacingWinding(final MemorySegment encoder, final long clockwise) {
         try {
             MTLRenderCommandEncoderSetFrontFacingWinding.invokeExact(segment(encoder), clockwise);
         } catch (Throwable throwable) {
@@ -3742,7 +4171,7 @@ public final class MetalNativeBridge {
         }
     }
 
-    public static void MTLRenderCommandEncoder_setTriangleFillMode(final MemorySegment encoder, final int lines) {
+    public static void MTLRenderCommandEncoder_setTriangleFillMode(final MemorySegment encoder, final long lines) {
         try {
             MTLRenderCommandEncoderSetTriangleFillMode.invokeExact(segment(encoder), lines);
         } catch (Throwable throwable) {
@@ -3779,6 +4208,14 @@ public final class MetalNativeBridge {
             MTLRenderCommandEncoderSetTexture.invokeExact(segment(encoder), segment(texture), index, stageMask);
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_MTLRenderCommandEncoder_setTexture", throwable);
+        }
+    }
+
+    public static void MTLRenderCommandEncoder_setSampler(final MemorySegment encoder, final MemorySegment sampler, final long index, final int stageMask) {
+        try {
+            MTLRenderCommandEncoderSetSampler.invokeExact(segment(encoder), segment(sampler), index, stageMask);
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_MTLRenderCommandEncoder_setSampler", throwable);
         }
     }
 
@@ -4061,6 +4498,102 @@ public final class MetalNativeBridge {
         }
     }
 
+
+    public static MemorySegment createTerrainShaderFunction(
+            final MemorySegment device, final String entryPoint,
+            final int features, final int pass, final int reflectionMode
+    ) {
+        try (Arena arena = Arena.ofConfined()) {
+            return (MemorySegment) createTerrainShaderFunction.invokeExact(
+                    segment(device), toCString(arena, entryPoint), features, pass, reflectionMode
+            );
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_create_terrain_shader_function_v1", failure);
+        }
+    }
+
+    public static MemorySegment[] createShaderFunctionsBatch(
+            final MemorySegment device, final String[] sources, final String[] entries
+    ) {
+        int count = sources.length;
+        if (createShaderFunctionsBatch == null || count < 2 || count > 4 || entries.length != count) return null;
+        try (Arena arena = Arena.ofConfined()) {
+            var sourcePointers = arena.allocate(ValueLayout.ADDRESS, count);
+            var entryPointers = arena.allocate(ValueLayout.ADDRESS, count);
+            var output = arena.allocate(ValueLayout.ADDRESS, count);
+            for (int i = 0; i < count; i++) {
+                sourcePointers.setAtIndex(ValueLayout.ADDRESS, i, toCString(arena, sources[i]));
+                entryPointers.setAtIndex(ValueLayout.ADDRESS, i, toCString(arena, entries[i]));
+            }
+            int status = (int) createShaderFunctionsBatch.invokeExact(
+                    segment(device), sourcePointers, entryPointers, count, output);
+            if (status == 0) return null;
+            var result = new MemorySegment[count];
+            for (int i = 0; i < count; i++) result[i] = output.getAtIndex(ValueLayout.ADDRESS, i);
+            return result;
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_create_shader_functions_batch_v1", failure);
+        }
+    }
+
+    public static boolean beginPreflightBinaryArchive(
+            final MemorySegment device, final String directory, final String fingerprint
+    ) {
+        if (beginPreflightBinaryArchive == null || endPreflightBinaryArchive == null) return false;
+        try (Arena arena = Arena.ofConfined()) {
+            beginPreflightBinaryArchive.invokeExact(
+                    segment(device), toCString(arena, directory), toCString(arena, fingerprint));
+            return true;
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_preflight_binary_archive_begin_v1", failure);
+        }
+    }
+
+    public static void endPreflightBinaryArchive(final MemorySegment device) {
+        try {
+            endPreflightBinaryArchive.invokeExact(segment(device));
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_preflight_binary_archive_end_v1", failure);
+        }
+    }
+
+    public static MemorySegment metallum_local_god_ray_depth_reduction_pipeline_create(
+            final MemorySegment device
+    ) {
+        if (localGodRayDepthReductionPipelineCreate == null) return MemorySegment.NULL;
+        try {
+            return (MemorySegment) localGodRayDepthReductionPipelineCreate.invokeExact(segment(device));
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_local_god_ray_depth_reduction_pipeline_create", throwable);
+        }
+    }
+
+    public static int metallum_local_god_ray_depth_reduction_encode(
+            final MemorySegment commandBuffer,
+            final MemorySegment pipeline,
+            final MemorySegment sourceDepth,
+            final MemorySegment reducedDepth,
+            final int sourceWidth,
+            final int sourceHeight,
+            final int targetWidth,
+            final int targetHeight,
+            final int tileX,
+            final int tileY,
+            final int tileWidth,
+            final int tileHeight
+    ) {
+        if (localGodRayDepthReductionEncode == null) return 0;
+        try {
+            return (int) localGodRayDepthReductionEncode.invokeExact(
+                    segment(commandBuffer), segment(pipeline), segment(sourceDepth), segment(reducedDepth),
+                    (long) sourceWidth, (long) sourceHeight, (long) targetWidth, (long) targetHeight,
+                    (long) tileX, (long) tileY, (long) tileWidth, (long) tileHeight
+            );
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_local_god_ray_depth_reduction_encode", throwable);
+        }
+    }
+
     public static void metallum_MTLRenderPipelineDescriptor_setCompiledFunctions(
             final MemorySegment desc,
             final MemorySegment vertexFunction,
@@ -4149,6 +4682,26 @@ public final class MetalNativeBridge {
         }
     }
 
+    /** Returns null only when the optional batch API is unavailable or rejected before submission. */
+    public static MemorySegment[] makeRenderPipelineStatesBatch(
+            final MemorySegment device, final MemorySegment[] descriptors
+    ) {
+        if (MTLDeviceMakeRenderPipelineStatesBatch == null || descriptors.length == 0 || descriptors.length > 4) return null;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment input = arena.allocate(ValueLayout.ADDRESS, descriptors.length);
+            MemorySegment output = arena.allocate(ValueLayout.ADDRESS, descriptors.length);
+            for (int i = 0; i < descriptors.length; i++) input.setAtIndex(ValueLayout.ADDRESS, i, descriptors[i]);
+            int status = (int) MTLDeviceMakeRenderPipelineStatesBatch.invokeExact(
+                    segment(device), input, descriptors.length, output);
+            if (status == 0) return null;
+            MemorySegment[] result = new MemorySegment[descriptors.length];
+            for (int i = 0; i < result.length; i++) result[i] = output.getAtIndex(ValueLayout.ADDRESS, i);
+            return result;
+        } catch (Throwable failure) {
+            throw bridgeFailure("metallum_MTLDevice_makeRenderPipelineStatesBatch_v1", failure);
+        }
+    }
+
     public static boolean metallum_configure_layer(
             final MemorySegment layer,
             final double width,
@@ -4221,6 +4774,16 @@ public final class MetalNativeBridge {
             );
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_MTLCommandBuffer_encodePresentTextureToDrawable", throwable);
+        }
+    }
+
+    public static void metallum_publish_temporal_first_person_depth(
+            final MemorySegment commandBuffer, final MemorySegment depth
+    ) {
+        try {
+            publishTemporalFirstPersonDepth.invokeExact(segment(commandBuffer), segment(depth));
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_publish_temporal_first_person_depth", throwable);
         }
     }
 
@@ -4411,6 +4974,193 @@ public final class MetalNativeBridge {
             return (MemorySegment) getBufferContents.invokeExact(segment(buffer));
         } catch (Throwable throwable) {
             throw bridgeFailure("metallum_get_buffer_contents", throwable);
+        }
+    }
+
+    public static int metallum_set_post_process_config_v1(
+            final MemorySegment device,
+            final int tonemapOperator,
+            final float exposureEv,
+            final boolean autoExposureEnabled,
+            final float autoExposureMinEv,
+            final float autoExposureMaxEv,
+            final float autoExposureSpeed,
+            final float contrast,
+            final float saturation,
+            final float vibrance,
+            final float whiteBalanceTemp,
+            final float whiteBalanceTint,
+            final float vignetteStrength,
+            final float lutStrength
+    ) {
+        try {
+            return (int) metallumSetPostProcessConfigV1.invokeExact(
+                    segment(device),
+                    tonemapOperator,
+                    exposureEv,
+                    autoExposureEnabled ? 1 : 0,
+                    autoExposureMinEv,
+                    autoExposureMaxEv,
+                    autoExposureSpeed,
+                    contrast,
+                    saturation,
+                    vibrance,
+                    whiteBalanceTemp,
+                    whiteBalanceTint,
+                    vignetteStrength,
+                    lutStrength
+            );
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_set_post_process_config_v1", throwable);
+        }
+    }
+
+    public static int metallum_select_cached_lut_3d_v1(
+            final MemorySegment device,
+            final long cacheKey
+    ) {
+        try {
+            return (int) metallumSelectCachedLut3dV1.invokeExact(segment(device), cacheKey);
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_select_cached_lut_3d_v1", throwable);
+        }
+    }
+
+    public static int metallum_is_lut_3d_cached_v1(
+            final MemorySegment device,
+            final long cacheKey
+    ) {
+        try {
+            return (int) metallumIsLut3dCachedV1.invokeExact(segment(device), cacheKey);
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_is_lut_3d_cached_v1", throwable);
+        }
+    }
+
+    public static int metallum_upload_lut_3d_v1(
+            final MemorySegment device,
+            final long cacheKey,
+            final int size,
+            final float[] rgbFloats,
+            final float minR,
+            final float minG,
+            final float minB,
+            final float maxR,
+            final float maxG,
+            final float maxB
+    ) {
+        return invokeUploadLut3d(metallumUploadLut3dV1, "metallum_upload_lut_3d_v1",
+                device, cacheKey, size, rgbFloats, minR, minG, minB, maxR, maxG, maxB);
+    }
+
+    public static int metallum_cache_lut_3d_v1(
+            final MemorySegment device,
+            final long cacheKey,
+            final int size,
+            final float[] rgbFloats,
+            final float minR,
+            final float minG,
+            final float minB,
+            final float maxR,
+            final float maxG,
+            final float maxB
+    ) {
+        return invokeUploadLut3d(metallumCacheLut3dV1, "metallum_cache_lut_3d_v1",
+                device, cacheKey, size, rgbFloats, minR, minG, minB, maxR, maxG, maxB);
+    }
+
+    private static int invokeUploadLut3d(
+            final MethodHandle handle,
+            final String symbolName,
+            final MemorySegment device,
+            final long cacheKey,
+            final int size,
+            final float[] rgbFloats,
+            final float minR,
+            final float minG,
+            final float minB,
+            final float maxR,
+            final float maxG,
+            final float maxB
+    ) {
+        if (rgbFloats == null || size < 2 || rgbFloats.length != size * size * size * 3) {
+            return -1;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment nativeFloats = arena.allocateFrom(ValueLayout.JAVA_FLOAT, rgbFloats);
+            return (int) handle.invokeExact(
+                    segment(device),
+                    cacheKey,
+                    size,
+                    nativeFloats,
+                    rgbFloats.length,
+                    minR,
+                    minG,
+                    minB,
+                    maxR,
+                    maxG,
+                    maxB
+            );
+        } catch (Throwable throwable) {
+            throw bridgeFailure(symbolName, throwable);
+        }
+    }
+
+    public static int metallum_render_style_preview_v1(
+            final MemorySegment device,
+            final MemorySegment commandBuffer,
+            final MemorySegment fence,
+            final MemorySegment targetTexture,
+            final MemorySegment uniformsBytes,
+            final int uniformsLength,
+            final long baseLutKey,
+            final long draftLutKey,
+            final MemorySegment blockAtlasTexture,
+            final MemorySegment atlasRectsBytes,
+            final int atlasRectsLength
+    ) {
+        try {
+            return (int) metallumRenderStylePreviewV1.invokeExact(
+                    segment(device),
+                    segment(commandBuffer),
+                    segment(fence),
+                    segment(targetTexture),
+                    segment(uniformsBytes),
+                    uniformsLength,
+                    baseLutKey,
+                    draftLutKey,
+                    segment(blockAtlasTexture),
+                    segment(atlasRectsBytes),
+                    atlasRectsLength
+            );
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_render_style_preview_v1", throwable);
+        }
+    }
+
+    public static int metallum_capture_live_world_preview_v1(
+            final MemorySegment device,
+            final MemorySegment commandBuffer,
+            final MemorySegment fence,
+            final MemorySegment sourceTexture,
+            final MemorySegment destinationTexture,
+            final boolean applyColorGrading,
+            final int sourceEncoding,
+            final float currentHeadroom
+    ) {
+        try {
+            return (int) metallumCaptureLiveWorldPreviewV1.invokeExact(
+                    segment(device),
+                    segment(commandBuffer),
+                    segment(fence),
+                    segment(sourceTexture),
+                    segment(destinationTexture),
+                    applyColorGrading ? 1 : 0,
+                    sourceEncoding,
+                    currentHeadroom
+            );
+        } catch (Throwable throwable) {
+            throw bridgeFailure("metallum_capture_live_world_preview_v1", throwable);
         }
     }
 

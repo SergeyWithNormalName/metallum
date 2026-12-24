@@ -90,9 +90,13 @@ public final class HdrScreenshot {
                     blue /= divisor;
 
                     if (sourceEncoding == HdrSourceEncoding.LINEAR) {
-                        red = linearToSrgb(red);
-                        green = linearToSrgb(green);
-                        blue = linearToSrgb(blue);
+                        red = Float.isFinite(red) ? red : 0.0f;
+                        green = Float.isFinite(green) ? green : 0.0f;
+                        blue = Float.isFinite(blue) ? blue : 0.0f;
+                        float peak = Math.max(1.0f, Math.max(red, Math.max(green, blue)));
+                        red = linearToSrgb(red / peak);
+                        green = linearToSrgb(green / peak);
+                        blue = linearToSrgb(blue / peak);
                     }
 
                     int abgr = 0xff000000

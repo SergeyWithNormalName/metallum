@@ -53,6 +53,19 @@ public final class EntityShadowProxyRegistry {
         return world != null && world.equals(token) ? snapshot : null;
     }
 
+    public synchronized EntityShadowProxySnapshot publish(final BoundedEntityShadowProxyCollector collector) {
+        if (world == null || !world.equals(collector.world())) {
+            throw new IllegalStateException("Stale L6 proxy frame");
+        }
+        snapshot = collector.finishSnapshot(++epoch);
+        return snapshot;
+    }
+
+    public EntityShadowProxySnapshot snapshot(final LightWorldToken token, final int capacity) {
+        EntityShadowProxySnapshot base = snapshot(token);
+        return base == null ? null : base.withDetail(capacity);
+    }
+
     /** L6 is optional: extraction errors invalidate only this snapshot and never L3 admission. */
     public synchronized void failOpen(final LightWorldToken token) {
         if (world != null && world.equals(token)) {

@@ -7,12 +7,14 @@ public final class VoxelSectionSnapshot {
     public static final int SECTION_EDGE = 16;
     public static final int BLOCK_COUNT = SECTION_EDGE * SECTION_EDGE * SECTION_EDGE;
     public static final int SOURCE_SUBDIVISION = 4;
+    // The arrays never escape, including through the public copy accessors.
+    private static final byte[] ZERO_BYTES = new byte[BLOCK_COUNT];
+    private static final short[] ZERO_SHAPES = new short[BLOCK_COUNT];
+    private static final long[] AIR_MASKS = new long[BLOCK_COUNT];
+    private static final long[] SOLID_MASKS = new long[BLOCK_COUNT];
+    static { Arrays.fill(SOLID_MASKS, -1L); }
     private static final VoxelSectionSnapshot EMPTY = new VoxelSectionSnapshot(
-            new long[BLOCK_COUNT],
-            new byte[BLOCK_COUNT],
-            new byte[BLOCK_COUNT],
-            new short[BLOCK_COUNT]
-    );
+            AIR_MASKS, ZERO_BYTES, ZERO_BYTES, ZERO_SHAPES, true);
 
     private final long[] occupancyMasks;
     private final byte[] optical;
@@ -20,7 +22,7 @@ public final class VoxelSectionSnapshot {
     private final short[] shapeProxyIds;
 
     public VoxelSectionSnapshot(final long[] occupancyMasks, final byte[] optical) {
-        this(occupancyMasks, optical, new byte[BLOCK_COUNT], new short[BLOCK_COUNT]);
+        this(occupancyMasks, optical, ZERO_BYTES, ZERO_SHAPES);
     }
 
     public VoxelSectionSnapshot(
@@ -28,7 +30,7 @@ public final class VoxelSectionSnapshot {
             final byte[] optical,
             final byte[] chromaticIds
     ) {
-        this(occupancyMasks, optical, chromaticIds, new short[BLOCK_COUNT]);
+        this(occupancyMasks, optical, chromaticIds, ZERO_SHAPES);
     }
 
     public VoxelSectionSnapshot(
@@ -37,6 +39,16 @@ public final class VoxelSectionSnapshot {
             final byte[] chromaticIds,
             final short[] shapeProxyIds
     ) {
+        this(occupancyMasks, optical, chromaticIds, shapeProxyIds, false);
+    }
+
+    /** Only the extractor calls this with freshly allocated, unaliased arrays. */
+    static VoxelSectionSnapshot takeExtracted(long[] masks, byte[] optical, byte[] chromatic, short[] shapes) {
+        return new VoxelSectionSnapshot(masks, optical, chromatic, shapes, true);
+    }
+
+    private VoxelSectionSnapshot(long[] occupancyMasks, byte[] optical, byte[] chromaticIds,
+                                 short[] shapeProxyIds, boolean owned) {
         if (occupancyMasks == null || occupancyMasks.length != BLOCK_COUNT) {
             throw new IllegalArgumentException("Voxel section requires exactly 4096 occupancy masks");
         }
@@ -55,10 +67,14 @@ public final class VoxelSectionSnapshot {
                 throw new IllegalArgumentException("Voxel section contains an invalid chromatic palette ID");
             }
         }
-        this.occupancyMasks = Arrays.copyOf(occupancyMasks, occupancyMasks.length);
-        this.optical = Arrays.copyOf(optical, optical.length);
-        this.chromaticIds = Arrays.copyOf(chromaticIds, chromaticIds.length);
-        this.shapeProxyIds = Arrays.copyOf(shapeProxyIds, shapeProxyIds.length);
+        this.occupancyMasks = Arrays.equals(occupancyMasks, AIR_MASKS) ? AIR_MASKS
+                : Arrays.equals(occupancyMasks, SOLID_MASKS) ? SOLID_MASKS
+                : owned ? occupancyMasks : occupancyMasks.clone();
+        this.optical = Arrays.equals(optical, ZERO_BYTES) ? ZERO_BYTES : owned ? optical : optical.clone();
+        this.chromaticIds = Arrays.equals(chromaticIds, ZERO_BYTES) ? ZERO_BYTES
+                : owned ? chromaticIds : chromaticIds.clone();
+        this.shapeProxyIds = Arrays.equals(shapeProxyIds, ZERO_SHAPES) ? ZERO_SHAPES
+                : owned ? shapeProxyIds : shapeProxyIds.clone();
     }
 
     /** Shared immutable zero snapshot used by Sodium's no-mesh empty-section result. */

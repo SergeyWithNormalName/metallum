@@ -124,7 +124,7 @@ public final class GiTransportSourceChainTests {
                         && debugHud.contains("Float.float16ToFloat"),
                 "G4 HUD does not visualize the captured indirect SH DC field");
 
-        String nativeSource = Files.readString(Path.of("src/main/native/MetallumNative.swift"));
+        String nativeSource = Files.readString(Path.of("src/main/native/gi/GiTransport.swift"));
         int asyncStart = nativeSource.indexOf("func beginDebugCapture()");
         int asyncEnd = nativeSource.indexOf("func pollDebugCapture(", asyncStart);
         require(asyncStart >= 0 && asyncEnd > asyncStart
@@ -133,19 +133,24 @@ public final class GiTransportSourceChainTests {
                 "G4 interactive debug capture blocks the render thread on GPU completion");
 
         String transportShader = Files.readString(Path.of("src/main/metal/MetallumGiTransport.metal"));
-        require(transportShader.contains("metallumGiTransportConfidenceWeightNormalization")
-                        && transportShader.contains("metallum_gi_transport_direction_solid_angle")
-                        && transportShader.contains("float formWeight = formDirectionWeight")
-                        && transportShader.contains("float confidenceWeight = confidenceDirectionWeight")
+        require(transportShader.contains("metallumGiTransportSourceCandidates = 400u")
+                        && transportShader.contains("metallumGiTransportNearRadius = 4")
+                        && transportShader.contains("metallum_gi_transport_rectangle_solid_angle")
+                        && transportShader.contains("metallum_gi_transport_surface_segment")
+                        && transportShader.contains("moments.dc += weighted * 0.25f")
+                        && transportShader.contains("moments.x += weighted * (0.5f * omega.x)")
+                        && transportShader.contains("2.0f * radius")
                         && transportShader.contains("knownWeight += confidenceWeight;")
-                        && transportShader.contains("float formFactor = metallumGiTransportPi * formWeight"
-                                + " * sourceSupport;"),
-                "G4 coupled projected-solid-angle energy and confidence weights");
-        require(transportShader.contains("faceSum += float(cell.faceWeights[face])")
-                        && transportShader.contains("/ (directionLength * faceSum)")
-                        && transportShader.contains("if (state == metallumGiTransportValidityContent) {")
-                        && transportShader.contains("return MetallumGiTransportPathOccluded;"),
-                "G4 source-wise face normalization or nearest-content radial occlusion changed");
+                        && !transportShader.contains("formFactor")
+                        && !transportShader.contains("sourceSupport")
+                        && !transportShader.contains("faceSum"),
+                "G4 surface angular energy is coupled to legacy stencil/source-face dilution");
+        require(occurrences(transportShader, "= metallum_gi_transport_surface_moments(") == 1
+                        && transportShader.contains("cells, directFaceEnergy, geometry, receiverCell, int3(position)")
+                        && transportShader.contains("metallum_gi_live_surface_faces(cells, directFaceEnergy, geometry,")
+                        && occurrences(transportShader, "float3 outgoing = rho * (1.0f / metallumGiTransportPi)") == 2
+                        && !transportShader.contains("cells, bounce, geometry, false"),
+                "frozen SH and live face transport must consume current direct face irradiance with rho/pi");
 
         System.out.println("G4 Java source-chain contract tests passed");
     }

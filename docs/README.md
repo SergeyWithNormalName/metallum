@@ -1,29 +1,35 @@
-# Documentation map
+# MacLuma developer documentation
 
-The source code is authoritative for runtime behaviour. This directory records
-stable contracts and the workflow needed to verify them; it is not an archive
-of one-off investigations.
+Start with [build targets and installation](../README.md#build) and
+[project rules](../AGENTS.md). Plain Gradle uses the 26.2 source tree.
+The default packaging command builds the 26.4 release port. Check the selected
+version before investigating a bug.
 
-| Need | Canonical document |
+| Task | Read first |
 | --- | --- |
-| Architecture, thread confinement, ABI | [architecture.md](architecture.md) |
-| Native Metal resources and presentation | [metal-renderer.md](metal-renderer.md) |
-| Lighting and local shadows | [lighting.md](lighting.md), [shadows.md](shadows.md), [CLOUD_SHADOWS.md](CLOUD_SHADOWS.md), [WATER_CAUSTICS.md](WATER_CAUSTICS.md), [GOD_RAYS.md](GOD_RAYS.md) |
-| Resource lifetime | [memory.md](memory.md) |
-| Benchmarks and evidence rules | [BENCHMARKING.md](BENCHMARKING.md) |
-| Global illumination plan and stage contracts | [GLOBAL_ILLUMINATION_PLAN.md](GLOBAL_ILLUMINATION_PLAN.md), [GI_G0.md](GI_G0.md), [GI_G1.md](GI_G1.md), [GI_G2.md](GI_G2.md), [GI_G3.md](GI_G3.md), [GI_G4.md](GI_G4.md), [GI_G5.md](GI_G5.md), [GI_G6.md](GI_G6.md) |
-| Temporal scaling and DRS | [TEMPORAL_UPSCALING_DRS.md](TEMPORAL_UPSCALING_DRS.md) |
-| Frame-interpolation cadence | [promotion-frame-scheduler.md](promotion-frame-scheduler.md) |
-| Current technical priorities | [../TECH_DEBT.md](../TECH_DEBT.md) |
-| Accepted and rejected performance work | [../OptimizationHistory.md](../OptimizationHistory.md) |
-| Product direction and acceptance boundaries | [ROADMAP.md](ROADMAP.md), [../FUTURE_RENDERING.md](../FUTURE_RENDERING.md) |
+| Start a review, select tests or reproduce a lighting issue | [Agent workflows](AGENT_WORKFLOWS.md) |
+| Find a Swift export, its Java binding or the owner of a GPU operation | [Native code map](NATIVE_MAP.md) |
+| Follow a frame from Minecraft to Metal | [Architecture](architecture.md) · [Metal backend](metal-renderer.md) · [Resource lifetime](memory.md) |
+| Change shader inputs or materials | [Terrain ABI](terrain-shader-abi.md) · [LabPBR](LABPBR.md) · [HDR](HDR.md) · [Visual styles](VISUAL_STYLES.md) |
+| Render distant terrain on Metal | [Distant Horizons](DISTANT_HORIZONS.md) |
+| Trace light or shadow errors | [Lighting](lighting.md) · [Shadows](shadows.md) · [Cloud shadows](CLOUD_SHADOWS.md) · [Global illumination](GI.md) |
+| Work on atmospheric or water effects | [God rays](GOD_RAYS.md) · [Local sources](GOD_RAYS_LOCAL_SOURCES.md) · [Caustics](WATER_CAUSTICS.md) · [Reflections](REFLECTIONS_RANGE.md) |
+| Debug scaling, interpolation or display cadence | [Temporal and DRS](TEMPORAL_UPSCALING_DRS.md) · [Frame scheduler](promotion-frame-scheduler.md) |
+| Investigate performance | [Profiling](performance.md) · [Measurement protocol](BENCHMARKING.md) · [Decision log](../OptimizationHistory.md) |
+| Evaluate an old experiment | [Baseline decisions](BASELINE.md) · [Open engineering risks](../TECH_DEBT.md) |
 
-Rules for maintaining this set:
+## What belongs here
 
-- Put a repeatable operating contract here, not a per-run report or a task
-  prompt.
-- Put open, actionable risks in `TECH_DEBT.md`.
-- Put a performance decision, its date, method, effect and disposition in
-  `OptimizationHistory.md`; old entries remain as history.
-- Delete superseded reports after their durable conclusion is recorded in one
-  of those documents. Do not keep two documents claiming to be canonical.
+Keep one page per active contract. Update it with the code and use relative
+links. Record unresolved risks and a way to check them in the debt register.
+Record measured outcomes, rollbacks and conditions for retry in the decision
+log. Date evidence and name the tested version. Keep raw captures, generated
+projects, old patch sets and task transcripts outside this guide.
+
+Some GI documents are inputs to automated checks. The [GI guide](GI.md)
+distinguishes them from current runtime instructions. Historical commands in
+measurement reports apply only to their original revision.
+
+After staging documentation changes, run `python3 tools/check_doc_links.py`
+to catch missing or untracked file targets. The check covers inline relative
+links. Review section anchors and external URLs separately.

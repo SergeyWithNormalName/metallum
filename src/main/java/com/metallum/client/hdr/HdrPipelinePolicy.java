@@ -143,6 +143,12 @@ public final class HdrPipelinePolicy {
             final String fragmentShaderNamespace,
             final String fragmentShaderPath
     ) {
+        if (DistantHorizonsShaders.NAMESPACE.equals(pipelineNamespace)
+                && DistantHorizonsShaders.NAMESPACE.equals(vertexShaderNamespace)
+                && DistantHorizonsShaders.NAMESPACE.equals(fragmentShaderNamespace)
+                && DistantHorizonsShaders.scenePass(pipelinePath, vertexShaderPath, fragmentShaderPath)) {
+            return Role.SCENE_POST;
+        }
         if ("minecraft".equals(pipelineNamespace)
                 && "pipeline/lightmap".equals(pipelinePath)
                 && "minecraft".equals(fragmentShaderNamespace)

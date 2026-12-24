@@ -1,0 +1,57 @@
+{
+  "schema": "metallum-ordinary-stone-cave-preparation-v1",
+  "id": "ordinary-stone-cave-v1",
+  "applies_to_routes": [
+    {
+      "id": "gi-quality-cave-v1",
+      "sha256": "495e23758958739755ba6d7512683f90e5724312cf96fd44a767397f5c108913"
+    },
+    {
+      "id": "gi-scene-stone-cave-v1",
+      "sha256": "a2ebac3e6561232ba05bc6ea806816c0d85c7dd490eb2c65813693d7533a6cc1"
+    }
+  ],
+  "fixture": {
+    "id": "hdrtest-static-v1",
+    "sha256": "a4a7e4fa34bed9e335856bc88f7ad1035ae1ba68e28851906ccaf9a65911e3c5"
+  },
+  "clone_only": true,
+  "before_route_ready": true,
+  "world_mutation": "deterministic block layout inside the isolated APFS clone only; both GI arms run the same setup",
+  "outer_bounds_inclusive": [98, 47, -109, 108, 55, -99],
+  "cavity_bounds_inclusive": [99, 48, -108, 107, 54, -100],
+  "cavity_dimensions": [9, 7, 9],
+  "player_feet": [103.5, 48.0, -104.5],
+  "player_eye_approx": [103.5, 49.62, -104.5],
+  "rotation": {"yaw": 72.0, "pitch": 20.0},
+  "blocks": {
+    "cavity": "minecraft:air",
+    "outer_shell": "minecraft:stone",
+    "floor": "minecraft:cobblestone",
+    "ceiling": "minecraft:deepslate",
+    "pillar_bounds_inclusive": [102, 48, -106, 102, 51, -106],
+    "pillar": "minecraft:stone",
+    "single_torch": [100, 48, -104],
+    "torch_support": [100, 47, -104],
+    "wall_vein_bounds_inclusive": [99, 49, -106, 99, 51, -103],
+    "wall_vein": "minecraft:calcite"
+  },
+  "camera_path": {
+    "start_frame": 620,
+    "end_frame_exclusive": 780,
+    "translation_radius": 0.0,
+    "yaw_amplitude_degrees": 2.0,
+    "pitch_amplitude_degrees": 1.0,
+    "period_frames": 120,
+    "per_frame_no_collision_required": true
+  },
+  "preparation_checks": [
+    "outer bounds are loaded in the same chunk before writes",
+    "all target cells are set to the canonical block from this manifest",
+    "torch survives above its cobblestone support",
+    "player bounding box is clear at the route pose and all camera path poses",
+    "the route torch position remains unchanged through both arms",
+    "the original fixture world hash is untouched"
+  ],
+  "camera_review_note": "The camera faces the torch-side wall vein. The stone pillar is offset from the player body; the route path is rotation-only and collision-checked. This is an ordinary authored cave scene, not the dedicated pixel-proof reflector rig."
+}

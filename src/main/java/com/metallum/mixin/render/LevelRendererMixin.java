@@ -1,12 +1,16 @@
 package com.metallum.mixin.render;
 
 import com.metallum.client.hdr.HdrSceneState;
+import com.metallum.client.metal.render.HalfDiffuseRenderer;
+import com.metallum.client.metal.render.SparseSolidMissCapture;
 import com.metallum.client.hdr.MetallumMaterialState;
 import com.metallum.client.metal.render.MetalGpuTiming;
 import com.metallum.client.metal.render.MetalGpuTimingStage;
 import com.metallum.client.metal.render.PlanarReflectionRenderer;
 import com.metallum.client.metal.render.ScreenSpaceReflectionRenderer;
 import com.metallum.client.metal.render.SunShadowRenderer;
+import com.metallum.client.metal.render.WaterHiZReflectionRenderer;
+import com.metallum.client.metal.render.WaterReducedReflectionRenderer;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.framegraph.FrameGraphBuilder;
@@ -43,6 +47,9 @@ abstract class LevelRendererMixin {
             final ChunkSectionsToRender chunkSectionsToRender,
             final CallbackInfo ci
     ) {
+        WaterReducedReflectionRenderer.beginFrame();
+        HalfDiffuseRenderer.beginFrame();
+        WaterHiZReflectionRenderer.beginFrame(levelRenderState.cameraRenderState);
         ScreenSpaceReflectionRenderer.beginFrame();
         this.metallum$pendingSunShadowPass = SunShadowRenderer.addFramePass(
                 frame,
@@ -125,7 +132,54 @@ abstract class LevelRendererMixin {
                 : MetalGpuTimingStage.WORLD_OPAQUE;
         MetalGpuTiming.begin(stage);
         try {
-            sections.renderGroup(group, sampler);
+            if (group == ChunkSectionLayerGroup.TRANSLUCENT && !PlanarReflectionRenderer.isRendering()) {
+                var minecraft = net.minecraft.client.Minecraft.getInstance();
+                if (minecraft.gameRenderer != null) {
+                    var scene = minecraft.gameRenderer.mainRenderTarget();
+                    var target = WaterReducedReflectionRenderer.beginCapture(scene, true);
+                    if (target != null) {
+                        boolean completed = false;
+                        MetalGpuTiming.begin(MetalGpuTimingStage.WATER_REFLECTION_CAPTURE);
+                        try {
+                            if (WaterReducedReflectionRenderer.capturesOpaque())
+                                sections.renderGroup(ChunkSectionLayerGroup.OPAQUE, sampler);
+                            if (WaterReducedReflectionRenderer.capturesWater()) sections.renderGroup(group, sampler);
+                            completed = true;
+                        } catch (RuntimeException failure) {
+                            WaterReducedReflectionRenderer.fail(failure);
+                        } finally {
+                            WaterReducedReflectionRenderer.endCapture(completed, scene);
+                            MetalGpuTiming.begin(stage);
+                        }
+                    }
+                }
+            }
+            if (group == ChunkSectionLayerGroup.OPAQUE && HalfDiffuseRenderer.ENABLED) {
+                var minecraft = net.minecraft.client.Minecraft.getInstance();
+                if (minecraft.gameRenderer != null) {
+                    boolean completed = false;
+                    try {
+                        if (HalfDiffuseRenderer.begin(minecraft.gameRenderer.mainRenderTarget())) {
+                            sections.renderGroup(group, sampler);
+                            completed = true;
+                        }
+                    } catch (RuntimeException failure) {
+                        HalfDiffuseRenderer.fail(failure);
+                    } finally {
+                        HalfDiffuseRenderer.finish(completed);
+                    }
+                }
+            }
+            var renderer = net.minecraft.client.Minecraft.getInstance().gameRenderer;
+            boolean sparse = group == ChunkSectionLayerGroup.OPAQUE && renderer != null
+                    && SparseSolidMissCapture.begin(renderer.mainRenderTarget());
+            boolean rendered = false;
+            try {
+                sections.renderGroup(group, sampler);
+                rendered = true;
+            } finally {
+                if (sparse) SparseSolidMissCapture.finish(rendered);
+            }
         } finally {
             MetalGpuTiming.end();
         }

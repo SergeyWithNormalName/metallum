@@ -1,0 +1,365 @@
+#ifndef METALLUM_COLOR_GRADING_COMMON_METALH
+#define METALLUM_COLOR_GRADING_COMMON_METALH
+
+#include <metal_stdlib>
+using namespace metal;
+
+struct ColorGradingUniforms {
+  uint tonemapOperator;      // 0=VANILLA, 1=FILMIC, 2=PBR_NEUTRAL, 3=ACES, 4=AGX
+  float exposureEv;          // [-3.0, +3.0]
+  uint autoExposureEnabled;  // 0 or 1
+  float autoExposureMinEv;
+
+  float autoExposureMaxEv;
+  float autoExposureSpeed;
+  float contrast;            // [0.5, 1.8]
+  float saturation;          // [0.0, 2.0]
+
+  float vibrance;            // [-1.0, 1.0]
+  float whiteBalanceTemp;    // [-1.0, 1.0]
+  float whiteBalanceTint;    // [-1.0, 1.0]
+  float vignetteStrength;    // [0.0, 1.0]
+
+  float lutStrength;         // [0.0, 1.0]
+  float lutSize;             // N (2..65 when active)
+  float _padding0;
+  float _padding1;
+
+  float4 lutDomainMin;       // xyz = min, w = active flag (1.0 / 0.0)
+  float4 lutDomainMax;       // xyz = max, w = 0.0
+};
+
+struct ColorGradingAutoExposureState {
+  float smoothedEv;
+  float lastKeyLog2;
+  uint valid;
+  uint _padding0;
+};
+
+static inline float3 metallum_finite_or_zero(float3 value) {
+  return select(float3(0.0), value, isfinite(value));
+}
+
+static inline float3 metallum_finite_nonnegative(float3 value) {
+  return max(metallum_finite_or_zero(value), 0.0);
+}
+
+static inline float metallum_safe_headroom(float value) {
+  return isfinite(value) ? clamp(value, 1.0, 8.0) : 1.0;
+}
+
+static inline float3 metallum_sanitize_output(float3 value, float headroom) {
+  return clamp(
+    metallum_finite_or_zero(value),
+    0.0,
+    metallum_safe_headroom(headroom)
+  );
+}
+
+static inline float3 metallum_srgb_to_linear(float3 encoded, bool extendedRange) {
+  encoded = metallum_finite_or_zero(encoded);
+  float3 magnitude = extendedRange ? abs(encoded) : clamp(encoded, 0.0, 1.0);
+  float3 low = magnitude / 12.92;
+  float3 high = pow((magnitude + 0.055) / 1.055, float3(2.4));
+  float3 decoded = select(high, low, magnitude <= float3(0.04045));
+  return extendedRange ? copysign(decoded, encoded) : decoded;
+}
+
+static inline float3 metallum_linear_to_srgb(float3 linearValue) {
+  linearValue = metallum_finite_or_zero(linearValue);
+  float3 bounded = clamp(linearValue, 0.0, 1.0);
+  float3 low = bounded * 12.92;
+  float3 high = 1.055 * pow(bounded, float3(1.0 / 2.4)) - 0.055;
+  return select(high, low, bounded <= float3(0.0031308));
+}
+
+static inline float metallum_luminance(float3 color) {
+  return dot(metallum_finite_nonnegative(color), float3(0.2126, 0.7152, 0.0722));
+}
+
+static inline float metallum_peak_metric(float3 color) {
+  return max(color.r, max(color.g, color.b));
+}
+
+static inline float3 metallum_fit_sdr_highlight(float3 color) {
+  color = metallum_finite_nonnegative(color);
+  // Fit all three channels together to preserve the hue above SDR white.
+  return color / max(1.0, metallum_peak_metric(color));
+}
+
+static inline float3 metallum_map_to_headroom(float3 color, float headroom) {
+  headroom = metallum_safe_headroom(headroom);
+  if (headroom <= 1.0001) {
+    return metallum_fit_sdr_highlight(color);
+  }
+
+  color = metallum_finite_nonnegative(color);
+  float peak = metallum_peak_metric(color);
+  float knee = 1.0 + 0.65 * (headroom - 1.0);
+  if (peak > knee) {
+    float span = max(headroom - knee, 1e-5);
+    float mappedPeak = knee + span * (1.0 - exp(-(peak - knee) / span));
+    color *= mappedPeak / max(peak, 1e-6);
+  }
+  return color;
+}
+
+static inline float3 metallum_apply_white_balance(float3 color, float temp, float tint) {
+  color = metallum_finite_nonnegative(color);
+  if (abs(temp) <= 1.0e-4 && abs(tint) <= 1.0e-4) {
+    return color;
+  }
+  float t = clamp(temp, -1.0, 1.0);
+  float g = clamp(tint, -1.0, 1.0);
+  float3 wbScale = float3(
+    exp2(t * 0.35 + g * 0.20),
+    exp2(-g * 0.30),
+    exp2(-t * 0.35 + g * 0.20)
+  );
+  float wbLum = max(dot(wbScale, float3(0.2126, 0.7152, 0.0722)), 1.0e-4);
+  wbScale /= wbLum;
+  return max(color * wbScale, 0.0);
+}
+
+static inline float3 metallum_apply_contrast_sat_vib(
+  float3 color,
+  float contrast,
+  float saturation,
+  float vibrance
+) {
+  color = metallum_finite_nonnegative(color);
+  if (abs(contrast - 1.0) > 1.0e-4) {
+    constexpr float pivot = 0.18;
+    float c = clamp(contrast, 0.5, 1.8);
+    color = pivot * pow(max(color / pivot, 0.0), float3(c));
+  }
+  if (abs(saturation - 1.0) > 1.0e-4) {
+    float s = clamp(saturation, 0.0, 2.0);
+    float y = metallum_luminance(color);
+    color = max(mix(float3(y), color, s), 0.0);
+  }
+  if (abs(vibrance) > 1.0e-4) {
+    float v = clamp(vibrance, -1.0, 1.0);
+    float maxC = max(color.r, max(color.g, color.b));
+    float minC = min(color.r, min(color.g, color.b));
+    float satApprox = (maxC - minC) / max(maxC, 1.0e-4);
+    float weight = 1.0 - clamp(satApprox, 0.0, 1.0);
+    float y = metallum_luminance(color);
+    color = max(mix(float3(y), color, 1.0 + v * weight), 0.0);
+  }
+  return metallum_finite_nonnegative(color);
+}
+
+static inline float3 metallum_hable_partial(float3 x) {
+  float3 num = x * (0.15 * x + 0.05) + 0.004;
+  float3 den = x * (0.15 * x + 0.50) + 0.06;
+  return num / max(den, float3(1.0e-5)) - (0.02 / 0.30);
+}
+
+static inline float3 metallum_tonemap_filmic_sdr(float3 x) {
+  x = metallum_finite_nonnegative(x);
+  float3 curr = metallum_hable_partial(x * 2.0);
+  float3 whiteScale = 1.0 / max(metallum_hable_partial(float3(11.2)), float3(1.0e-5));
+  return clamp(curr * whiteScale, 0.0, 1.0);
+}
+
+static inline float3 metallum_tonemap_pbr_neutral_sdr(float3 color) {
+  color = metallum_finite_nonnegative(color);
+  constexpr float startCompression = 0.8 - 0.04;
+  constexpr float desaturation = 0.15;
+  float xMin = min(color.r, min(color.g, color.b));
+  float offset = xMin < 0.08 ? xMin - 6.25 * xMin * xMin : 0.04;
+  color -= offset;
+  float peak = max(color.r, max(color.g, color.b));
+  if (peak < startCompression) {
+    return clamp(color, 0.0, 1.0);
+  }
+  constexpr float d = 1.0 - startCompression;
+  float newPeak = 1.0 - d * d / max(peak + d - startCompression, 1.0e-5);
+  color *= newPeak / max(peak, 1.0e-6);
+  float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+  return clamp(mix(color, float3(newPeak), g), 0.0, 1.0);
+}
+
+static inline float3 metallum_tonemap_aces_sdr(float3 x) {
+  x = metallum_finite_nonnegative(x);
+  float3 a = x * (2.51 * x + 0.03);
+  float3 b = x * (2.43 * x + 0.59) + 0.14;
+  return clamp(a / max(b, float3(1.0e-5)), 0.0, 1.0);
+}
+
+static inline float3 metallum_tonemap_agx_sdr(float3 x) {
+  x = metallum_finite_nonnegative(x);
+  const float3x3 agxInset = float3x3(
+    float3(0.842479062253094,  0.0423282422610123, 0.0423756549057051),
+    float3(0.0784335999999992, 0.878468636469772,  0.0784336),
+    float3(0.0792237451477643, 0.0791661274605434, 0.879142973793104)
+  );
+  const float3x3 agxOutset = float3x3(
+    float3( 1.19687900512017,   -0.0528968517574562, -0.0529716355144438),
+    float3(-0.0980208811401368,  1.15190312990417,   -0.0980434501171241),
+    float3(-0.0990297440797205, -0.0989611768448433,  1.15107367264116)
+  );
+  float3 v = max(agxInset * x, 0.0);
+  constexpr float minEv = -12.47393;
+  constexpr float maxEv = 4.026069;
+  v = clamp(log2(max(v, 1.0e-10)), minEv, maxEv);
+  v = (v - minEv) / (maxEv - minEv);
+  float3 v2 = v * v;
+  float3 v4 = v2 * v2;
+  float3 mapped = 15.5 * v4 * v2
+    - 40.14 * v4 * v
+    + 31.96 * v4
+    - 6.868 * v2 * v
+    + 0.4298 * v2
+    + 0.1191 * v
+    - 0.00232;
+  mapped = clamp(agxOutset * mapped, 0.0, 1.0);
+  return pow(mapped, float3(2.2));
+}
+
+static inline float3 metallum_apply_tonemap(float3 linearColor, uint op, float headroom) {
+  linearColor = metallum_finite_nonnegative(linearColor);
+  headroom = metallum_safe_headroom(headroom);
+  if (op == 0u) {
+    return metallum_map_to_headroom(linearColor, headroom);
+  }
+  float3 sdr;
+  if (op == 1u) {
+    sdr = metallum_tonemap_filmic_sdr(linearColor);
+  } else if (op == 2u) {
+    sdr = metallum_tonemap_pbr_neutral_sdr(linearColor);
+  } else if (op == 3u) {
+    sdr = metallum_tonemap_aces_sdr(linearColor);
+  } else {
+    sdr = metallum_tonemap_agx_sdr(linearColor);
+  }
+  if (headroom <= 1.0001) {
+    return sdr;
+  }
+  float peak = metallum_peak_metric(linearColor);
+  float hdrMask = smoothstep(1.0, 1.0 + max(headroom, 2.0), peak);
+  float hdrScale = 1.0 + (headroom - 1.0) * hdrMask;
+  return metallum_map_to_headroom(sdr * hdrScale, headroom);
+}
+
+static inline float3 metallum_apply_lut_3d_params(
+  float3 linearColor,
+  float lutStrength,
+  float lutSize,
+  float4 lutDomainMin,
+  float4 lutDomainMax,
+  texture3d<float> lutTexture,
+  sampler lutSampler
+) {
+  if (lutDomainMin.w < 0.5 || lutStrength <= 1.0e-4 || lutSize < 2.0) {
+    return linearColor;
+  }
+  float peak = metallum_peak_metric(linearColor);
+  float scale = peak > 1.0 ? peak : 1.0;
+  float3 unitLinear = clamp(linearColor / scale, 0.0, 1.0);
+  float3 srgbIn = metallum_linear_to_srgb(unitLinear);
+  float3 domainSpan = max(lutDomainMax.xyz - lutDomainMin.xyz, float3(1.0e-5));
+  float3 normalized = clamp((srgbIn - lutDomainMin.xyz) / domainSpan, 0.0, 1.0);
+  float n = clamp(lutSize, 2.0, 65.0);
+  float3 uvw = (normalized * (n - 1.0) + 0.5) / n;
+  float3 lutSrgb = clamp(lutTexture.sample(lutSampler, uvw).rgb, 0.0, 1.0);
+  float3 lutLinear = metallum_srgb_to_linear(lutSrgb, false) * scale;
+  float strength = clamp(lutStrength, 0.0, 1.0);
+  return metallum_finite_nonnegative(mix(linearColor, lutLinear, strength));
+}
+
+static inline float3 metallum_apply_lut_3d(
+  float3 linearColor,
+  constant ColorGradingUniforms& grading,
+  texture3d<float> lutTexture,
+  sampler lutSampler
+) {
+  return metallum_apply_lut_3d_params(
+    linearColor,
+    grading.lutStrength,
+    grading.lutSize,
+    grading.lutDomainMin,
+    grading.lutDomainMax,
+    lutTexture,
+    lutSampler
+  );
+}
+
+static inline float3 metallum_apply_vignette(float3 color, float2 uv, float vignetteStrength) {
+  if (vignetteStrength <= 1.0e-4) {
+    return color;
+  }
+  float2 centered = (uv - 0.5) * float2(1.15, 1.0);
+  float dist = length(centered);
+  float vig = smoothstep(0.32, 0.92, dist);
+  return max(color * (1.0 - vig * clamp(vignetteStrength, 0.0, 1.0) * 0.85), 0.0);
+}
+
+static inline float3 metallum_grade_linear_world_values(
+  float3 linearRadiance,
+  float2 uv,
+  float headroom,
+  uint tonemapOperator,
+  float exposureEv,
+  float contrast,
+  float saturation,
+  float vibrance,
+  float whiteBalanceTemp,
+  float whiteBalanceTint,
+  float vignetteStrength,
+  float lutStrength,
+  float lutSize,
+  float4 lutDomainMin,
+  float4 lutDomainMax,
+  texture3d<float> lutTexture,
+  sampler lutSampler
+) {
+  float totalEv = isfinite(exposureEv) ? clamp(exposureEv, -6.0, 6.0) : 0.0;
+  float3 color = metallum_finite_nonnegative(linearRadiance);
+  if (abs(totalEv) > 1.0e-4) {
+    color *= exp2(totalEv);
+  }
+  color = metallum_apply_white_balance(color, whiteBalanceTemp, whiteBalanceTint);
+  color = metallum_apply_contrast_sat_vib(color, contrast, saturation, vibrance);
+  color = metallum_apply_tonemap(color, tonemapOperator, headroom);
+  color = metallum_apply_lut_3d_params(color, lutStrength, lutSize, lutDomainMin, lutDomainMax, lutTexture, lutSampler);
+  color = metallum_apply_vignette(color, uv, vignetteStrength);
+  return metallum_sanitize_output(color, headroom);
+}
+
+static inline float3 metallum_grade_linear_world(
+  float3 linearRadiance,
+  float2 uv,
+  float headroom,
+  constant ColorGradingUniforms& grading,
+  constant ColorGradingAutoExposureState& autoExposure,
+  texture3d<float> lutTexture,
+  sampler lutSampler
+) {
+  float totalEv = isfinite(grading.exposureEv) ? clamp(grading.exposureEv, -3.0, 3.0) : 0.0;
+  if (grading.autoExposureEnabled != 0u && autoExposure.valid != 0u && isfinite(autoExposure.smoothedEv)) {
+    totalEv = clamp(totalEv + autoExposure.smoothedEv, -6.0, 6.0);
+  }
+  return metallum_grade_linear_world_values(
+    linearRadiance,
+    uv,
+    headroom,
+    grading.tonemapOperator,
+    totalEv,
+    grading.contrast,
+    grading.saturation,
+    grading.vibrance,
+    grading.whiteBalanceTemp,
+    grading.whiteBalanceTint,
+    grading.vignetteStrength,
+    grading.lutStrength,
+    grading.lutSize,
+    grading.lutDomainMin,
+    grading.lutDomainMax,
+    lutTexture,
+    lutSampler
+  );
+}
+
+#endif

@@ -26,11 +26,16 @@ import com.metallum.client.voxel.VoxelShadowCacheMirror;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 
+import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +57,12 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
     static final int PRODUCTION_ENCODER_COUNT = 2;
     static final int RESIDENT_PSO_COUNT = 1;
     static final int MAX_DYNAMIC_DISPATCH_COUNT = 1;
+
+    private static final int PROXY_BOUND_COMPONENTS = 7;
+    private static final int PROXY_BOUND_ULP = 6;
+    private static final ThreadLocal<ProxyMaskScratch> PROXY_MASK_SCRATCH =
+            ThreadLocal.withInitial(ProxyMaskScratch::new);
+
 
     record PreparedFrame(
             boolean active,
@@ -184,20 +195,26 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
     private final MetalGpuBuffer shadowReferenceRing;
     private final LocalVoxelShadowAtlasResidency residency;
     private final DynamicShadowAdmission dynamicAdmission = new DynamicShadowAdmission();
+    private final DynamicShadowAdmission.TrackedIndex dynamicTrackedIndex =
+            new DynamicShadowAdmission.TrackedIndex();
     private final DynamicVoxelShadowGpuResources dynamicBackend;
     private final ThreadPoolExecutor cacheWorkers;
     private final ThreadPoolExecutor cacheRefreshWorkers;
-    private final Map<Long, ResidentPage> residents = new HashMap<>();
+    private final Long2ObjectOpenHashMap<ResidentPage> residents = new Long2ObjectOpenHashMap<>();
+    private final IdentityHashMap<ResidentPage, Boolean> frameGeometryMemo = new IdentityHashMap<>();
+    private VoxelShadowCacheMirror.Snapshot frameGeometryMirror;
+    // Render-thread scratch only; never escapes to asynchronous page builders.
+    private final LongOpenHashSet retainedLightIds = new LongOpenHashSet(4096);
     private final LinkedHashMap<Long, BuildTicket> builds = new LinkedHashMap<>();
     private final LinkedHashMap<Long, AtlasUpload> uploads = new LinkedHashMap<>();
     private final Map<Long, BuildFailure> failedBuilds = new HashMap<>();
-    private final Set<Long> capacityBlockedBuilds = new HashSet<>();
+    private final LongOpenHashSet capacityBlockedBuilds = new LongOpenHashSet();
     /** Last foreground admission per source; retained while visible to prevent refresh starvation. */
     private final Map<Long, Long> refreshLastScheduledSubmit = new HashMap<>();
     /** Target -> fence after a deliberately retired page can provide replacement capacity. */
     private final Map<Long, Long> capacityRecoveryAfterSubmit = new HashMap<>();
     /** Visible sources intentionally evicted for recovery may consume the protected scratch. */
-    private final Set<Long> evictedRecoveryTargets = new HashSet<>();
+    private final LongOpenHashSet evictedRecoveryTargets = new LongOpenHashSet();
     /** Exact steady-state snapshot which may wait for a real atlas-capacity event. */
     private CapacityWaitSnapshot capacityWaitSnapshot;
     /** Cumulative proof that the event-driven wait removed a redundant scheduler scan. */
@@ -262,7 +279,8 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             params = new MetalGpuBuffer(
                     device,
                     GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
-                    budget.paramsRingBytes()
+                    SignedMetalLabPacketLayout.allocationBytes(budget.paramsRingBytes(),
+                            com.metallum.client.metal.render.bridge.SignedMetalLabNative.requested())
             );
             proxies = new MetalGpuBuffer(
                     device,
@@ -298,6 +316,10 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                         failure
                 );
             }
+            if (com.metallum.client.metal.render.bridge.SignedMetalLabNative.requested()) {
+                Metallum.LOGGER.info("Signed roughness lab reused L6 parameter allocation: ordinary_bytes={} lab_suffix_bytes={}",
+                        budget.paramsRingBytes(), SignedMetalLabPacketLayout.SUFFIX_BYTES);
+            }
             return new LocalVoxelShadowGpuResources(
                     generation, budget, params, proxies, atlas, references, dynamic
             );
@@ -329,6 +351,22 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         return this.budget;
     }
 
+    /** Exact private owner only. Generic dynamic buffers are not accepted as packet authority.
+     * The L6 writer maps only the ordinary768B body; it never touches this suffix. A future
+     * orphaning write invalidates the generation owner's captured native handle. */
+    boolean hasSignedMetalLabPacketTail() {
+        return !this.closed && !this.paramsRing.isClosed() && this.paramsRing.hasCpuVisibleStorage()
+                && this.paramsRing.size() == SignedMetalLabPacketLayout.allocationBytes(this.budget.paramsRingBytes(), true);
+    }
+
+    MetalGpuBuffer signedMetalLabPacketRing() {
+        return hasSignedMetalLabPacketTail() ? this.paramsRing : null;
+    }
+
+    long signedMetalLabPacketBase(MetalGpuBuffer ring) {
+        return ring == this.paramsRing && hasSignedMetalLabPacketTail() ? this.budget.paramsRingBytes() : -1;
+    }
+
     long capacityWaitSkips() {
         return this.capacityWaitSkips;
     }
@@ -338,7 +376,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         return Math.addExact(
                 Math.addExact(
                         LocalVoxelShadowLayout.PARAMS_BYTES,
-                        LocalVoxelShadowLayout.PROXY_PACKET_BYTES
+                        LocalVoxelShadowLayout.PROXY_SLOT_BYTES
                 ),
                 descriptorSlotBytes(budget)
         );
@@ -349,7 +387,8 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             final VoxelOccupancyGpuResources voxelResources,
             final VoxelClipmapSnapshot snapshot,
             final EntityShadowProxySnapshot proxySnapshot,
-            final LightFrameSnapshot lightSnapshot
+            final LightFrameSnapshot lightSnapshot,
+            final boolean dynamicShadows
     ) {
         ensureOpen();
         Objects.requireNonNull(frame, "frame");
@@ -378,15 +417,21 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 (long) slot * LocalVoxelShadowLayout.PARAMS_BYTES,
                 LocalVoxelShadowLayout.PARAMS_BYTES
         ).order(ByteOrder.nativeOrder());
-        long proxySlotBytes = LocalVoxelShadowLayout.PROXY_PACKET_BYTES;
+        long proxySlotBytes = LocalVoxelShadowLayout.PROXY_SLOT_BYTES;
         ByteBuffer proxies = this.proxyRing.sliceStorage(
                 (long) slot * proxySlotBytes,
-                proxySlotBytes
+                LocalVoxelShadowLayout.PROXY_PACKET_BYTES
         ).order(ByteOrder.nativeOrder());
+        if (HalfDiffuseRenderer.needsDynamicList(submitIndex)) {
+            ByteBuffer tail = this.proxyRing.sliceStorage(
+                    (long) slot * LocalVoxelShadowLayout.PROXY_SLOT_BYTES + LocalVoxelShadowLayout.PROXY_PACKET_BYTES,
+                    LocalVoxelShadowLayout.HALF_DIFFUSE_PROXY_BYTES).order(ByteOrder.nativeOrder());
+            int count = HalfDiffuseDynamicLights.pack(tail, frame.frameId(), lights, frame.currentCameraPosition());
+            HalfDiffuseRenderer.observeDynamicList(submitIndex, count);
+        }
         ByteBuffer descriptors = descriptorSlot(slot);
         zero(params);
         zero(proxies);
-        zero(descriptors);
 
         CameraParts camera = cameraParts(frame.currentCameraPosition());
         this.boundVoxelResources = voxelResources;
@@ -405,6 +450,8 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 this.budget.totalVisibilityAtlasBytes()
                         / LocalVoxelShadowAtlasLayout.HIT_STRIDE_BYTES
         );
+        // Active frames initialize the slot in packFrameDescriptors.
+        if (!voxelActive) zero(descriptors);
         int proxyCount = packFrameParameters(
                 params,
                 proxies,
@@ -443,19 +490,20 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         }
 
         VoxelShadowCacheMirror.Snapshot mirror = null;
-        List<FrameLight> frameLights = new ArrayList<>(lights.size());
+        List<FrameLight> frameLights = List.of();
         DynamicFramePlan dynamicPlan = DynamicFramePlan.empty();
         try {
             if (voxelActive) {
-                boolean staticOnly = DynamicShadowAdmission.isStaticOnly(lights);
+                boolean staticOnly = !dynamicShadows || DynamicShadowAdmission.isStaticOnly(lights);
                 mirror = VoxelShadowCacheMirror.global().snapshot(snapshot);
                 if (mirror == null) {
                     mirror = VoxelShadowCacheMirror.global().latestAcceptedSnapshot(snapshot);
                 }
                 VoxelClipmapSnapshot acceptedSnapshot = mirror == null
                         ? snapshot : mirror.clipmap();
+                this.frameGeometryMirror = mirror;
                 frameLights = describeFrameLights(
-                        lights, acceptedSnapshot, mirror, frame.currentCameraPosition()
+                        lights, acceptedSnapshot, mirror, frame.currentCameraPosition(), dynamicShadows
                 );
                 dynamicPlan = prepareDynamicFrame(
                         frameLights,
@@ -494,6 +542,9 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             );
             packFailClosedDescriptors(descriptors, lights.size());
             Metallum.LOGGER.warn("L6 resident-atlas frame failed closed", failure);
+        } finally {
+            this.frameGeometryMirror = null;
+            this.frameGeometryMemo.clear();
         }
 
         DescriptorCoverage coverage = descriptorCoverage(descriptors, lights.size());
@@ -504,7 +555,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 submitIndex, slot, List.copyOf(frameLights), mirror, voxelActive, dynamicPlan
         );
         this.prepared = preparedFrame(
-                voxelActive, proxyCount, submitIndex, coverage, frameLights, 0, 0L,
+                voxelActive, proxyCount, submitIndex, coverage, countCacheCovered(frameLights), 0, 0L,
                 dynamicPlan, false, false
         );
         return this.prepared;
@@ -590,7 +641,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 if (upload.request().foreground()
                         && this.residency.retiredPageCount() == 0) {
                     scheduleCapacityRecoveryEviction(
-                            current, context.lights(), requiredBytes,
+                            current, context.lights(), context.mirror(), requiredBytes,
                             context.submitIndex()
                     );
                 }
@@ -603,7 +654,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 if (upload.request().foreground()
                         && this.residency.retiredPageCount() == 0) {
                     scheduleCapacityRecoveryEviction(
-                            current, context.lights(), requiredBytes,
+                            current, context.lights(), context.mirror(), requiredBytes,
                             context.submitIndex()
                     );
                 }
@@ -722,7 +773,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 this.prepared.proxyCount(),
                 context.submitIndex(),
                 coverage,
-                context.lights(),
+                this.prepared.cacheCoveredLights(),
                 uploaded,
                 uploadedBytes,
                 dynamicPlan,
@@ -751,6 +802,16 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         destination.put(payload);
     }
 
+    boolean fillSparseMissInputs(MemorySegment pairs, long submit, int slot) {
+        if (this.closed || this.prepared == null || this.prepared.submitIndex() != submit || !this.prepared.active()) return false;
+        long descriptorBytes = descriptorSlotBytes(this.budget);
+        SparseSolidMissCapture.pair(pairs, 1, this.shadowReferenceRing.nativeHandle(), slot * descriptorBytes);
+        SparseSolidMissCapture.pair(pairs, 2, this.visibilityAtlas.nativeHandle(), 0);
+        SparseSolidMissCapture.pair(pairs, 3, this.proxyRing.nativeHandle(), (long) slot * LocalVoxelShadowLayout.PROXY_SLOT_BYTES);
+        SparseSolidMissCapture.pair(pairs, 4, this.paramsRing.nativeHandle(), (long) slot * LocalVoxelShadowLayout.PARAMS_BYTES);
+        return true;
+    }
+
     void bind(
             final MTLRenderCommandEncoder encoder,
             final int inFlightSlot,
@@ -763,7 +824,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 || this.prepared.submitIndex() != submitIndex) {
             throw new IllegalStateException("L6 bindings are not ready for this frame");
         }
-        long proxySlotBytes = LocalVoxelShadowLayout.PROXY_PACKET_BYTES;
+        long proxySlotBytes = LocalVoxelShadowLayout.PROXY_SLOT_BYTES;
         encoder.setBuffer(
                 this.visibilityAtlas.nativeHandle(), 0L,
                 VoxelShadowBindingAbi.VISIBILITY_CACHE_BUFFER_SLOT,
@@ -793,6 +854,33 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         bindVoxelLevels(encoder);
     }
 
+    /** Optional roughness lab adapter to the EXACT params buffer/slot used by bind above.
+     * Existing submit%3 retirement owns this ring; capture does not allocate another MTLBuffer.
+     */
+    SignedMetalParams captureSignedMetalParams(long submitIndex) {
+        if (this.closed || this.prepared == null || this.prepared.submitIndex() != submitIndex
+                || this.paramsRing.isClosed() || !this.paramsRing.hasCpuVisibleStorage()) return null;
+        int slot = (int) (submitIndex % LocalVoxelShadowLayout.PARAMS_RING_SLOTS);
+        long offset = (long) slot * LocalVoxelShadowLayout.PARAMS_BYTES;
+        return new SignedMetalParams(this.generation, submitIndex, this.prepared, this.paramsRing,
+                this.paramsRing.nativeHandle(), offset,
+                this.paramsRing.sliceStorage(offset, LocalVoxelShadowLayout.PARAMS_BYTES));
+    }
+
+    boolean hasSignedMetalParams(SignedMetalParams source, long submitIndex) {
+        return source != null && !this.closed && source.submit() == submitIndex
+                && source.generation() == this.generation && source.prepared() == this.prepared
+                && this.prepared != null && this.prepared.submitIndex() == submitIndex
+                && source.buffer() == this.paramsRing && !this.paramsRing.isClosed()
+                && MetalPipelineSupport.sameHandle(source.handle(), this.paramsRing.nativeHandle())
+                && source.offset() == (submitIndex % LocalVoxelShadowLayout.PARAMS_RING_SLOTS)
+                        * LocalVoxelShadowLayout.PARAMS_BYTES;
+    }
+
+    record SignedMetalParams(long generation, long submit, PreparedFrame prepared,
+                             MetalGpuBuffer buffer, MemorySegment handle, long offset,
+                             ByteBuffer contents) {}
+
     static int vertexFieldParamsStageMask(final boolean vertexFieldRuntimeEnabled) {
         // Vertex reflection and G5 both reconstruct an exact world point from this packet's
         // current camera block/fraction. Their generated MSL owns slot 16; binding only the
@@ -808,6 +896,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         }
         this.closed = true;
         this.prepared = null;
+        this.dynamicTrackedIndex.clear();
         this.frameContext = null;
         this.boundVoxelResources = null;
         for (BuildTicket ticket : this.builds.values()) {
@@ -988,7 +1077,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
 
     static int cacheWorkerCount(final LightingPreset preset) {
         return switch (Objects.requireNonNull(preset, "preset")) {
-            case PERFORMANCE, BALANCED -> 2;
+            case PERFORMANCE, BALANCED, HIGH -> 2;
             case ULTRA -> 3;
         };
     }
@@ -996,7 +1085,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
     static int cacheRefreshWorkerCount(final LightingPreset preset) {
         return switch (Objects.requireNonNull(preset, "preset")) {
             case PERFORMANCE -> 1;
-            case BALANCED, ULTRA -> 2;
+            case BALANCED, HIGH, ULTRA -> 2;
         };
     }
 
@@ -1051,6 +1140,20 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         return pendingBytes == 0L && retiredPages == 0;
     }
 
+    /** CPU-only preparation never reserves an atlas page or evicts a resident. */
+    static boolean capacityRecoveryPreparationAllowed(
+            final long pendingBytes,
+            final int retiredPages,
+            final boolean foreground,
+            final LocalShadowSourceClass sourceClass,
+            final boolean needsActiveSlot
+    ) {
+        Objects.requireNonNull(sourceClass, "sourceClass");
+        return capacityRecoveryEvictionAllowed(pendingBytes, retiredPages)
+                && foreground && needsActiveSlot
+                && sourceClass == LocalShadowSourceClass.STATIC_CACHE;
+    }
+
     private static ThreadPoolExecutor cacheExecutor(
             final int workerCount,
             final String threadPrefix,
@@ -1076,7 +1179,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
     static UploadBudget uploadBudget(final LightingPreset preset) {
         return switch (Objects.requireNonNull(preset, "preset")) {
             case PERFORMANCE -> new UploadBudget(4, 1L << 20);
-            case BALANCED -> new UploadBudget(8, 2L << 20);
+            case BALANCED, HIGH -> new UploadBudget(8, 2L << 20);
             case ULTRA -> new UploadBudget(12, 4L << 20);
         };
     }
@@ -1084,7 +1187,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
     static long pendingPayloadBudget(final LightingPreset preset) {
         return switch (Objects.requireNonNull(preset, "preset")) {
             case PERFORMANCE -> PERFORMANCE_PENDING_PAYLOAD_BYTES;
-            case BALANCED -> BALANCED_PENDING_PAYLOAD_BYTES;
+            case BALANCED, HIGH -> BALANCED_PENDING_PAYLOAD_BYTES;
             case ULTRA -> ULTRA_PENDING_PAYLOAD_BYTES;
         };
     }
@@ -1098,24 +1201,28 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         return LocalVoxelShadowAtlasLayout.DESCRIPTOR_STATE_APPROXIMATE_DIRECT;
     }
 
-    private PreparedFrame preparedFrame(
-            final boolean active,
-            final int proxyCount,
-            final long submitIndex,
-            final DescriptorCoverage coverage,
-            final List<FrameLight> frameLights,
-            final int cacheUploads,
-            final long cacheUploadBytes,
-            final DynamicFramePlan dynamicPlan,
-            final boolean dynamicDispatchAttempted,
-            final boolean dynamicReady
-    ) {
+    private static int countCacheCovered(final List<FrameLight> frameLights) {
         int cacheCovered = 0;
         for (FrameLight frameLight : frameLights) {
             if (frameLight.cacheLevel() >= 0) {
                 cacheCovered++;
             }
         }
+        return cacheCovered;
+    }
+
+    private PreparedFrame preparedFrame(
+            final boolean active,
+            final int proxyCount,
+            final long submitIndex,
+            final DescriptorCoverage coverage,
+            final int cacheCovered,
+            final int cacheUploads,
+            final long cacheUploadBytes,
+            final DynamicFramePlan dynamicPlan,
+            final boolean dynamicDispatchAttempted,
+            final boolean dynamicReady
+    ) {
         int coverageLimited = active ? coverage.total() - cacheCovered : 0;
         DynamicShadowAdmission.Result admission = dynamicPlan.admission();
         int dynamicReadyCount = dynamicReady ? dynamicPlan.pages().size() : 0;
@@ -1174,14 +1281,16 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             final List<AdvancedLight> lights,
             final VoxelClipmapSnapshot snapshot,
             final VoxelShadowCacheMirror.Snapshot mirror,
-            final FrameState.CameraPosition camera
+            final FrameState.CameraPosition camera,
+            final boolean dynamicShadows
     ) {
         List<FrameLight> described = new ArrayList<>(lights.size());
         for (int index = 0; index < lights.size(); index++) {
             AdvancedLight light = lights.get(index);
+            boolean shadowAllowed = dynamicShadows || light.shadowSourceClass() == LocalShadowSourceClass.STATIC_CACHE;
             ResidentPage resident = resident(light.stableId());
-            boolean sameSource = resident != null
-                    && resident.lightKey().equals(CacheLightKey.of(light));
+            boolean sameSource = resident != null && resident.lightKey().matches(light);
+            CacheLightKey lightKey = sameSource ? resident.lightKey() : CacheLightKey.of(light);
             int residentEdge = sameSource ? resident.page().edge() : 0;
             double dx = light.x() - camera.x();
             double dy = light.y() - camera.y();
@@ -1191,9 +1300,9 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             int maxSteps = effectiveMaxSteps(
                     this.budget.preset(), edge, this.budget.maxSteps()
             );
-            int cacheLevel = VoxelShadowCacheBuilder.selectCacheLevel(
+            int cacheLevel = shadowAllowed ? VoxelShadowCacheBuilder.selectCacheLevel(
                     snapshot, light, maxSteps
-            );
+            ) : -1;
             boolean cacheEligible = mirror != null && mirror.current() && cacheLevel >= 0;
             boolean exactStaticReady = false;
             if (cacheEligible && sameSource && resident != null
@@ -1202,9 +1311,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             )) {
                 exactStaticReady = resident.cacheLevel() == cacheLevel
                         && resident.mirror().clipmap().equals(snapshot)
-                        && VoxelShadowCacheBuilder.relevantGeometryEquals(
-                        resident.mirror(), mirror, light, cacheLevel
-                );
+                        && residentGeometryCurrent(resident, light, lightKey, cacheLevel, mirror);
             }
             // Exact toroidal-tag coverage is intentionally checked only after top-K admission.
             // This cheap precondition keeps a 4096-entity snapshot from scanning every light
@@ -1216,14 +1323,14 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             described.add(new FrameLight(
                     index,
                     light,
-                    CacheLightKey.of(light),
+                    lightKey,
                     edge,
                     distance,
                     maxSteps,
                     cacheLevel,
                     cacheEligible,
                     snapshot,
-                    true,
+                    shadowAllowed,
                     DynamicShadowAdmission.Phase.STATIC,
                     -1,
                     dynamicCoverage,
@@ -1242,6 +1349,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             final boolean staticOnly
     ) {
         if (staticOnly) {
+            this.dynamicTrackedIndex.clear();
             return DynamicFramePlan.staticOnly(
                     described, this.dynamicAdmission.resetForStaticOnlyFrame()
             );
@@ -1259,11 +1367,13 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 this.budget.dynamicShadows(),
                 camera.x(), camera.y(), camera.z()
         );
+        this.dynamicTrackedIndex.rebuild(admission.tracked());
         List<FrameLight> lights = new ArrayList<>(described.size());
         Set<Long> claimedDynamicStableIds = new HashSet<>();
         for (FrameLight frameLight : described) {
             long stableId = frameLight.light().stableId();
-            DynamicShadowAdmission.TrackedCandidate tracked = admission.tracked(stableId);
+            DynamicShadowAdmission.TrackedCandidate tracked =
+                    this.dynamicTrackedIndex.get(stableId);
             DynamicShadowAdmission.Selected selected = admission.selected(stableId);
             if (tracked == null) {
                 throw new IllegalStateException("Dynamic L6 admission lost an L3 light");
@@ -1271,22 +1381,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             int dynamicHeroSlot = claimDynamicHeroSlot(
                     frameLight.light(), selected, claimedDynamicStableIds
             );
-            lights.add(new FrameLight(
-                    frameLight.uploadIndex(),
-                    frameLight.light(),
-                    frameLight.lightKey(),
-                    frameLight.desiredEdge(),
-                    frameLight.centerDistance(),
-                    frameLight.maxSteps(),
-                    frameLight.cacheLevel(),
-                    frameLight.cacheEligible(),
-                    frameLight.clipmap(),
-                    tracked.staticBuildAllowed(),
-                    tracked.phase(),
-                    dynamicHeroSlot,
-                    frameLight.dynamicCoverage(),
-                    frameLight.exactStaticReady()
-            ));
+            lights.add(frameLight.withAdmission(tracked.staticBuildAllowed(), tracked.phase(), dynamicHeroSlot));
         }
 
         List<DynamicPage> pages = new ArrayList<>();
@@ -1452,7 +1547,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             final VoxelShadowCacheMirror.Snapshot mirror,
             final long submitIndex
     ) {
-        if (mirror == null || !mirror.current()) {
+        if (this.builds.isEmpty() || mirror == null || !mirror.current()) {
             return;
         }
         for (FrameLight frameLight : frameLights) {
@@ -1510,14 +1605,19 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             return;
         }
         discardObsoletePending(frameLights, mirror);
-        Set<Long> eligible = new HashSet<>();
-        for (FrameLight frameLight : frameLights) {
-            if (frameLight.staticCacheEligible()) {
-                eligible.add(frameLight.light().stableId());
+        LongOpenHashSet eligible = this.retainedLightIds;
+        eligible.clear();
+        try {
+            for (FrameLight frameLight : frameLights) {
+                if (frameLight.staticCacheEligible()) {
+                    eligible.add(frameLight.light().stableId());
+                }
             }
+            this.capacityBlockedBuilds.removeIf((long id) -> !eligible.contains(id));
+            this.failedBuilds.keySet().removeIf(stableId -> !eligible.contains(stableId.longValue()));
+        } finally {
+            eligible.clear();
         }
-        this.capacityBlockedBuilds.removeIf(stableId -> !eligible.contains(stableId));
-        this.failedBuilds.keySet().removeIf(stableId -> !eligible.contains(stableId));
 
         BuildScheduleBudget schedule = new BuildScheduleBudget(
                 Math.addExact(this.builds.size(), this.uploads.size()),
@@ -1590,10 +1690,10 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                     resident == null ? 0 : resident.page().edge(),
                     frameLight.desiredEdge(), false
             );
-            if (!ensureForegroundReplacementCapacity(
-                    frameLight, frameLights, buildEdge, submitIndex, schedule,
-                    recoveryVictims
-            )) {
+            if (foregroundCapacityAdmission(
+                    frameLight, frameLights, mirror, buildEdge, submitIndex, schedule,
+                    recoveryVictims, false
+            ) == ForegroundCapacityAdmission.BLOCKED) {
                 continue;
             }
             if (tryScheduleBuild(
@@ -1635,14 +1735,16 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 continue;
             }
             int buildEdge = nextBuildEdge(0, frameLight.desiredEdge(), false);
-            if (!ensureForegroundReplacementCapacity(
-                    frameLight, frameLights, buildEdge, submitIndex, schedule,
-                    recoveryVictims
-            )) {
+            ForegroundCapacityAdmission admission = foregroundCapacityAdmission(
+                    frameLight, frameLights, mirror, buildEdge, submitIndex, schedule,
+                    recoveryVictims, true
+            );
+            if (admission == ForegroundCapacityAdmission.BLOCKED) {
                 continue;
             }
             if (tryScheduleBuild(
-                    frameLight, mirror, buildEdge, true, submitIndex, schedule
+                    frameLight, mirror, buildEdge, true, submitIndex, schedule,
+                    admission == ForegroundCapacityAdmission.PREPARE_PAYLOAD
             )) {
                 this.capacityRecoveryAfterSubmit.remove(frameLight.light().stableId());
                 remainingForegroundBootstraps--;
@@ -1843,13 +1945,15 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         return List.copyOf(ordered);
     }
 
-    private boolean ensureForegroundReplacementCapacity(
+    private ForegroundCapacityAdmission foregroundCapacityAdmission(
             final FrameLight target,
             final List<FrameLight> frameLights,
+            final VoxelShadowCacheMirror.Snapshot mirror,
             final int buildEdge,
             final long submitIndex,
             final BuildScheduleBudget schedule,
-            final CapacityRecoveryVictimCache recoveryVictims
+            final CapacityRecoveryVictimCache recoveryVictims,
+            final boolean preparePayloadFirst
     ) {
         long stableId = target.light().stableId();
         long requiredBytes = LocalVoxelShadowAtlasLayout.pageAllocationBytes(buildEdge);
@@ -1861,7 +1965,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         );
         if (capacityAllowed && (schedule.pendingBytes > 0L
                 || this.residency.canAcquireReplacement(stableId, buildEdge))) {
-            return true;
+            return ForegroundCapacityAdmission.AVAILABLE;
         }
         // Another admitted/retired page already owns the scratch range. Let it complete before
         // evicting another visible shadow; this bounds recovery to one victim per fence window.
@@ -1869,43 +1973,64 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 schedule.pendingBytes, this.residency.retiredPageCount()
         )) {
             this.capacityBlockedBuilds.add(stableId);
-            return false;
+            return ForegroundCapacityAdmission.BLOCKED;
         }
-        scheduleCapacityRecoveryEviction(
-                target, frameLights, requiredBytes, submitIndex, recoveryVictims
-        );
-        return false;
+        if (preparePayloadFirst) {
+            // A new static hero may prepare one bounded CPU payload without claiming GPU
+            // space. Keep its predecessor visible through queue rejection, cancellation and
+            // build failure. The upload path rechecks the victim and retires only after a
+            // complete, current payload exists; submit fences still govern range reuse.
+            if (capacityRecoveryPreparationAllowed(
+                    schedule.pendingBytes, this.residency.retiredPageCount(),
+                    true, target.light().shadowSourceClass(), needsActiveSlot
+            ) && tryCapacityRecovery(
+                    target, frameLights, mirror, requiredBytes, submitIndex,
+                    recoveryVictims, false
+            )) {
+                return ForegroundCapacityAdmission.PREPARE_PAYLOAD;
+            }
+        } else {
+            tryCapacityRecovery(
+                    target, frameLights, mirror, requiredBytes, submitIndex,
+                    recoveryVictims, true
+            );
+        }
+        this.capacityBlockedBuilds.add(stableId);
+        return ForegroundCapacityAdmission.BLOCKED;
     }
 
     private void scheduleCapacityRecoveryEviction(
             final FrameLight target,
             final List<FrameLight> frameLights,
+            final VoxelShadowCacheMirror.Snapshot mirror,
             final long requiredBytes,
             final long submitIndex
     ) {
-        scheduleCapacityRecoveryEviction(
-                target, frameLights, requiredBytes, submitIndex, null
+        tryCapacityRecovery(
+                target, frameLights, mirror, requiredBytes, submitIndex, null, true
         );
     }
 
-    private void scheduleCapacityRecoveryEviction(
+    private boolean tryCapacityRecovery(
             final FrameLight target,
             final List<FrameLight> frameLights,
+            final VoxelShadowCacheMirror.Snapshot mirror,
             final long requiredBytes,
             final long submitIndex,
-            final CapacityRecoveryVictimCache recoveryVictims
+            final CapacityRecoveryVictimCache recoveryVictims,
+            final boolean retireVictim
     ) {
         long stableId = target.light().stableId();
         if (!capacityRecoveryEvictionAllowed(
                 0L, this.residency.retiredPageCount()
         )) {
             this.capacityBlockedBuilds.add(stableId);
-            return;
+            return false;
         }
         Long recoveryAfter = this.capacityRecoveryAfterSubmit.get(stableId);
         if (recoveryAfter != null && submitIndex < recoveryAfter) {
             this.capacityBlockedBuilds.add(stableId);
-            return;
+            return false;
         }
         this.capacityRecoveryAfterSubmit.remove(stableId);
 
@@ -1958,18 +2083,48 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         }
         if (victim == null) {
             this.capacityBlockedBuilds.add(stableId);
-            return;
+            return false;
         }
         if (victim != target && !lessImportantForShadowResidency(victim, target)) {
             this.capacityBlockedBuilds.add(stableId);
-            return;
+            return false;
         }
 
         long reusableAfter = delayedReuseSubmit(submitIndex);
         long victimId = victim.light().stableId();
+        ResidentPage residentVictim = matchingResident(victim);
+        boolean readyCurrentCompatible = residentVictim != null
+                && victim.dynamicPhase() == DynamicShadowAdmission.Phase.STATIC
+                && victim.cacheLevel() >= 0
+                && residentVictim.page().edge() == victim.desiredEdge()
+                && residentVictim.cacheLevel() == victim.cacheLevel()
+                && sameClipmapContract(residentVictim.mirror().clipmap(), victim)
+                && residentGeometryCurrent(residentVictim, victim, mirror);
+        boolean sameQualityAndPriority = target.cacheLevel() == victim.cacheLevel()
+                && target.desiredEdge() == victim.desiredEdge()
+                && target.light().priority() == victim.light().priority();
+        int subdivision = 1;
+        for (VoxelClipmapSnapshot.Level level : victim.clipmap().levels()) {
+            if (level.level() == victim.cacheLevel()) {
+                subdivision = level.subdivision();
+                break;
+            }
+        }
+        if (!capacityRecoveryVictimEligible(
+                this.residency, stableId, victimId, requiredBytes,
+                target.light().shadowSourceClass(), victim.light().shadowSourceClass(),
+                readyCurrentCompatible, sameQualityAndPriority,
+                this.builds.containsKey(victimId) || this.uploads.containsKey(victimId),
+                subdivision, target.centerDistance(), victim.centerDistance())) {
+            this.capacityBlockedBuilds.add(stableId);
+            return false;
+        }
+        if (!retireVictim) {
+            return true;
+        }
         if (!this.residency.retire(victimId, reusableAfter)) {
             this.capacityBlockedBuilds.add(stableId);
-            return;
+            return false;
         }
         if (recoveryVictims != null) {
             recoveryVictims.invalidate();
@@ -1987,6 +2142,65 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 victimPage.allocationBytes(),
                 reusableAfter
         );
+        return true;
+    }
+
+    /**
+     * One accepted cache-cell margin prevents distance/unsigned-ID ties from swapping a
+     * current visible static shadow for a new equal-quality/priority source. Own refresh,
+     * dirty/incompatible coverage, stronger admission and the dynamic atlas are unchanged.
+     * This is the actual retirement boundary, so pressure tests exercise fences and pages.
+     */
+    static boolean retireCapacityRecoveryVictim(
+            final LocalVoxelShadowAtlasResidency residency,
+            final long targetId, final long victimId,
+            final long requiredBytes, final long reusableAfter,
+            final LocalShadowSourceClass targetClass,
+            final LocalShadowSourceClass victimClass,
+            final boolean readyCurrentCompatible,
+            final boolean sameQualityAndPriority,
+            final boolean victimHasPendingWork,
+            final int subdivision,
+            final double targetDistance, final double victimDistance
+    ) {
+        return capacityRecoveryVictimEligible(
+                residency, targetId, victimId, requiredBytes,
+                targetClass, victimClass, readyCurrentCompatible, sameQualityAndPriority,
+                victimHasPendingWork, subdivision, targetDistance, victimDistance
+        ) && residency.retire(victimId, reusableAfter);
+    }
+
+    static boolean capacityRecoveryVictimEligible(
+            final LocalVoxelShadowAtlasResidency residency,
+            final long targetId, final long victimId,
+            final long requiredBytes,
+            final LocalShadowSourceClass targetClass,
+            final LocalShadowSourceClass victimClass,
+            final boolean readyCurrentCompatible,
+            final boolean sameQualityAndPriority,
+            final boolean victimHasPendingWork,
+            final int subdivision,
+            final double targetDistance, final double victimDistance
+    ) {
+        Objects.requireNonNull(residency, "residency");
+        if ((subdivision != 1 && subdivision != 2 && subdivision != 4)
+                || requiredBytes <= 0L || targetDistance < 0.0 || victimDistance < 0.0
+                || !Double.isFinite(targetDistance) || !Double.isFinite(victimDistance)) {
+            throw new IllegalArgumentException("Invalid capacity-recovery continuity input");
+        }
+        LocalVoxelShadowAtlasResidency.Page victim = residency.activePage(victimId);
+        if ((victimHasPendingWork && targetId != victimId) || residency.retiredPageCount() != 0
+                || victim == null || victim.allocationBytes() < requiredBytes) {
+            return false;
+        }
+        if (targetId != victimId && residency.activePage(targetId) == null
+                && targetClass == LocalShadowSourceClass.STATIC_CACHE
+                && victimClass == LocalShadowSourceClass.STATIC_CACHE
+                && readyCurrentCompatible && sameQualityAndPriority
+                && victimDistance - targetDistance < 1.0 / subdivision) {
+            return false;
+        }
+        return true;
     }
 
     private static boolean lessImportantForShadowResidency(
@@ -2070,6 +2284,20 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             final long submitIndex,
             final BuildScheduleBudget schedule
     ) {
+        return tryScheduleBuild(
+                frameLight, mirror, buildEdge, foreground, submitIndex, schedule, false
+        );
+    }
+
+    private boolean tryScheduleBuild(
+            final FrameLight frameLight,
+            final VoxelShadowCacheMirror.Snapshot mirror,
+            final int buildEdge,
+            final boolean foreground,
+            final long submitIndex,
+            final BuildScheduleBudget schedule,
+            final boolean allowCapacityRecoveryBuild
+    ) {
         long stableId = frameLight.light().stableId();
         AtlasUpload upload = this.uploads.get(stableId);
         if (upload != null) {
@@ -2096,12 +2324,11 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             return false;
         }
 
-        BuildRequest request = BuildRequest.of(
-                frameLight, mirror, buildEdge, foreground
-        );
+        BuildRequest retryRequest = null;
         BuildFailure previousFailure = this.failedBuilds.get(stableId);
         if (previousFailure != null) {
-            if (!previousFailure.matches(request, mirror, frameLight.light())) {
+            retryRequest = BuildRequest.of(frameLight, mirror, buildEdge, foreground);
+            if (!previousFailure.matches(retryRequest, mirror, frameLight.light())) {
                 this.failedBuilds.remove(stableId);
             } else if (submitIndex < previousFailure.retryAfterSubmit()) {
                 return false;
@@ -2113,16 +2340,25 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         }
         boolean needsActiveSlot = this.residency.activePage(stableId) == null;
         boolean recoveryAdmission = this.evictedRecoveryTargets.contains(stableId);
-        if (!atlasCapacityAllows(
+        boolean prepareForRecovery = allowCapacityRecoveryBuild
+                && capacityRecoveryPreparationAllowed(
+                schedule.pendingBytes, this.residency.retiredPageCount(), foreground,
+                frameLight.light().shadowSourceClass(), needsActiveSlot
+        );
+        if (!prepareForRecovery && (!atlasCapacityAllows(
                 this.residency.freeBytes(), schedule.pendingBytes, requiredBytes,
                 needsActiveSlot && !recoveryAdmission
         )
                 || needsActiveSlot
-                && this.residency.activePageCount() >= this.budget.maxShadowDescriptors()) {
+                && this.residency.activePageCount() >= this.budget.maxShadowDescriptors())) {
             this.capacityBlockedBuilds.add(stableId);
             return false;
         }
         this.capacityBlockedBuilds.remove(stableId);
+        // Most background candidates never receive capacity. Preserve retry invalidation
+        // above, but avoid building an immutable topology list for a fresh refusal.
+        BuildRequest request = retryRequest != null
+                ? retryRequest : BuildRequest.of(frameLight, mirror, buildEdge, foreground);
         AdvancedLight capturedLight = frameLight.light();
         VoxelShadowCacheMirror.Snapshot capturedMirror = mirror;
         BuildCancellation cancellation = new BuildCancellation();
@@ -2175,16 +2411,29 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 ? resident : null;
     }
 
-    private static boolean residentGeometryCurrent(
+    private boolean residentGeometryCurrent(
             final ResidentPage resident,
             final FrameLight frameLight,
             final VoxelShadowCacheMirror.Snapshot mirror
     ) {
-        return mirror != null && mirror.current()
-                && resident.cacheLevel() == frameLight.cacheLevel()
-                && VoxelShadowCacheBuilder.relevantGeometryEquals(
-                resident.mirror(), mirror, frameLight.light(), resident.cacheLevel()
-        );
+        return residentGeometryCurrent(resident, frameLight.light(), frameLight.lightKey(),
+                frameLight.cacheLevel(), mirror);
+    }
+
+    private boolean residentGeometryCurrent(
+            final ResidentPage resident, final AdvancedLight light, final CacheLightKey key,
+            final int cacheLevel, final VoxelShadowCacheMirror.Snapshot mirror
+    ) {
+        if (mirror == null || !mirror.current() || resident.cacheLevel() != cacheLevel
+                || !resident.lightKey().equals(key)) return false;
+        if (mirror == this.frameGeometryMirror) {
+            Boolean cached = this.frameGeometryMemo.get(resident);
+            if (cached != null) return cached;
+        }
+        boolean current = VoxelShadowCacheBuilder.relevantGeometryEquals(
+                resident.mirror(), mirror, light, cacheLevel);
+        if (mirror == this.frameGeometryMirror) this.frameGeometryMemo.put(resident, current);
+        return current;
     }
 
     private boolean hasUsefulPending(
@@ -2304,7 +2553,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         }
         // Any immutable page for the same source and clipmap topology is a safer continuity
         // approximation than state zero, which removes the shadow entirely. Edge/cache-level
-        // mismatches are published as STALE until the direct-to-target replacement commits.
+        // mismatches stay STALE unless the mirror proves a camera-only level transition.
         return true;
     }
 
@@ -2417,6 +2666,11 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             boolean geometryCurrent = residentGeometryCurrent(
                     resident, frameLight, mirror
             );
+            // STALE deliberately disables thin-leaf transmission after edits. Scrolling
+            // the clipmap, however, leaves the same complete shadow valid while the
+            // replacement builds. Keep the original mirror and level for the scheduler.
+            boolean levelTransition = resident.cacheLevel() != frameLight.cacheLevel()
+                    && mirror != null && mirror.scrolledWithoutEditsSince(resident.mirror());
             LocalVoxelShadowAtlasResidency.Page touched = this.residency.acquire(
                     frameLight.light().stableId(),
                     resident.page().edge(),
@@ -2437,7 +2691,8 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 );
                 return new Descriptor(
                         residentDescriptorState(
-                                geometryCurrent, touched.edge(), frameLight.desiredEdge()
+                                geometryCurrent || levelTransition,
+                                touched.edge(), frameLight.desiredEdge()
                         ),
                         touched.offsetBytes(),
                         touched.edge()
@@ -2449,8 +2704,9 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
 
     private ResidentPage resident(final long stableId) {
         ResidentPage resident = this.residents.get(stableId);
+        if (resident == null) return null;
         LocalVoxelShadowAtlasResidency.Page active = this.residency.activePage(stableId);
-        if (resident == null || active == null
+        if (active == null
                 || active.allocationId() != resident.page().allocationId()) {
             return null;
         }
@@ -2458,48 +2714,50 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
     }
 
     private void removeRetiredResidentMetadata() {
-        this.residents.entrySet().removeIf(entry -> {
-            LocalVoxelShadowAtlasResidency.Page active =
-                    this.residency.activePage(entry.getKey());
-            if (active != null && active.allocationId()
-                    == entry.getValue().page().allocationId()) {
-                return false;
+        var entries = this.residents.long2ObjectEntrySet().fastIterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
+            LocalVoxelShadowAtlasResidency.Page active = this.residency.activePage(entry.getLongKey());
+            if (active == null || active.allocationId() != entry.getValue().page().allocationId()) {
+                entries.remove();
             }
-            return true;
-        });
+        }
     }
 
     private void cancelBuildsOutsideSnapshot(
             final List<AdvancedLight> lights,
             final long submitIndex
     ) {
-        Set<Long> retained = new HashSet<>(lights.size());
-        for (AdvancedLight light : lights) {
-            retained.add(light.stableId());
-        }
-        this.builds.entrySet().removeIf(entry -> {
-            if (retained.contains(entry.getKey())) {
-                return false;
+        LongOpenHashSet retained = this.retainedLightIds;
+        retained.clear();
+        try {
+            for (AdvancedLight light : lights) {
+                retained.add(light.stableId());
             }
-            cancelTicket(entry.getValue());
-            return true;
-        });
-        this.uploads.keySet().removeIf(stableId -> !retained.contains(stableId));
-        this.failedBuilds.keySet().removeIf(stableId -> !retained.contains(stableId));
-        this.capacityBlockedBuilds.removeIf(stableId -> !retained.contains(stableId));
-        this.refreshLastScheduledSubmit.keySet().removeIf(
-                stableId -> !retained.contains(stableId)
-        );
-        this.capacityRecoveryAfterSubmit.keySet().removeIf(
-                stableId -> !retained.contains(stableId)
-        );
-        this.evictedRecoveryTargets.removeIf(
-                stableId -> !retained.contains(stableId)
-        );
-        for (long stableId : this.residency.activeStableIds()) {
-            if (!retained.contains(stableId)) {
-                this.residency.retire(stableId, delayedReuseSubmit(submitIndex));
+            this.builds.entrySet().removeIf(entry -> {
+                if (retained.contains(entry.getKey().longValue())) {
+                    return false;
+                }
+                cancelTicket(entry.getValue());
+                return true;
+            });
+            this.uploads.keySet().removeIf(stableId -> !retained.contains(stableId.longValue()));
+            this.failedBuilds.keySet().removeIf(stableId -> !retained.contains(stableId.longValue()));
+            this.capacityBlockedBuilds.removeIf((long id) -> !retained.contains(id));
+            this.refreshLastScheduledSubmit.keySet().removeIf(
+                    stableId -> !retained.contains(stableId.longValue())
+            );
+            this.capacityRecoveryAfterSubmit.keySet().removeIf(
+                    stableId -> !retained.contains(stableId.longValue())
+            );
+            this.evictedRecoveryTargets.removeIf((long id) -> !retained.contains(id));
+            for (long stableId : this.residency.activeStableIds()) {
+                if (!retained.contains(stableId)) {
+                    this.residency.retire(stableId, delayedReuseSubmit(submitIndex));
+                }
             }
+        } finally {
+            retained.clear();
         }
     }
 
@@ -2836,19 +3094,48 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
                 || proxyCount > (snapshot == null ? 0 : snapshot.proxies().size())) {
             throw new IllegalArgumentException("Invalid L6 proxy-mask packet");
         }
-        if (proxyCount == 0) {
+        if (proxyCount == 0 || lights.isEmpty()) {
             return;
         }
 
+        ProxyMaskScratch scratch = PROXY_MASK_SCRATCH.get();
         List<EntityShadowProxy> snapshotProxies = snapshot.proxies();
+        for (int index = 0; index < proxyCount; index++) {
+            scratch.stableIds[index] = snapshotProxies.get(index).stableId();
+        }
+        int capturedBounds = 0;
         for (int lightIndex = 0; lightIndex < lights.size(); lightIndex++) {
             AdvancedLight light = lights.get(lightIndex);
+            long lightId = light.stableId();
+            // The literal path excludes a source's own proxy before validating its
+            // coordinates. Keep the all-owner/invalid-source edge case in that order.
+            int firstForeignProxy = 0;
+            while (firstForeignProxy < proxyCount && scratch.stableIds[firstForeignProxy] == lightId) {
+                firstForeignProxy++;
+            }
             int mask = 0;
-            for (int proxyIndex = 0; proxyIndex < proxyCount; proxyIndex++) {
-                EntityShadowProxy proxy = snapshotProxies.get(proxyIndex);
-                if (proxy.stableId() != light.stableId()
-                        && proxyMayIntersectLightSphere(light, proxy, camera)) {
-                    mask |= 1 << proxyIndex;
+            if (firstForeignProxy < proxyCount) {
+                float lightX = relativeFloat(light.x(), camera.x(), "proxy-mask light x");
+                float lightY = relativeFloat(light.y(), camera.y(), "proxy-mask light y");
+                float lightZ = relativeFloat(light.z(), camera.z(), "proxy-mask light z");
+                float lightUlp = maximumUlp(lightX, lightY, lightZ);
+                double guardedRadius = (double) light.radius() + 0.02;
+                for (int proxyIndex = firstForeignProxy; proxyIndex < proxyCount; proxyIndex++) {
+                    if (scratch.stableIds[proxyIndex] == lightId) {
+                        continue;
+                    }
+                    int proxyBit = 1 << proxyIndex;
+                    int offset = proxyIndex * PROXY_BOUND_COMPONENTS;
+                    // Convert a proxy at its first actual test. Malformed coordinates
+                    // still fail after the same source and after the same prior writes.
+                    if ((capturedBounds & proxyBit) == 0) {
+                        scratch.captureBounds(snapshotProxies.get(proxyIndex), offset, camera);
+                        capturedBounds |= proxyBit;
+                    }
+                    if (proxyMayIntersectLightSphere(
+                            scratch.bounds, offset, lightX, lightY, lightZ, lightUlp, guardedRadius)) {
+                        mask |= proxyBit;
+                    }
                 }
             }
             packet.putInt(
@@ -2860,41 +3147,53 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
     }
 
     private static boolean proxyMayIntersectLightSphere(
-            final AdvancedLight light,
-            final EntityShadowProxy proxy,
-            final FrameState.CameraPosition camera
+            final float[] bounds,
+            final int offset,
+            final float lightX,
+            final float lightY,
+            final float lightZ,
+            final float lightUlp,
+            final double guardedRadius
     ) {
-        float lightX = relativeFloat(light.x(), camera.x(), "proxy-mask light x");
-        float lightY = relativeFloat(light.y(), camera.y(), "proxy-mask light y");
-        float lightZ = relativeFloat(light.z(), camera.z(), "proxy-mask light z");
-        float minimumX = proxy.minRelativeX(camera.x());
-        float minimumY = proxy.minRelativeY(camera.y());
-        float minimumZ = proxy.minRelativeZ(camera.z());
-        float maximumX = proxy.maxRelativeX(camera.x());
-        float maximumY = proxy.maxRelativeY(camera.y());
-        float maximumZ = proxy.maxRelativeZ(camera.z());
-
-        double roundingPadding = 16.0 * Math.max(
-                Math.max(Math.ulp(lightX), Math.ulp(lightY)),
-                Math.max(
-                        Math.max(Math.ulp(lightZ), Math.ulp(minimumX)),
-                        Math.max(
-                                Math.max(Math.ulp(minimumY), Math.ulp(minimumZ)),
-                                Math.max(
-                                        Math.max(Math.ulp(maximumX), Math.ulp(maximumY)),
-                                        Math.ulp(maximumZ)
-                                )
-                        )
-                )
-        );
-        double expandedRadius = Math.nextUp(
-                (double) light.radius() + 0.02 + roundingPadding
-        );
-        double deltaX = axisDistance(lightX, minimumX, maximumX);
-        double deltaY = axisDistance(lightY, minimumY, maximumY);
-        double deltaZ = axisDistance(lightZ, minimumZ, maximumZ);
+        double roundingPadding = 16.0 * Math.max(lightUlp, bounds[offset + PROXY_BOUND_ULP]);
+        double expandedRadius = Math.nextUp(guardedRadius + roundingPadding);
+        double deltaX = axisDistance(lightX, bounds[offset], bounds[offset + 3]);
+        double deltaY = axisDistance(lightY, bounds[offset + 1], bounds[offset + 4]);
+        double deltaZ = axisDistance(lightZ, bounds[offset + 2], bounds[offset + 5]);
         return deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ
                 <= expandedRadius * expandedRadius;
+    }
+
+    private static float maximumUlp(final float x, final float y, final float z) {
+        return Math.max(Math.max(Math.ulp(x), Math.ulp(y)), Math.ulp(z));
+    }
+
+    /** CPU scratch only. The GPU packet layout and bounded proxy ordering stay the same. */
+    private static final class ProxyMaskScratch {
+        private final long[] stableIds = new long[LocalVoxelShadowLayout.MAX_ENTITY_PROXIES];
+        private final float[] bounds =
+                new float[LocalVoxelShadowLayout.MAX_ENTITY_PROXIES * PROXY_BOUND_COMPONENTS];
+
+        private void captureBounds(
+                final EntityShadowProxy proxy,
+                final int offset,
+                final FrameState.CameraPosition camera
+        ) {
+            float minX = proxy.minRelativeX(camera.x());
+            float minY = proxy.minRelativeY(camera.y());
+            float minZ = proxy.minRelativeZ(camera.z());
+            float maxX = proxy.maxRelativeX(camera.x());
+            float maxY = proxy.maxRelativeY(camera.y());
+            float maxZ = proxy.maxRelativeZ(camera.z());
+            this.bounds[offset] = minX;
+            this.bounds[offset + 1] = minY;
+            this.bounds[offset + 2] = minZ;
+            this.bounds[offset + 3] = maxX;
+            this.bounds[offset + 4] = maxY;
+            this.bounds[offset + 5] = maxZ;
+            this.bounds[offset + PROXY_BOUND_ULP] = Math.max(
+                    maximumUlp(minX, minY, minZ), maximumUlp(maxX, maxY, maxZ));
+        }
     }
 
     private static float relativeFloat(
@@ -3090,6 +3389,16 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             int radiusBits,
             ShadowEmitterFootprint emitterFootprint
     ) {
+        // Same identity as of(light), including signed zero and the exact emitter cells.
+        boolean matches(final AdvancedLight light) {
+            return stableId == light.stableId()
+                    && xBits == Double.doubleToRawLongBits(light.x())
+                    && yBits == Double.doubleToRawLongBits(light.y())
+                    && zBits == Double.doubleToRawLongBits(light.z())
+                    && radiusBits == Float.floatToRawIntBits(light.radius())
+                    && Objects.equals(emitterFootprint, light.shadowEmitterFootprint());
+        }
+
         static CacheLightKey of(final AdvancedLight light) {
             return new CacheLightKey(
                     light.stableId(),
@@ -3270,7 +3579,7 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
         }
     }
 
-    private record FrameLight(
+    record FrameLight(
             int uploadIndex,
             AdvancedLight light,
             CacheLightKey lightKey,
@@ -3286,9 +3595,23 @@ final class LocalVoxelShadowGpuResources implements AutoCloseable {
             boolean dynamicCoverage,
             boolean exactStaticReady
     ) {
+        // Admission only changes these three fields of the current frame's description.
+        FrameLight withAdmission(boolean allowed, DynamicShadowAdmission.Phase phase, int heroSlot) {
+            if (staticBuildAllowed == allowed && dynamicPhase == phase && dynamicHeroSlot == heroSlot) {
+                return this;
+            }
+            return new FrameLight(uploadIndex, light, lightKey, desiredEdge, centerDistance,
+                    maxSteps, cacheLevel, cacheEligible, clipmap, allowed, phase, heroSlot,
+                    dynamicCoverage, exactStaticReady);
+        }
+
         boolean staticCacheEligible() {
             return this.cacheEligible && this.staticBuildAllowed;
         }
+    }
+
+    private enum ForegroundCapacityAdmission {
+        BLOCKED, AVAILABLE, PREPARE_PAYLOAD
     }
 
     private record CapacityWaitSnapshot(

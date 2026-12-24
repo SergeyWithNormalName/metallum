@@ -45,8 +45,10 @@ public final class RendererArchitectureTests {
         testIndependentOptionalFeatureFallback();
         testTemporalWarmStandbyContract();
         testRendererConfigDefaults();
+        testDistantReceiverStartupPolicy();
         testGenerationManifests();
         testAdvancedLightingManifest();
+        testUniformPresetSourceAdmission();
         testAdvancedLightingRuntimeAdmission();
         testAdvancedLightingAdmissionRace();
         testAdvancedLightingRegistryHandoffRace();
@@ -61,6 +63,34 @@ public final class RendererArchitectureTests {
         testFrameStateImmutability();
         TransientMemoryRangeTests.run();
         System.out.println("Renderer architecture P1/P2/P4/L0/L2/L2.5/L3-L6 tests passed");
+    }
+
+    private static void testDistantReceiverStartupPolicy() {
+        RendererConfig eligible = RendererConfig.defaults().withImprovedLighting(true)
+                .withLightingPreset(LightingPreset.BALANCED)
+                .withGlobalIllumination(GlobalIlluminationMode.DYNAMIC);
+        require(AdaptiveLocalLighting.distantStaticReceiverRequested(eligible, null)
+                        && AdaptiveLocalLighting.distantStaticReceiverRequested(
+                                eligible.withGlobalIllumination(GlobalIlluminationMode.OFF), null)
+                        && AdaptiveLocalLighting.distantStaticReceiverRequested(
+                                eligible.withLightingPreset(LightingPreset.PERFORMANCE), null)
+                        && AdaptiveLocalLighting.distantStaticReceiverRequested(
+                                eligible.withLightingPreset(LightingPreset.HIGH), null),
+                "Performance/Balanced/High Advanced lighting (with GI OFF or Dynamic) must select the adaptive receiver path");
+        require(!AdaptiveLocalLighting.distantStaticReceiverRequested(eligible.withImprovedLighting(false), null)
+                        && !AdaptiveLocalLighting.distantStaticReceiverRequested(eligible.withLightingPreset(LightingPreset.ULTRA), null),
+                "receiver escaped its startup admission gates");
+        int denseOn = com.metallum.client.lighting.shader.AdvancedLightingBindingAbi.batchFlags(true,
+                AdaptiveLocalLighting.distantStaticReceiverRequested(eligible, "true"));
+        int denseOff = com.metallum.client.lighting.shader.AdvancedLightingBindingAbi.batchFlags(true,
+                AdaptiveLocalLighting.distantStaticReceiverRequested(eligible, "false"));
+        int adaptiveOff = com.metallum.client.lighting.shader.AdvancedLightingBindingAbi.batchFlags(false, true);
+        require(denseOn == 13 && denseOff == 5 && adaptiveOff == 1,
+                "dense receiver override must not disable adaptive weak-light or bypass its gate");
+        require(!AdaptiveLocalLighting.distantStaticReceiverRequested(eligible, "false")
+                        && AdaptiveLocalLighting.distantStaticReceiverRequested(eligible, "true")
+                        && !AdaptiveLocalLighting.distantStaticReceiverRequested(eligible.withLightingPreset(LightingPreset.ULTRA), "true"),
+                "diagnostic override must remain inside the eligibility gates");
     }
 
     private static void testIndependentModeMatrix() {
@@ -374,14 +404,16 @@ public final class RendererArchitectureTests {
                         && !defaults.frameInterpolation()
                         && !defaults.voxelDebugChecksum()
                         && defaults.visualStyle() == VisualStyle.VANILLA
-                        && defaults.globalIllumination() == GlobalIlluminationMode.OFF,
+                        && defaults.globalIllumination() == GlobalIlluminationMode.OFF
+                        && !defaults.celestialGodRays(),
                 "renderer config defaults are not fail-closed");
         RendererConfig lightingEnabled = defaults.withImprovedLighting(true);
         require(lightingEnabled.improvedLighting()
                         && lightingEnabled.lightingPreset() == LightingPreset.BALANCED
                         && !lightingEnabled.frameInterpolation()
                         && !lightingEnabled.voxelDebugChecksum()
-                        && lightingEnabled.visualStyle() == VisualStyle.VANILLA,
+                        && lightingEnabled.visualStyle() == VisualStyle.VANILLA
+                        && !lightingEnabled.celestialGodRays(),
                 "Sodium improved-lighting toggle changed another renderer policy axis");
         RendererConfig fiEnabled = defaults.withFrameInterpolation(true);
         require(!fiEnabled.improvedLighting()
@@ -414,6 +446,10 @@ public final class RendererArchitectureTests {
                         && giEnabled.voxelDebugChecksum()
                         && giEnabled.visualStyle() == VisualStyle.NATURAL,
                 "withGlobalIllumination helper changed another renderer policy axis");
+        RendererConfig godRaysEnabled = giEnabled.withCelestialGodRays(true);
+        require(godRaysEnabled.celestialGodRays()
+                        && godRaysEnabled.withVisualStyle(VisualStyle.REALISM).celestialGodRays(),
+                "celestial God Rays setting or unrelated with-helper lost the persisted preference");
         Path temporaryDirectory = null;
         try {
             temporaryDirectory = Files.createTempDirectory("metallum-renderer-config-");
@@ -442,16 +478,17 @@ public final class RendererArchitectureTests {
                                 && migrated.visualStyle() == VisualStyle.VANILLA,
                         "v1 renderer config did not migrate Advanced to Off");
                 String firstMigration = Files.readString(configPath);
-                require(firstMigration.contains("schemaVersion=5")
+                require(firstMigration.contains("schemaVersion=6")
                                 && firstMigration.contains("improvedLighting=false")
                                 && firstMigration.contains("voxelDebugChecksum=false")
                                 && firstMigration.contains("visualStyle=vanilla")
-                                && firstMigration.contains("globalIllumination=off"),
-                        "v1 renderer config was not persisted as schema 5");
+                                && firstMigration.contains("globalIllumination=off")
+                                && firstMigration.contains("celestialGodRays=false"),
+                        "v1 renderer config was not persisted as schema 6 with God Rays off");
                 RendererConfig repeated = RendererConfig.load(configPath);
                 require(repeated.equals(migrated)
                                 && Files.readString(configPath).equals(firstMigration),
-                        "schema-5 reload rewrote or changed the migrated config");
+                        "schema-6 reload rewrote or changed the migrated config");
                 require(Files.readString(hdrPath).equals(hdrSentinel),
                         "renderer migration read or changed the separate HDR file");
             }
@@ -467,7 +504,7 @@ public final class RendererArchitectureTests {
                             && schemaTwo.frameInterpolation()
                             && !schemaTwo.voxelDebugChecksum()
                             && schemaTwo.visualStyle() == VisualStyle.VANILLA
-                            && Files.readString(configPath).contains("schemaVersion=5")
+                            && Files.readString(configPath).contains("schemaVersion=6")
                             && Files.readString(configPath).contains("visualStyle=vanilla"),
                     "schema-2 renderer config did not migrate with L5 checksum Off");
 
@@ -482,7 +519,7 @@ public final class RendererArchitectureTests {
                             && schemaThree.frameInterpolation()
                             && schemaThree.voxelDebugChecksum()
                             && schemaThree.visualStyle() == VisualStyle.VANILLA
-                            && Files.readString(configPath).contains("schemaVersion=5")
+                            && Files.readString(configPath).contains("schemaVersion=6")
                             && Files.readString(configPath).contains("visualStyle=vanilla"),
                     "schema-3 renderer config did not migrate with visualStyle Vanilla");
 
@@ -504,18 +541,44 @@ public final class RendererArchitectureTests {
                             && !schemaFive.voxelDebugChecksum()
                             && schemaFive.visualStyle() == VisualStyle.NATURAL
                             && schemaFive.globalIllumination() == GlobalIlluminationMode.OFF
-                            && Files.readString(configPath).contains("schemaVersion=5")
+                            && !schemaFive.celestialGodRays()
+                            && Files.readString(configPath).contains("schemaVersion=6")
+                            && Files.readString(configPath).contains("celestialGodRays=false")
                             && Files.readString(configPath).contains("visualStyle=natural")
                             && Files.readString(configPath).contains("localShadowFilterMode=full")
                             && Files.readString(configPath).contains("improvedLighting=true"),
-                    "pre-G0 schema-5 renderer config did not preserve a GI_OFF default");
+                    "schema-5 renderer config did not migrate safely with GI_OFF and God Rays off");
             RendererConfig schemaFiveReloaded = RendererConfig.load(configPath);
             require(schemaFiveReloaded.equals(schemaFive),
-                    "schema-5 reloaded config diverged after migration");
+                    "migrated schema-6 config diverged after reload");
+
+            for (String retiredGrouping : new String[]{"off", "enclosed", "distant", "unknown"}) {
+                Files.writeString(configPath, """
+                        schemaVersion=6
+                        improvedLighting=true
+                        lightingPreset=balanced
+                        visualStyle=natural
+                        globalIllumination=dynamic
+                        denseLightOptimization=false
+                        distantLightGrouping=%s
+                        localShadowFilterMode=full
+                        """.formatted(retiredGrouping));
+                RendererConfig legacy = RendererConfig.load(configPath);
+                require(legacy.equals(RendererConfig.loadForStartupGate(configPath))
+                                && legacy.visualStyle() == VisualStyle.NATURAL
+                                && AdaptiveLocalLighting.distantStaticReceiverRequested(legacy, null),
+                        "Retired grouping must be ignored by both load paths: " + retiredGrouping);
+                legacy.withCelestialGodRays(true).save(configPath);
+                String saved = Files.readString(configPath);
+                require(!saved.contains("denseLightOptimization") && !saved.contains("distantLightGrouping")
+                                && saved.contains("localShadowFilterMode=full")
+                                && RendererConfig.load(configPath).equals(legacy.withCelestialGodRays(true)),
+                        "Saving must remove retired options and preserve other settings");
+            }
 
             RendererConfig original = new RendererConfig(
                     false, LightingPreset.ULTRA, true, true,
-                    VisualStyle.NATURAL, GlobalIlluminationMode.DYNAMIC
+                    VisualStyle.NATURAL, GlobalIlluminationMode.DYNAMIC, true
             );
             original.save(configPath);
             String dynamicConfig = Files.readString(configPath);
@@ -531,7 +594,8 @@ public final class RendererArchitectureTests {
                             && persisted.frameInterpolation()
                             && persisted.voxelDebugChecksum()
                             && persisted.visualStyle() == VisualStyle.NATURAL
-                            && persisted.globalIllumination() == GlobalIlluminationMode.DYNAMIC,
+                            && persisted.globalIllumination() == GlobalIlluminationMode.DYNAMIC
+                            && persisted.celestialGodRays(),
                     "persisted lighting toggle lost another renderer config axis");
 
             for (String invalid : new String[]{
@@ -542,7 +606,8 @@ public final class RendererArchitectureTests {
                     "schemaVersion=4\nimprovedLighting=true\nvisualStyle=unknown_style\n",
                     "schemaVersion=5\nimprovedLighting=maybe\n",
                     "schemaVersion=5\nimprovedLighting=true\nvisualStyle=unknown_style\n",
-                    "schemaVersion=5\nimprovedLighting=true\nglobalIllumination=on\n"
+                    "schemaVersion=5\nimprovedLighting=true\nglobalIllumination=on\n",
+                    "schemaVersion=6\nimprovedLighting=true\ncelestialGodRays=maybe\n"
             }) {
                 Files.writeString(configPath, invalid);
                 require(RendererConfig.load(configPath).equals(RendererConfig.defaults()),
@@ -591,6 +656,13 @@ public final class RendererArchitectureTests {
                             && parsed.globalIllumination() == GlobalIlluminationMode.OFF,
                     "renderer config axes were not parsed independently for " + style);
         }
+        Properties celestial = new Properties();
+        celestial.setProperty("schemaVersion", "6");
+        celestial.setProperty("celestialGodRays", "true");
+        RendererConfig celestialParsed = RendererConfig.from(celestial);
+        require(celestialParsed.celestialGodRays()
+                        && celestialParsed.withVisualStyle(VisualStyle.REALISM).celestialGodRays(),
+                "schema-6 God Rays preference was not parsed or preserved by other settings");
         Properties invalidPreset = new Properties();
         invalidPreset.setProperty("schemaVersion", "5");
         invalidPreset.setProperty("lightingPreset", "unknown");
@@ -1239,6 +1311,7 @@ public final class RendererArchitectureTests {
         Set<String> expectedResources = Set.of(
                 "lighting_upload_ring",
                 "gpu_lights",
+                "gpu_light_world_positions",
                 "cluster_compact_headers",
                 "cluster_membership_scratch",
                 "cluster_compact_indices",
@@ -1316,14 +1389,19 @@ public final class RendererArchitectureTests {
                         RendererGenerationManifest.Domain.ADVANCED_LIGHTING_ONLY),
                 "SDR/HDR changed the clustered-lighting resource layout");
 
-        long[] memoryCaps = {192L << 20, 256L << 20, 384L << 20};
+        long[] memoryCaps = {192L << 20, 256L << 20, 384L << 20, 320L << 20};
         LightingPreset[] presets = LightingPreset.values();
         for (int index = 0; index < presets.length; index++) {
             AdvancedLightingLayout.Budget candidate = AdvancedLightingLayout.forGeneration(
                     presets[index], extent.width(), extent.height());
             SunShadowLayout.Budget shadowCandidate = SunShadowLayout.forPreset(presets[index]);
+            VoxelClipmapLayout.Preset voxelPreset = switch (presets[index]) {
+                case PERFORMANCE -> VoxelClipmapLayout.Preset.PERFORMANCE;
+                case BALANCED, HIGH -> VoxelClipmapLayout.Preset.BALANCED;
+                case ULTRA -> VoxelClipmapLayout.Preset.ULTRA;
+            };
             VoxelClipmapLayout.Budget voxelCandidate = VoxelClipmapLayout.forPreset(
-                    VoxelClipmapLayout.Preset.values()[index]);
+                    voxelPreset);
             LocalVoxelShadowLayout.Budget localShadowCandidate =
                     LocalVoxelShadowLayout.forPreset(presets[index]);
             require(candidate.totalBytes() + shadowCandidate.totalBytes()
@@ -1335,6 +1413,70 @@ public final class RendererArchitectureTests {
                             AdvancedLightingLayout.MAX_LIGHTS_PER_CLUSTER),
                     "L3 index capacity exceeds the bounded per-cluster contract");
         }
+    }
+
+    /** Independent native-sized admission, index saturation and generation-planning oracles. */
+    private static void testUniformPresetSourceAdmission() {
+        MetalCapabilities capabilities = MetalCapabilities.of(
+                MetalCapabilities.Feature.METAL3_BASE,
+                MetalCapabilities.Feature.HDR_OUTPUT,
+                MetalCapabilities.Feature.METALLUM_MATERIAL_CONTRACT,
+                MetalCapabilities.Feature.ADVANCED_LIGHTING);
+        int[][] extents = {{1920, 1200}, {3024, 1964}};
+        int[] clusterCounts = {3420, 8928};
+        int[][] expectedIndexCapacities = {{875520, 875520, 875520, 875520},
+                {2000000, 2285568, 2285568, 2285568}};
+        long[] memoryCaps = {192L << 20, 256L << 20, 384L << 20, 320L << 20};
+        for (int extentIndex = 0; extentIndex < extents.length; extentIndex++) {
+            int width = extents[extentIndex][0];
+            int height = extents[extentIndex][1];
+            RendererGenerationPlanner.Extent extent = new RendererGenerationPlanner.Extent(width, height);
+            RendererGenerationManifest firstLow = null;
+            for (LightingPreset preset : LightingPreset.values()) {
+                AdvancedLightingLayout.Budget budget = AdvancedLightingLayout.forGeneration(preset, width, height);
+                require(budget.maxLights() == 4096 && budget.maxLightsPerCluster() == 256
+                                && budget.clusterCount() == clusterCounts[extentIndex],
+                        "Quick quality reduced the fixed native source/cluster admission contract");
+                require(budget.uploadRingBytes() == 590016L && budget.gpuLightBytes() == 196608L,
+                        "4096 candidates do not fit the declared three-slot upload/GPU storage");
+                require(budget.indexCapacity() == expectedIndexCapacities[extentIndex][preset.ordinal()]
+                                && budget.indexCapacity() <= 8000000
+                                && budget.clusterCount() <= 1048576,
+                        "Source coverage changed the separate index/native cluster bounds");
+                RendererGenerationManifest manifest = RendererGenerationPlanner.plan(
+                        RenderContractMode.METALLUM, LightingModel.ADVANCED, DisplayOutputMode.HDR,
+                        MetalExecutorKind.METAL3, preset, RendererFeatureMask.NONE,
+                        DisplayOutputMode.HDR, capabilities, extent, extent).manifest();
+                require(manifest.executable() && manifest.config().lightingModel() == LightingModel.ADVANCED,
+                        "Uniform source coverage forced an Advanced generation fallback");
+                require(manifest.resourceBytes(RendererGenerationManifest.Domain.ADVANCED_LIGHTING_ONLY)
+                                <= memoryCaps[preset.ordinal()],
+                        "Uniform source coverage exceeds the existing persistent-memory guard");
+                require(manifest.resources().stream().anyMatch(resource ->
+                                resource.name().equals("gpu_lights") && resource.bytes() == 196672L)
+                                && manifest.resources().stream().anyMatch(resource ->
+                                resource.name().equals("lighting_upload_ring") && resource.bytes() == 590016L),
+                        "Generation does not own the full native source allocation and its guard");
+                if (preset == LightingPreset.PERFORMANCE) {
+                    firstLow = manifest;
+                }
+            }
+            RendererGenerationManifest returnedLow = RendererGenerationPlanner.plan(
+                    RenderContractMode.METALLUM, LightingModel.ADVANCED, DisplayOutputMode.HDR,
+                    MetalExecutorKind.METAL3, LightingPreset.PERFORMANCE, RendererFeatureMask.NONE,
+                    DisplayOutputMode.HDR, capabilities, extent, extent).manifest();
+            require(returnedLow.equals(firstLow),
+                    "Planning another quality mutated the earlier Low generation allocation");
+        }
+        AdvancedLightingLayout.Budget tiny = AdvancedLightingLayout.forGeneration(
+                LightingPreset.PERFORMANCE, 1, 1);
+        require(tiny.maxLights() == 4096 && tiny.indexCapacity() == 4096
+                        && tiny.clusterCount() == 6 && tiny.maxLightsPerCluster() == 256,
+                "Small viewport lost candidate storage or exceeded per-cluster authority");
+        AdvancedLightingLayout.Budget saturated = AdvancedLightingLayout.forGeneration(
+                LightingPreset.PERFORMANCE, 3024, 1964);
+        require((long) saturated.clusterCount() * 256 - saturated.indexCapacity() == 285568L,
+                "Low's retained index-capacity saturation must remain explicit");
     }
 
     private static long voxelManifestBytes(final VoxelClipmapLayout.Budget budget) {
@@ -1810,11 +1952,41 @@ public final class RendererArchitectureTests {
                 FrameState.JitterOffset.ZERO,
                 Set.of()
         );
+        FrameState highPreset = new FrameState(
+                spatialHdr.contract(),
+                spatialHdr.frameId(),
+                spatialHdr.rendererGenerationId(),
+                spatialHdr.historyGeneration(),
+                spatialHdr.renderContractGenerationId(),
+                spatialHdr.lightingGenerationId(),
+                spatialHdr.outputGenerationId(),
+                spatialHdr.renderContractMode(),
+                spatialHdr.lightingModel(),
+                spatialHdr.outputMode(),
+                LightingPreset.HIGH,
+                spatialHdr.featureMask(),
+                spatialHdr.executorKind(),
+                spatialHdr.frameGraphVersion(),
+                spatialHdr.resourceBytes(),
+                spatialHdr.advancedLightingWork(),
+                spatialHdr.currentTransforms(),
+                spatialHdr.previousTransforms(),
+                spatialHdr.renderExtent(),
+                spatialHdr.displayExtent(),
+                spatialHdr.exposure(),
+                spatialHdr.preExposure(),
+                spatialHdr.jitterOffset(),
+                spatialHdr.historyResetReasons()
+        );
         try (Arena arena = Arena.ofConfined()) {
             var packet = FrameStateAbi.encode(spatialHdr, arena);
             require(packet.byteSize() == FrameStateAbi.PACKET_BYTES,
                     "FrameState ABI has an unexpected byte size");
             FrameStateAbi.validatePacket(packet);
+            MemorySegment highPacket = FrameStateAbi.encode(highPreset, arena);
+            FrameStateAbi.validatePacket(highPacket);
+            require(highPacket.get(ValueLayout.JAVA_INT, 120L) == 3,
+                    "HIGH lighting preset must retain its distinct native ABI code");
             packet.set(ValueLayout.JAVA_INT, 0L, FrameStateAbi.CURRENT_VERSION + 1);
             expectIllegalArgument(() -> FrameStateAbi.validatePacket(packet));
             MemorySegment invalidJitter = FrameStateAbi.encode(spatialHdr, arena);

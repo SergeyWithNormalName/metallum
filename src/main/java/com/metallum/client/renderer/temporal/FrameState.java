@@ -453,7 +453,9 @@ public record FrameState(
             reasons.add(HistoryResetReason.RESIZE);
         }
         if (!previous.renderExtent.equals(current.renderExtent)
-                && previous.displayExtent.equals(current.displayExtent)) {
+                && previous.displayExtent.equals(current.displayExtent)
+                && !(previous.featureMask.contains(RendererFeatureMask.DYNAMIC_TEMPORAL)
+                    && current.featureMask.contains(RendererFeatureMask.DYNAMIC_TEMPORAL))) {
             if (reasons == null) reasons = EnumSet.noneOf(HistoryResetReason.class);
             reasons.add(HistoryResetReason.INTERNAL_RENDER_SCALE_CHANGE);
         }

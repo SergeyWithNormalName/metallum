@@ -136,6 +136,11 @@ public final class GiLiveRuntime {
     private GiLiveRuntime() {
     }
 
+    /** Startup-owned: Sodium Apply persists the request; all mode changes require restart. */
+    public static com.metallum.client.renderer.GlobalIlluminationMode startupReceiverMode() {
+        return STARTUP_CONFIG.globalIllumination();
+    }
+
     public static boolean isRequested() {
         return REQUESTED;
     }

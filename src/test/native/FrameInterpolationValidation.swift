@@ -19,6 +19,63 @@ private func require(_ condition: @autoclosure () -> Bool, _ message: String) th
     }
 }
 
+private func encodeTextureReadback(
+    texture: MTLTexture,
+    device: MTLDevice,
+    commandBuffer: MTLCommandBuffer,
+    label: String
+) throws -> (buffer: MTLBuffer, bytesPerRow: Int) {
+    let unalignedRowBytes = texture.width * 8 // RGBA16Float
+    let bytesPerRow = (unalignedRowBytes + 255) & ~255
+    guard let buffer = device.makeBuffer(
+        length: bytesPerRow * texture.height,
+        options: .storageModeShared
+    ), let blit = commandBuffer.makeBlitCommandEncoder() else {
+        throw ValidationError.failed("\(label) sentinel readback allocation failed")
+    }
+    buffer.label = "FI validation sentinel readback \(label)"
+    blit.copy(
+        from: texture,
+        sourceSlice: 0,
+        sourceLevel: 0,
+        sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+        sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+        to: buffer,
+        destinationOffset: 0,
+        destinationBytesPerRow: bytesPerRow,
+        destinationBytesPerImage: bytesPerRow * texture.height
+    )
+    blit.endEncoding()
+    return (buffer, bytesPerRow)
+}
+
+private func countPixelsChangedFromSentinel(
+    buffer: MTLBuffer,
+    bytesPerRow: Int,
+    width: Int,
+    height: Int,
+    sentinel: (UInt16, UInt16, UInt16, UInt16)
+) -> Int {
+    let values = buffer.contents().bindMemory(
+        to: UInt16.self,
+        capacity: bytesPerRow * height / MemoryLayout<UInt16>.stride
+    )
+    let rowWords = bytesPerRow / MemoryLayout<UInt16>.stride
+    var changedPixels = 0
+    for y in 0..<height {
+        for x in 0..<width {
+            let pixel = y * rowWords + x * 4
+            if values[pixel] != sentinel.0
+                || values[pixel + 1] != sentinel.1
+                || values[pixel + 2] != sentinel.2
+                || values[pixel + 3] != sentinel.3 {
+                changedPixels += 1
+            }
+        }
+    }
+    return changedPixels
+}
+
 private func logMsg(_ text: String) {
     print(text)
     fflush(stdout)
@@ -83,7 +140,7 @@ private typealias Stage7PacingStressFn = @convention(c) (MTLDevice) -> Int32
 private typealias Stage8HdrUiStressFn = @convention(c) (MTLDevice) -> Int32
 private typealias Stage9ContractStressFn = @convention(c) (MTLDevice) -> Int32
 private typealias Stage10SpatialStressFn = @convention(c) (MTLDevice) -> Int32
-private typealias ExtendedProMotionSchedulerStressFn = @convention(c) () -> Int32
+private typealias CpuPolicyStressFn = @convention(c) () -> Int32
 
 struct ParityMetrics {
     let scenarioName: String
@@ -253,8 +310,22 @@ private func runStage2ValidationHarness(device: MTLDevice) throws {
         throw ValidationError.failed("Encoder C creation failed")
     }
     encC.endEncoding()
+
+    let outputSentinel = MTLClearColorMake(0.875, 0.0625, 0.9375, 0.25)
+    for (texture, label) in [(output1, "output1"), (output2, "output2")] {
+        let outputPass = MTLRenderPassDescriptor()
+        outputPass.colorAttachments[0].texture = texture
+        outputPass.colorAttachments[0].loadAction = .clear
+        outputPass.colorAttachments[0].storeAction = .store
+        outputPass.colorAttachments[0].clearColor = outputSentinel
+        guard let outputEncoder = cbClear.makeRenderCommandEncoder(descriptor: outputPass) else {
+            throw ValidationError.failed("Sentinel clear encoder creation failed for \(label)")
+        }
+        outputEncoder.endEncoding()
+    }
     cbClear.commit()
     cbClear.waitUntilCompleted()
+    try require(cbClear.status == .completed && cbClear.error == nil, "Input/sentinel clear command buffer failed")
 
     let targetAspect = Float(outputWidth) / Float(outputHeight)
 
@@ -279,8 +350,25 @@ private func runStage2ValidationHarness(device: MTLDevice) throws {
     interpolator.shouldResetHistory = true
 
     interpolator.encode(commandBuffer: cb1)
+    let output1Readback = try encodeTextureReadback(
+        texture: output1,
+        device: device,
+        commandBuffer: cb1,
+        label: "reset pair"
+    )
     cb1.commit()
     cb1.waitUntilCompleted()
+    try require(cb1.status == .completed && cb1.error == nil, "Reset FI command buffer failed")
+    let sentinelHalf: (UInt16, UInt16, UInt16, UInt16) = (0x3B00, 0x2C00, 0x3B80, 0x3400)
+    let output1ChangedPixels = countPixelsChangedFromSentinel(
+        buffer: output1Readback.buffer,
+        bytesPerRow: output1Readback.bytesPerRow,
+        width: outputWidth,
+        height: outputHeight,
+        sentinel: sentinelHalf
+    )
+    try require(output1ChangedPixels > 0, "Reset FI encode left its output texture entirely at the sentinel")
+    logMsg("[PASS] Stage 2: reset FI output replaced sentinel pixels=\(output1ChangedPixels)/\(outputWidth * outputHeight)")
 
     guard let cb2 = queue.makeCommandBuffer() else {
         throw ValidationError.failed("CommandBuffer 2 creation failed")
@@ -303,10 +391,431 @@ private func runStage2ValidationHarness(device: MTLDevice) throws {
     interpolator.shouldResetHistory = false
 
     interpolator.encode(commandBuffer: cb2)
+    let output2Readback = try encodeTextureReadback(
+        texture: output2,
+        device: device,
+        commandBuffer: cb2,
+        label: "history continuation pair"
+    )
     cb2.commit()
     cb2.waitUntilCompleted()
+    try require(cb2.status == .completed && cb2.error == nil, "Continuation FI command buffer failed")
+    let output2ChangedPixels = countPixelsChangedFromSentinel(
+        buffer: output2Readback.buffer,
+        bytesPerRow: output2Readback.bytesPerRow,
+        width: outputWidth,
+        height: outputHeight,
+        sentinel: sentinelHalf
+    )
+    try require(output2ChangedPixels > 0, "Continuation FI encode left its output texture entirely at the sentinel")
+    logMsg("[PASS] Stage 2: continuation FI output replaced sentinel pixels=\(output2ChangedPixels)/\(outputWidth * outputHeight)")
 
     print("[PASS] Stage 2: MetalFX Frame Interpolation validation completed successfully (encoded 2 pairs A->B and B->C)")
+}
+
+@available(macOS 26.0, *)
+private func runSpatialFiQueueTopologyAB(libraryHandle: UnsafeMutableRawPointer, device: MTLDevice) throws {
+    guard MTLFXFrameInterpolatorDescriptor.supportsDevice(device),
+          MTLFXSpatialScalerDescriptor.supportsDevice(device),
+          let worldSym = dlsym(libraryHandle, "metallum_encodePresentationWorld"),
+          let uiSym = dlsym(libraryHandle, "metallum_encodeUIComposite"),
+          let producerQueue = device.makeCommandQueue(),
+          let presentationQueue = device.makeCommandQueue() else {
+        logMsg("[SKIP] Queue-topology A/B: standalone MetalFX Spatial/FI or shared-event resources are unavailable")
+        return
+    }
+    let encodeWorld = unsafeBitCast(worldSym, to: EncodePresentationWorldFn.self)
+    let encodeUi = unsafeBitCast(uiSym, to: EncodeUICompositeFn.self)
+    let sourceWidth = 1210
+    let sourceHeight = 786
+    let outputWidth = 3024
+    let outputHeight = 1964
+    let repetitions = 4
+
+    struct TimedBuffer {
+        let label: String
+        let commandBuffer: MTLCommandBuffer
+        var start: Double { commandBuffer.gpuStartTime }
+        var end: Double { commandBuffer.gpuEndTime }
+        var durationMs: Double { max(0.0, end - start) * 1000.0 }
+    }
+    struct BatchMetrics {
+        let sourceMs: [Double]
+        let fiMs: [Double]
+        let upscaleMs: [Double]
+        let compositeMs: [Double]
+        let endToEndMs: Double
+        let queueOverlapMs: Double
+    }
+
+    func makeTexture(_ format: MTLPixelFormat, _ width: Int, _ height: Int,
+                     _ usage: MTLTextureUsage) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: format, width: width, height: height, mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = usage
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw ValidationError.failed("Queue-topology A/B texture allocation failed: \(format) \(width)x\(height)")
+        }
+        return texture
+    }
+
+    func makeSpatialScaler() throws -> MTLFXSpatialScaler {
+        let descriptor = MTLFXSpatialScalerDescriptor()
+        descriptor.inputWidth = sourceWidth
+        descriptor.inputHeight = sourceHeight
+        descriptor.outputWidth = outputWidth
+        descriptor.outputHeight = outputHeight
+        descriptor.colorTextureFormat = .rgba16Float
+        descriptor.outputTextureFormat = .rgba16Float
+        descriptor.colorProcessingMode = .hdr
+        guard let scaler = descriptor.makeSpatialScaler(device: device) else {
+            throw ValidationError.failed("Queue-topology A/B standalone Spatial scaler creation failed")
+        }
+        return scaler
+    }
+
+    func makeInterpolator() throws -> MTLFXFrameInterpolator {
+        let descriptor = MTLFXFrameInterpolatorDescriptor()
+        descriptor.colorTextureFormat = .rgba16Float
+        descriptor.outputTextureFormat = .rgba16Float
+        descriptor.depthTextureFormat = .depth32Float
+        descriptor.motionTextureFormat = .rg16Float
+        descriptor.inputWidth = sourceWidth
+        descriptor.inputHeight = sourceHeight
+        descriptor.outputWidth = sourceWidth
+        descriptor.outputHeight = sourceHeight
+        descriptor.scaler = nil
+        guard let interpolator = descriptor.makeFrameInterpolator(device: device) else {
+            throw ValidationError.failed("Queue-topology A/B standalone Spatial FI creation failed")
+        }
+        return interpolator
+    }
+
+    func mergedIntervals(_ spans: [(Double, Double)]) -> [(Double, Double)] {
+        let sorted = spans.filter { $0.1 > $0.0 }.sorted { $0.0 < $1.0 }
+        guard var current = sorted.first else { return [] }
+        var merged: [(Double, Double)] = []
+        for next in sorted.dropFirst() {
+            if next.0 <= current.1 {
+                current.1 = max(current.1, next.1)
+            } else {
+                merged.append(current)
+                current = next
+            }
+        }
+        merged.append(current)
+        return merged
+    }
+
+    func overlapLength(_ first: [(Double, Double)], _ second: [(Double, Double)]) -> Double {
+        let lhs = mergedIntervals(first)
+        let rhs = mergedIntervals(second)
+        var i = 0
+        var j = 0
+        var total = 0.0
+        while i < lhs.count && j < rhs.count {
+            total += max(0.0, min(lhs[i].1, rhs[j].1) - max(lhs[i].0, rhs[j].0))
+            if lhs[i].1 < rhs[j].1 { i += 1 } else { j += 1 }
+        }
+        return total
+    }
+
+    func runBatch(withInterpolation: Bool) throws -> BatchMetrics {
+        let scaler = try makeSpatialScaler()
+        let interpolator = withInterpolation ? try makeInterpolator() : nil
+        let colorUsage = (interpolator?.colorTextureUsage ?? []).union([.renderTarget, .shaderRead])
+        let worldInputs = try (0..<3).map { _ in
+            try makeTexture(.rgba16Float, sourceWidth, sourceHeight, colorUsage)
+        }
+        let sourceInputs = try (0..<3).map { _ in
+            try makeTexture(.rgba16Float, sourceWidth, sourceHeight, [.renderTarget, .shaderRead])
+        }
+        let depthUsage = (interpolator?.depthTextureUsage ?? []).union(.renderTarget)
+        let motionUsage = (interpolator?.motionTextureUsage ?? []).union([.renderTarget, .shaderRead])
+        let depths = try (0..<3).map { _ in
+            try makeTexture(.depth32Float, sourceWidth, sourceHeight, depthUsage)
+        }
+        let motions = try (0..<3).map { _ in
+            try makeTexture(.rg16Float, sourceWidth, sourceHeight, motionUsage)
+        }
+        let outputWorlds = try (0..<5).map { _ in
+            try makeTexture(.rgba16Float, outputWidth, outputHeight,
+                            scaler.outputTextureUsage.union(.shaderRead))
+        }
+        let ui = try makeTexture(.rgba8Unorm, outputWidth, outputHeight, [.renderTarget, .shaderRead])
+        let finalOutputs = try (0..<5).map { _ in
+            try makeTexture(.bgra8Unorm, outputWidth, outputHeight, [.renderTarget, .shaderRead])
+        }
+
+        // Initialize UI, depth and motion once outside the timed queue graph.
+        guard let initBuffer = producerQueue.makeCommandBuffer() else {
+            throw ValidationError.failed("Queue-topology A/B initialization command buffer allocation failed")
+        }
+        let uiPass = MTLRenderPassDescriptor()
+        uiPass.colorAttachments[0].texture = ui
+        uiPass.colorAttachments[0].loadAction = .clear
+        uiPass.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.12, 0.18, 0.65)
+        uiPass.colorAttachments[0].storeAction = .store
+        guard let uiEncoder = initBuffer.makeRenderCommandEncoder(descriptor: uiPass) else {
+            throw ValidationError.failed("Queue-topology A/B UI initialization encoder failed")
+        }
+        uiEncoder.endEncoding()
+        for index in 0..<3 {
+            let depthPass = MTLRenderPassDescriptor()
+            depthPass.depthAttachment.texture = depths[index]
+            depthPass.depthAttachment.loadAction = .clear
+            depthPass.depthAttachment.clearDepth = 1.0
+            depthPass.depthAttachment.storeAction = .store
+            guard let depthEncoder = initBuffer.makeRenderCommandEncoder(descriptor: depthPass) else {
+                throw ValidationError.failed("Queue-topology A/B depth initialization encoder failed")
+            }
+            depthEncoder.endEncoding()
+            let motionPass = MTLRenderPassDescriptor()
+            motionPass.colorAttachments[0].texture = motions[index]
+            motionPass.colorAttachments[0].loadAction = .clear
+            motionPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+            motionPass.colorAttachments[0].storeAction = .store
+            guard let motionEncoder = initBuffer.makeRenderCommandEncoder(descriptor: motionPass) else {
+                throw ValidationError.failed("Queue-topology A/B motion initialization encoder failed")
+            }
+            motionEncoder.endEncoding()
+        }
+        initBuffer.commit()
+        initBuffer.waitUntilCompleted()
+        guard initBuffer.status == .completed else {
+            throw ValidationError.failed("Queue-topology A/B initialization failed: \(String(describing: initBuffer.error))")
+        }
+
+        guard let productionEvent = device.makeSharedEvent(),
+              let spatialEvent = device.makeSharedEvent() else {
+            throw ValidationError.failed("Queue-topology A/B shared-event allocation failed")
+        }
+        productionEvent.label = "Spatial-FI A/B production readiness"
+        spatialEvent.label = "Spatial-FI A/B upscale readiness"
+        var producerValue: UInt64 = 0
+        var outputValue: UInt64 = 0
+        var sourceBuffers: [TimedBuffer] = []
+        var fiBuffers: [TimedBuffer] = []
+        var scaleBuffers: [TimedBuffer] = []
+        var compositeBuffers: [TimedBuffer] = []
+        var presentationInputs: [(texture: MTLTexture, readyValue: UInt64, label: String)] = []
+
+        func commitSource(_ index: Int) throws {
+            guard let commandBuffer = producerQueue.makeCommandBuffer() else {
+                throw ValidationError.failed("Queue-topology A/B source command buffer allocation failed")
+            }
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = sourceInputs[index]
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(
+                0.15 + Double(index) * 0.18, 0.38, 0.67 - Double(index) * 0.12, 1.0
+            )
+            pass.colorAttachments[0].storeAction = .store
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+                throw ValidationError.failed("Queue-topology A/B synthetic source encoder allocation failed")
+            }
+            encoder.endEncoding()
+            guard encodeWorld(commandBuffer, worldInputs[index], sourceInputs[index], nil, nil, nil,
+                              nil, 0, 0, 0, 0, 0, 1.0, 0.0, 0.0) == 1 else {
+                throw ValidationError.failed("Queue-topology A/B synthetic source-world encode failed")
+            }
+            producerValue += 1
+            commandBuffer.encodeSignalEvent(productionEvent, value: producerValue)
+            commandBuffer.commit()
+            sourceBuffers.append(TimedBuffer(label: "source-\(index)", commandBuffer: commandBuffer))
+            presentationInputs.append((worldInputs[index], producerValue, "real-\(index)"))
+        }
+
+        for index in 0..<3 {
+            try commitSource(index)
+            if withInterpolation && index < 2, let interpolator {
+                guard let commandBuffer = producerQueue.makeCommandBuffer() else {
+                    throw ValidationError.failed("Queue-topology A/B FI command buffer allocation failed")
+                }
+                interpolator.colorTexture = worldInputs[index + 1]
+                interpolator.prevColorTexture = worldInputs[index]
+                interpolator.depthTexture = depths[index + 1]
+                interpolator.motionTexture = motions[index + 1]
+                interpolator.outputTexture = try makeTexture(
+                    .rgba16Float, sourceWidth, sourceHeight,
+                    interpolator.outputTextureUsage.union([.shaderRead, .renderTarget])
+                )
+                interpolator.deltaTime = 1.0 / 60.0
+                interpolator.nearPlane = 0.05
+                interpolator.farPlane = 1000.0
+                interpolator.fieldOfView = 70.0
+                interpolator.aspectRatio = Float(sourceWidth) / Float(sourceHeight)
+                interpolator.jitterOffsetX = 0.0
+                interpolator.jitterOffsetY = 0.0
+                interpolator.motionVectorScaleX = 1.0
+                interpolator.motionVectorScaleY = 1.0
+                interpolator.isDepthReversed = true
+                interpolator.shouldResetHistory = index == 0
+                interpolator.encode(commandBuffer: commandBuffer)
+                producerValue += 1
+                commandBuffer.encodeSignalEvent(productionEvent, value: producerValue)
+                commandBuffer.commit()
+                fiBuffers.append(TimedBuffer(label: "fi-\(index)", commandBuffer: commandBuffer))
+                presentationInputs.append((interpolator.outputTexture!, producerValue, "generated-\(index)"))
+            }
+        }
+        if !withInterpolation {
+            presentationInputs = (0..<3).map { index in
+                // The readiness value is assigned in the same order as the committed source CBs.
+                (worldInputs[index], UInt64(index + 1), "real-\(index)")
+            }
+        }
+
+        for (index, input) in presentationInputs.enumerated() {
+            guard let scale = presentationQueue.makeCommandBuffer(),
+                  let composite = presentationQueue.makeCommandBuffer() else {
+                throw ValidationError.failed("Queue-topology A/B presentation command buffer allocation failed")
+            }
+            scale.encodeWaitForEvent(productionEvent, value: input.readyValue)
+            scaler.colorTexture = input.texture
+            scaler.outputTexture = outputWorlds[index]
+            scaler.encode(commandBuffer: scale)
+            outputValue += 1
+            scale.encodeSignalEvent(spatialEvent, value: outputValue)
+            scale.commit()
+            scaleBuffers.append(TimedBuffer(label: "upscale-\(input.label)", commandBuffer: scale))
+
+            composite.encodeWaitForEvent(spatialEvent, value: outputValue)
+            guard encodeUi(composite, finalOutputs[index], outputWorlds[index], ui,
+                           nil, 0, 0, 1.0, 0.0, 0.0, 0) == 1 else {
+                throw ValidationError.failed("Queue-topology A/B synthetic UI composite encode failed")
+            }
+            composite.commit()
+            compositeBuffers.append(TimedBuffer(label: "presentation-\(input.label)", commandBuffer: composite))
+        }
+        guard let finalBuffer = compositeBuffers.last?.commandBuffer else {
+            throw ValidationError.failed("Queue-topology A/B produced no presentation command buffers")
+        }
+        finalBuffer.waitUntilCompleted()
+        for timed in sourceBuffers + fiBuffers + scaleBuffers + compositeBuffers {
+            if timed.commandBuffer.status != .completed || timed.end <= timed.start {
+                throw ValidationError.failed(
+                    "Queue-topology A/B \(timed.label) did not complete with GPU timestamps: \(String(describing: timed.commandBuffer.error))"
+                )
+            }
+        }
+        let all = sourceBuffers + fiBuffers + scaleBuffers + compositeBuffers
+        let firstStart = all.map(\.start).min() ?? 0.0
+        let lastEnd = all.map(\.end).max() ?? 0.0
+        guard firstStart > 0.0, lastEnd > firstStart else {
+            throw ValidationError.failed("Queue-topology A/B GPU timeline is unavailable")
+        }
+        let producerSpans = (sourceBuffers + fiBuffers).map { ($0.start, $0.end) }
+        let presentationSpans = (scaleBuffers + compositeBuffers).map { ($0.start, $0.end) }
+        return BatchMetrics(
+            sourceMs: sourceBuffers.map(\.durationMs),
+            fiMs: fiBuffers.map(\.durationMs),
+            upscaleMs: scaleBuffers.map(\.durationMs),
+            compositeMs: compositeBuffers.map(\.durationMs),
+            endToEndMs: (lastEnd - firstStart) * 1000.0,
+            queueOverlapMs: overlapLength(producerSpans, presentationSpans)
+        )
+    }
+
+    func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0.0 }
+        let sorted = values.sorted()
+        return sorted[sorted.count / 2]
+    }
+
+    logMsg("[INFO] Running causal offscreen queue-topology A/B: identical synthetic source prep + UI; B inserts standalone low-resolution FI; source/FI share one queue; scaler/UI use a second queue; three real sources per batch")
+    logMsg("[INFO] Warming both queue graphs before recording medians")
+    _ = try runBatch(withInterpolation: false)
+    _ = try runBatch(withInterpolation: true)
+    var realOnly: [BatchMetrics] = []
+    var spatialFi: [BatchMetrics] = []
+    for iteration in 0..<repetitions {
+        if iteration % 2 == 0 {
+            realOnly.append(try runBatch(withInterpolation: false))
+            spatialFi.append(try runBatch(withInterpolation: true))
+        } else {
+            spatialFi.append(try runBatch(withInterpolation: true))
+            realOnly.append(try runBatch(withInterpolation: false))
+        }
+    }
+    func medianStage(_ batches: [BatchMetrics], _ keyPath: KeyPath<BatchMetrics, [Double]>) -> Double {
+        median(batches.flatMap { $0[keyPath: keyPath] })
+    }
+    let realMakespan = median(realOnly.map(\.endToEndMs))
+    let fiMakespan = median(spatialFi.map(\.endToEndMs))
+    let realSourceFi = medianStage(realOnly, \.sourceMs)
+    let fiSource = medianStage(spatialFi, \.sourceMs)
+    let fiCost = medianStage(spatialFi, \.fiMs)
+    let realUpscale = medianStage(realOnly, \.upscaleMs)
+    let fiUpscale = medianStage(spatialFi, \.upscaleMs)
+    let realComposite = medianStage(realOnly, \.compositeMs)
+    let fiComposite = medianStage(spatialFi, \.compositeMs)
+    let fiOverlap = median(spatialFi.map(\.queueOverlapMs))
+    logMsg(String(format: "[A/B] median GPU ms: A source=%.3f FI=0.000 upscale=%.3f presentation=%.3f makespan/3-real=%.3f",
+                  realSourceFi, realUpscale, realComposite, realMakespan / 3.0))
+    logMsg(String(format: "[A/B] median GPU ms: B source=%.3f FI=%.3f upscale=%.3f presentation=%.3f makespan/3-real=%.3f producer/presenter-overlap=%.3f",
+                  fiSource, fiCost, fiUpscale, fiComposite, fiMakespan / 3.0, fiOverlap))
+    logMsg(String(format: "[A/B] B GPU pair work (source+FI) = %.3f ms; queue-graph end-to-end for 3 source frames = %.3f ms (all intervals from GPU timestamps)",
+                  fiSource + fiCost, fiMakespan))
+    logMsg("[COMPLETE] Queue-topology GPU stages and overlap were measured; no quality or on-glass performance pass is inferred")
+    logMsg("[INFO] This A/B is an offscreen GPU queue-topology comparison, not Advanced game-render, CAMetalLayer, VSync, or on-glass latency measurement")
+}
+
+private func validateFullResolutionUi(libraryHandle: UnsafeMutableRawPointer, device: MTLDevice) throws {
+    typealias EncodeBackdrop = @convention(c) (
+        MTLCommandBuffer, MTLTexture, MTLTexture, MTLTexture?, MTLTexture?, MTLFence?,
+        Int32, Int32, Int32, Int32, Int32, Int32, Float, Float, Float
+    ) -> Int32
+    guard let encodeUiSymbol = dlsym(libraryHandle, "metallum_encodeUIComposite"),
+          let backdropSymbol = dlsym(libraryHandle, "metallum_MTLCommandBuffer_encodeHdrUiBackdrop"),
+          let queue = device.makeCommandQueue(),
+          let seedBuffer = queue.makeCommandBuffer(),
+          let commandBuffer = queue.makeCommandBuffer() else {
+        throw ValidationError.failed("Unable to initialize the mixed-resolution UI test")
+    }
+    func makeTexture(width: Int, height: Int, format: MTLPixelFormat) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: format, width: width, height: height, mipmapped: false
+        )
+        descriptor.storageMode = .shared
+        descriptor.usage = [.shaderRead, .renderTarget]
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw ValidationError.failed("Unable to allocate the mixed-resolution UI test texture")
+        }
+        return texture
+    }
+    let world = try makeTexture(width: 2, height: 2, format: .rgba16Float)
+    let ui = try makeTexture(width: 4, height: 2, format: .rgba8Unorm)
+    let output = try makeTexture(width: 4, height: 2, format: .rgba16Float)
+    let worldPixels: [Float16] = [0, 0, 0, 1, 0, 0, 1, 1,
+                                 0, 1, 0, 1, 0, 1, 0, 1]
+    world.replace(region: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0, withBytes: worldPixels, bytesPerRow: 16)
+    let encodeBackdrop = unsafeBitCast(backdropSymbol, to: EncodeBackdrop.self)
+    try require(encodeBackdrop(seedBuffer, world, ui, nil, nil, nil, 2, 0, 0, 0, 0, 0, 1, 0, 0) == 1,
+                "A smaller world must seed the full-size UI with MetalFX disabled")
+    seedBuffer.commit()
+    seedBuffer.waitUntilCompleted()
+    try require(seedBuffer.status == .completed, "Mixed-resolution UI seed command buffer failed")
+
+    let uiPixel: [UInt8] = [255, 0, 0, 255]
+    ui.replace(region: MTLRegionMake2D(1, 0, 1, 1), mipmapLevel: 0, withBytes: uiPixel, bytesPerRow: 4)
+
+    let encodeUi = unsafeBitCast(encodeUiSymbol, to: EncodeUICompositeFn.self)
+    try require(encodeUi(commandBuffer, output, world, ui, nil, 1, 2, 1, 0, 0, 1) == 1,
+                "UI composition must accept a smaller world texture")
+    commandBuffer.commit()
+    commandBuffer.waitUntilCompleted()
+    try require(commandBuffer.status == .completed, "Mixed-resolution UI command buffer failed")
+
+    var pixels = [Float16](repeating: 0, count: 32)
+    output.getBytes(&pixels, bytesPerRow: 32, from: MTLRegionMake2D(0, 0, 4, 2), mipmapLevel: 0)
+    try require(pixels[4] == 1 && pixels[8] == 0 && pixels[12] == 0,
+                "Opaque UI must occupy exactly one physical pixel")
+    try require(pixels[2] == 0 && abs(pixels[10] - 0.75) < 0.01 && pixels[14] > 0.99 && pixels[17] > 0.99,
+                "World sampling must preserve orientation and interpolate between source pixels")
+    logMsg("[PASS] Mixed-resolution world and physical-pixel GUI composition")
 }
 
 private func runStage3ParityHarness(libraryHandle: UnsafeMutableRawPointer, device: MTLDevice) throws -> [ParityMetrics] {
@@ -545,7 +1054,7 @@ private enum FrameInterpolationValidation {
         }
         let promotionSchedulerStress = unsafeBitCast(
             promotionSchedulerSymbol,
-            to: ExtendedProMotionSchedulerStressFn.self
+            to: CpuPolicyStressFn.self
         )
         let promotionSchedulerStatus = promotionSchedulerStress()
         guard promotionSchedulerStatus == 1 else {
@@ -553,6 +1062,39 @@ private enum FrameInterpolationValidation {
             exit(1)
         }
         logMsg("[PASS] Extended ProMotion scheduler: real-only adaptive pacing, FI 60->120 and 40->80, fixed/windowed rejection, VSync-off bypass, generation invalidation, and absolute deadline")
+
+        guard let reducedThirtyGapSymbol = dlsym(
+            handle,
+            "metallum_phase_feedback_steady_thirty_single_gap_stress_v1"
+        ) else {
+            logMsg("[FAIL] Reduced Temporal single-backpressure-gap validation symbol is missing")
+            exit(1)
+        }
+        let reducedThirtyGapStress = unsafeBitCast(reducedThirtyGapSymbol, to: CpuPolicyStressFn.self)
+        let reducedThirtyGapStatus = reducedThirtyGapStress()
+        guard reducedThirtyGapStatus == 1 else {
+            logMsg("[FAIL] Reduced Temporal single-backpressure-gap policy returned \(reducedThirtyGapStatus)")
+            exit(1)
+        }
+        logMsg("[PASS] Reduced Temporal cadence: only one timely same-generation source skip preserves the 30 FPS cadence")
+
+        guard let midpointGateLifecycleSymbol = dlsym(
+            handle,
+            "metallum_frame_interpolation_midpoint_gate_lifecycle_stress_v1"
+        ) else {
+            logMsg("[FAIL] Production FI midpoint-gate lifecycle symbol is missing")
+            exit(1)
+        }
+        let midpointGateLifecycleStress = unsafeBitCast(
+            midpointGateLifecycleSymbol,
+            to: CpuPolicyStressFn.self
+        )
+        let midpointGateLifecycleStatus = midpointGateLifecycleStress()
+        guard midpointGateLifecycleStatus == 1 else {
+            logMsg("[FAIL] Production FI midpoint-gate lifecycle returned \(midpointGateLifecycleStatus)")
+            exit(1)
+        }
+        logMsg("[PASS] Production FI midpoint gate: optional-generated drawable deadline, real fail-open, gate cleanup, and deadline counters")
 
         logMsg("[INFO] Testing Stage 4: coordinator lifecycle (real-only; no dual presentation)")
         guard let stage4StressSymbol = dlsym(handle, "metallum_frame_interpolation_coordinator_stress_stage4") else {
@@ -578,7 +1120,34 @@ private enum FrameInterpolationValidation {
             logMsg("[FAIL] Stage 5: ticket boundary stress returned \(stage5Status)")
             exit(1)
         }
-        logMsg("[PASS] Stage 5: pre-commit publish rejected, cancel succeeds, and committed ticket drains")
+        logMsg("[PASS] Stage 5: pre-commit publish rejected, cancel succeeds, admission resumes after timeout, and committed ticket drains")
+        logMsg("[INFO] Testing finite command-buffer completion wait")
+        typealias WaitForCompletion = @convention(c) (UnsafeMutableRawPointer, UInt64) -> Int32
+        guard let waitSymbol = dlsym(handle, "metallum_MTLCommandBuffer_waitUntilCompleted"),
+              let waitQueue = device.makeCommandQueue(),
+              let event = device.makeSharedEvent(),
+              let waitingBuffer = waitQueue.makeCommandBuffer() else {
+            logMsg("[FAIL] Unable to set up the command-buffer completion wait")
+            exit(1)
+        }
+        let waitForCompletion = unsafeBitCast(waitSymbol, to: WaitForCompletion.self)
+        let waitingBufferPointer = Unmanaged.passUnretained(waitingBuffer).toOpaque()
+        waitingBuffer.encodeWaitForEvent(event, value: 1)
+        waitingBuffer.commit()
+        // Also unblock an older implementation that incorrectly waits without
+        // a timeout so the regression reports a failure instead of hanging.
+        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(2)) {
+            event.signaledValue = 1
+        }
+        let pending = waitForCompletion(waitingBufferPointer, 0)
+        let timedOut = waitForCompletion(waitingBufferPointer, 5)
+        event.signaledValue = 1
+        let finished = waitForCompletion(waitingBufferPointer, 1_000)
+        guard pending == 1, timedOut == 1, finished == 0 else {
+            logMsg("[FAIL] Command-buffer wait: poll=\(pending) timeout=\(timedOut) finished=\(finished)")
+            exit(1)
+        }
+        logMsg("[PASS] Command-buffer completion wait respects zero and finite timeouts")
 
         logMsg("[INFO] Testing Stage 6: fixed-Temporal MetalFX encode and history ring")
         guard let stage6EncodeSymbol = dlsym(handle, "metallum_frame_interpolation_encode_stress_stage6") else {
@@ -671,6 +1240,7 @@ private enum FrameInterpolationValidation {
 
         logMsg("\n[INFO] Testing Stage 3 Milestone 2: Native Present Pipeline Parity Harness")
         do {
+            try validateFullResolutionUi(libraryHandle: handle, device: device)
             let metrics = try runStage3ParityHarness(libraryHandle: handle, device: device)
             logMsg("\n-----------------------------------------------------------------------------------------------------")
             logMsg("  Scenario Name                        Format      MaxAbsErr   MeanAbsErr  OutOfTol  NaN/Inf  Status")
@@ -690,74 +1260,12 @@ private enum FrameInterpolationValidation {
             logMsg("-----------------------------------------------------------------------------------------------------")
             logMsg("[PASS] Stage 3 Milestone 2: All 12 present pipeline parity scenarios PASSED with 100% exact/tight parity!")
 
-            logMsg("\n[INFO] Running 3x3 A/B Performance & Resource Verification (Baseline vs Refactor)")
-            var baselineDurations: [Double] = []
-            var refactorDurations: [Double] = []
-
-            guard let queue = device.makeCommandQueue(),
-                  let encodeWorldSym = dlsym(handle, "metallum_encodePresentationWorld"),
-                  let encodeUiSym = dlsym(handle, "metallum_encodeUIComposite") else {
-                throw ValidationError.failed("Failed to prepare performance test resources")
+            logMsg("\n[INFO] Running causal standalone Spatial + Frame Interpolation GPU queue A/B")
+            if #available(macOS 26.0, *) {
+                try runSpatialFiQueueTopologyAB(libraryHandle: handle, device: device)
+            } else {
+                logMsg("[SKIP] Queue-topology A/B: standalone MetalFX frame interpolation requires macOS 26.0+")
             }
-            let encodeWorld = unsafeBitCast(encodeWorldSym, to: EncodePresentationWorldFn.self)
-            let encodeUi = unsafeBitCast(encodeUiSym, to: EncodeUICompositeFn.self)
-
-            func makeBenchTex(fmt: MTLPixelFormat) -> MTLTexture {
-                let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: 1280, height: 720, mipmapped: false)
-                td.usage = [.renderTarget, .shaderRead]
-                td.storageMode = .private
-                return device.makeTexture(descriptor: td)!
-            }
-
-            let testWorld = makeBenchTex(fmt: .rgba16Float)
-            let testSource = makeBenchTex(fmt: .rgba16Float)
-            let testUi = makeBenchTex(fmt: .rgba8Unorm)
-            let testOutput = makeBenchTex(fmt: .bgra8Unorm)
-
-            // Warmup
-            for _ in 0..<10 {
-                if let cb = queue.makeCommandBuffer() {
-                    _ = encodeWorld(cb, testWorld, testSource, nil, nil, nil, nil, 0, 0, 0, 0, 0, 1.0, 0.0, 0.0)
-                    _ = encodeUi(cb, testOutput, testWorld, testUi, nil, 0, 0, 1.0, 0.0, 0.0, 0)
-                    cb.commit()
-                    cb.waitUntilCompleted()
-                }
-            }
-
-            for run in 1...3 {
-                let startB = DispatchTime.now().uptimeNanoseconds
-                for _ in 0..<100 {
-                    if let cb = queue.makeCommandBuffer() {
-                        _ = encodeWorld(cb, testWorld, testSource, nil, nil, nil, nil, 0, 0, 0, 0, 0, 1.0, 0.0, 0.0)
-                        _ = encodeUi(cb, testOutput, testWorld, testUi, nil, 0, 0, 1.0, 0.0, 0.0, 0)
-                        cb.commit()
-                        cb.waitUntilCompleted()
-                    }
-                }
-                let endB = DispatchTime.now().uptimeNanoseconds
-                let durB = Double(endB - startB) / 1_000_000.0
-                baselineDurations.append(durB)
-
-                let startR = DispatchTime.now().uptimeNanoseconds
-                for _ in 0..<100 {
-                    if let cb = queue.makeCommandBuffer() {
-                        _ = encodeWorld(cb, testWorld, testSource, nil, nil, nil, nil, 0, 0, 0, 0, 0, 1.0, 0.0, 0.0)
-                        _ = encodeUi(cb, testOutput, testWorld, testUi, nil, 0, 0, 1.0, 0.0, 0.0, 0)
-                        cb.commit()
-                        cb.waitUntilCompleted()
-                    }
-                }
-                let endR = DispatchTime.now().uptimeNanoseconds
-                let durR = Double(endR - startR) / 1_000_000.0
-                refactorDurations.append(durR)
-                logMsg(String(format: "  Run %d: Baseline = %.3f ms, Refactor = %.3f ms", run, durB, durR))
-            }
-
-            let avgB = baselineDurations.reduce(0, +) / Double(baselineDurations.count)
-            let avgR = refactorDurations.reduce(0, +) / Double(refactorDurations.count)
-            let delta = ((avgR - avgB) / avgB) * 100.0
-            logMsg(String(format: "  A/B Average: Baseline = %.3f ms, Refactor = %.3f ms (Delta: %+.2f%%)", avgB, avgR, delta))
-            logMsg("[PASS] Performance check passed: Zero persistent new allocations, CPU delta within tolerance.")
 
             exit(0)
         } catch {

@@ -7,6 +7,10 @@ version = project.mod_version
 group = project.maven_group
 def artifactProjectName = project.name
 
+base {
+	archivesName = "macluma-mc${project.minecraft_version}"
+}
+
 loom {
 	accessWidenerPath = file("src/main/resources/metallum.accesswidener")
 	runs {
@@ -36,18 +40,30 @@ def macNativeSources = fileTree("src/main/native").matching { include "**/*.swif
 def macNativeLibrary = layout.buildDirectory.file("generated/metallum/natives/macos/libmetallum.dylib")
 def macMetalSources = [
 	Present: layout.projectDirectory.file("src/main/metal/MetallumPresent.metal"),
+	StylePreview: layout.projectDirectory.file("src/main/metal/MetallumStylePreview.metal"),
 	HdrEffects: layout.projectDirectory.file("src/main/metal/MetallumHdrEffects.metal"),
 	Clear: layout.projectDirectory.file("src/main/metal/MetallumClear.metal"),
 	SodiumLightPatch: layout.projectDirectory.file("src/main/metal/MetallumSodiumLightPatch.metal"),
 	TemporalDiagnostics: layout.projectDirectory.file("src/main/metal/MetallumTemporalDiagnostics.metal"),
 	EntityMotion: layout.projectDirectory.file("src/main/metal/MetallumEntityMotion.metal"),
 	ClusterBuild: layout.projectDirectory.file("src/main/metal/MetallumClusterBuild.metal"),
+	SparseSolid: layout.projectDirectory.file("src/main/metal/MetallumSparseSolid.metal"),
+	TerrainEntries: layout.projectDirectory.file("src/main/metal/MetallumTerrainEntries.metal"),
+	TerrainOpaque: layout.projectDirectory.file("src/main/metal/MetallumTerrainOpaque.metal"),
+	TerrainTranslucent: layout.projectDirectory.file("src/main/metal/MetallumTerrainTranslucent.metal"),
+	TerrainSparse: layout.projectDirectory.file("src/main/metal/MetallumTerrainSparse.metal"),
+	TerrainShadowCaster: layout.projectDirectory.file("src/main/metal/MetallumTerrainShadowCaster.metal"),
 	VoxelOccupancy: layout.projectDirectory.file("src/main/metal/MetallumVoxelOccupancy.metal"),
 	DynamicVoxelShadow: layout.projectDirectory.file("src/main/metal/MetallumDynamicVoxelShadow.metal"),
 	GiField: layout.projectDirectory.file("src/main/metal/MetallumGiField.metal"),
 	GiTransport: layout.projectDirectory.file("src/main/metal/MetallumGiTransport.metal"),
+	MetalDeltaLab: layout.projectDirectory.file("src/main/metal/MetallumMetalDeltaLab.metal"),
+	ReflectionHiZ: layout.projectDirectory.file("src/main/metal/MetallumReflectionHiZ.metal"),
 	RadianceClipmap: layout.projectDirectory.file("src/main/metal/MetallumRadianceClipmap.metal")
 ]
+def waterWaveCommon = layout.projectDirectory.file("src/main/metal/MetallumWaterWaveCommon.h")
+def waterfallCommon = layout.projectDirectory.file("src/main/metal/MetallumTerrainWaterfall.h")
+def clusterLightingAbi = layout.projectDirectory.file("src/main/metal/MetallumClusterLightingAbi.h")
 def macMetalAirFiles = macMetalSources.collectEntries { name, ignored ->
 	[(name): layout.buildDirectory.file("generated/metallum/shaders/${name}.air")]
 }
@@ -58,6 +74,9 @@ def macNativeCompilerArguments = [
 	"-emit-library",
 	"-module-name", "metallum_native",
 	"-target", "arm64-apple-macosx14.0",
+	"-Xlinker", "-install_name",
+	"-Xlinker", "@rpath/libmetallum.dylib",
+	"-file-prefix-map", "${projectDir.absolutePath}=.",
 	"-framework", "Foundation",
 	"-framework", "Metal",
 	"-framework", "MetalFX",
@@ -77,25 +96,65 @@ dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	compileOnly "net.fabricmc.fabric-api:fabric-renderer-api-v1:${project.fabric_renderer_api_version}"
 	implementation "maven.modrinth:sodium:${project.sodium_version}"
+	compileOnly "maven.modrinth:modmenu:${project.modmenu_version}"
 }
 
 processResources {
+	exclude "**/.DS_Store"
 	inputs.property "version", project.version
+	inputs.property "minecraftVersion", project.minecraft_version
 	from(macNativeLibrary) {
 		into "natives/macos"
 	}
 	from(macBuiltinMetallib) {
 		into "natives/macos"
 	}
+	inputs.files(waterWaveCommon, clusterLightingAbi)
 	from(macMetalSources.values()) {
+		into "natives/macos/shaders"
+		exclude "MetallumTerrainEntries.metal", "MetallumTerrainOpaque.metal", "MetallumTerrainTranslucent.metal",
+			"MetallumTerrainSparse.metal", "MetallumTerrainShadowCaster.metal"
+		filesMatching("MetallumClusterBuild.metal") {
+			filter { String line ->
+				line == '#include "MetallumClusterLightingAbi.h"'
+					? clusterLightingAbi.asFile.getText("UTF-8").stripTrailing() : line
+			}
+		}
+		filesMatching("MetallumHdrEffects.metal") {
+			filter { String line ->
+				line == '#include "MetallumWaterWaveCommon.h"'
+					? waterWaveCommon.asFile.getText("UTF-8").stripTrailing() : line
+			}
+		}
+	}
+	from(waterWaveCommon) {
+		into "natives/macos/shaders"
+	}
+	from(waterfallCommon) {
+		into "natives/macos/shaders"
+	}
+	from(layout.projectDirectory.file("src/main/metal/MetallumColorGradingCommon.metalh")) {
 		into "natives/macos/shaders"
 	}
 
 	filesMatching("fabric.mod.json") {
-		expand "version": inputs.properties.version
+		expand "version": inputs.properties.version, "minecraft_version": inputs.properties.minecraftVersion
 	}
 }
+
+tasks.register("nativeSourceContractTest", Exec) {
+    group = "verification"
+    description = "Checks Swift exports, interpolation ownership and Java counter slots"
+    inputs.files(macNativeSources)
+    inputs.file("tools/native_contract.py")
+    inputs.file("src/main/java/com/metallum/client/metal/render/bridge/MetalNativeBridge.java")
+    inputs.file("src/main/java/com/metallum/client/benchmark/FrameInterpolationCounters.java")
+    commandLine "python3", "tools/native_contract.py"
+}
+
+tasks.named("check") { dependsOn("nativeSourceContractTest") }
 
 tasks.register("buildMacNative", Exec) {
 	onlyIf { isMacOs }
@@ -122,6 +181,22 @@ def macMetalCompileTasks = macMetalSources.collect { name, sourceFile ->
 		onlyIf { isMacOs }
 
 		inputs.file(sourceFile)
+		if (name == "HdrEffects") {
+			inputs.file(waterWaveCommon)
+		}
+		if (name == "ClusterBuild" || name.startsWith("Terrain")) {
+			inputs.file(clusterLightingAbi)
+		}
+		if (name == "TerrainEntries" || name == "TerrainOpaque" || name == "TerrainTranslucent") {
+			inputs.file(waterWaveCommon)
+		}
+		if (name == "ReflectionHiZ" || name == "TerrainTranslucent") {
+			inputs.file(layout.projectDirectory.file("src/main/metal/MetallumGlossySceneTrace.h"))
+		}
+		if (name.startsWith("Terrain")) {
+			inputs.files(fileTree("src/main/metal") { include "MetallumTerrain*.h" })
+		}
+		inputs.file(layout.projectDirectory.file("src/main/metal/MetallumColorGradingCommon.metalh"))
 		inputs.property("metalCompilerVersion", metalCompilerVersion)
 		inputs.property("macOsSdkVersion", macOsSdkVersion)
 		outputs.file(macMetalAirFiles[name])
@@ -133,6 +208,7 @@ def macMetalCompileTasks = macMetalSources.collect { name, sourceFile ->
 		commandLine "xcrun", "--sdk", "macosx", "metal",
 			"-std=metal3.1",
 			"-mmacosx-version-min=14.0",
+			"-I", layout.projectDirectory.dir("src/main/metal").asFile.absolutePath,
 			"-c", sourceFile.asFile.absolutePath,
 			"-o", macMetalAirFiles[name].get().asFile.absolutePath
 	}
@@ -390,6 +466,34 @@ tasks.register("giDirectSourceGpuValidationBundled", JavaExec) {
 	environment "MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1"
 }
 
+def giDirectTopologyScrollValidationSource = layout.projectDirectory.file("src/test/native/GiDirectTopologyScrollValidation.swift")
+def giDirectTopologyScrollValidationBinary = layout.buildDirectory.file("native-tests/GiDirectTopologyScrollValidation")
+tasks.register("compileGiDirectTopologyScrollValidation", Exec) {
+	onlyIf { isAppleSiliconMac }
+	inputs.file(giDirectTopologyScrollValidationSource)
+	inputs.property("swiftCompilerVersion", swiftCompilerVersion)
+	inputs.property("macOsSdkVersion", macOsSdkVersion)
+	outputs.file(giDirectTopologyScrollValidationBinary)
+	doFirst { giDirectTopologyScrollValidationBinary.get().asFile.parentFile.mkdirs() }
+	commandLine "swiftc", "-O", "-parse-as-library",
+		"-target", "arm64-apple-macosx14.0", "-framework", "Foundation", "-framework", "Metal",
+		"-o", giDirectTopologyScrollValidationBinary.get().asFile.absolutePath,
+		giDirectTopologyScrollValidationSource.asFile.absolutePath
+}
+
+tasks.register("giDirectTopologyScrollValidation", Exec) {
+	group = "verification"
+	description = "Validates G3 fine topology retention and clearing on signed toroidal scrolls"
+	onlyIf { isAppleSiliconMac }
+	dependsOn(tasks.named("linkMacBuiltinMetallib"), tasks.named("compileGiDirectTopologyScrollValidation"))
+	inputs.file(macBuiltinMetallib)
+	environment "MTL_DEBUG_LAYER", "1"
+	environment "MTL_SHADER_VALIDATION", "1"
+	environment "MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1"
+	commandLine giDirectTopologyScrollValidationBinary.get().asFile.absolutePath,
+		macBuiltinMetallib.get().asFile.absolutePath
+}
+
 tasks.register("giTransportCpuUnitTest", JavaExec) {
 	group = "verification"
 	description = "Validates G4 fixed stencil, rho/pi, SH energy and frozen epoch contracts"
@@ -416,6 +520,15 @@ tasks.register("giSemanticTransportFieldUnitTest", JavaExec) {
 	classpath = sourceSets.test.runtimeClasspath
 	mainClass.set("com.metallum.client.gi.semantic.GiSemanticTransportFieldViewTests")
 	jvmArgs "-ea"
+}
+
+tasks.register("metalShaderDiskCacheUnitTest", JavaExec) {
+	group = "verification"
+	description = "Validates persistent SPIR-V cache keying, hit reconstruction and corruption fallback"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.metal.render.MetalShaderDiskCacheTests")
+	jvmArgs "-ea", "--enable-native-access=ALL-UNNAMED"
 }
 
 tasks.register("giTransportSourceChainUnitTest", JavaExec) {
@@ -471,6 +584,16 @@ tasks.register("giDynamicSourceInjectionUnitTest", JavaExec) {
 	jvmArgs "-ea", "--enable-native-access=ALL-UNNAMED"
 }
 
+tasks.register("giStaticLocalPolicyUnitTest", JavaExec) {
+	group = "verification"
+	description = "Checks default celestial/entity GI exclusion and stable empty-source publication"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.gi.source.GiDynamicSourceInjectionTests")
+	args "--default-static-local-policy"
+	jvmArgs "-ea"
+}
+
 tasks.register("giLiveCpuUnitTest", JavaExec) {
 	group = "verification"
 	description = "Validates G6 live epochs, dirty scheduling, exact publication and recovery SLAs"
@@ -478,6 +601,51 @@ tasks.register("giLiveCpuUnitTest", JavaExec) {
 	classpath = sourceSets.test.runtimeClasspath
 	mainClass.set("com.metallum.client.gi.live.GiLiveCpuTests")
 	jvmArgs "-ea"
+}
+
+def giLiveWarmRetainedScrollGpuTemp = [directory: null]
+
+tasks.register("giLiveWarmRetainedScrollGpuValidationCleanup") {
+	group = "verification"
+	description = "Removes only the isolated native temp folder used by the opt-in G6 GPU fixture"
+	doLast {
+		File directory = giLiveWarmRetainedScrollGpuTemp.directory
+		if (directory != null && directory.exists() && !directory.deleteDir()) {
+			logger.warn("Could not remove isolated GI fixture temp directory: {}", directory)
+		}
+	}
+}
+
+// Explicit offscreen Metal integration fixture; intentionally excluded from test/check.
+tasks.register("giLiveWarmRetainedScrollGpuValidation", JavaExec) {
+	group = "verification"
+	description = "Opt-in offscreen G2/G3/G6 warm, scroll and blocker validation (no Minecraft window)"
+	onlyIf { isAppleSiliconMac }
+	dependsOn(tasks.named("processResources"), tasks.named("testClasses"))
+	finalizedBy(tasks.named("giLiveWarmRetainedScrollGpuValidationCleanup"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.gi.semantic.G6WarmRetainedScroll")
+	maxHeapSize = "256m"
+	jvmArgs "-ea", "--enable-native-access=ALL-UNNAMED"
+	timeout = java.time.Duration.ofSeconds(60)
+	systemProperty "metallum.gi.dynamic_emitters", "true"
+	environment "METALLUM_GI_G6_DEBUG_PROBE", "1"
+
+	doFirst {
+		if (!temporaryDir.mkdirs() && !temporaryDir.isDirectory()) {
+			throw new GradleException("Cannot create GI fixture task temp directory")
+		}
+		long minimumFreeBytes = 5L * 1024L * 1024L * 1024L
+		long freeBytes = java.nio.file.Files.getFileStore(temporaryDir.toPath()).getUsableSpace()
+		if (freeBytes < minimumFreeBytes) {
+			throw new GradleException("GI GPU fixture needs 5 GiB free disk; found "
+					+ String.format("%.2f GiB", freeBytes / (1024.0d * 1024.0d * 1024.0d)))
+		}
+		File nativeTempRoot = java.nio.file.Files.createTempDirectory(
+				temporaryDir.toPath(), "native-").toFile()
+		giLiveWarmRetainedScrollGpuTemp.directory = nativeTempRoot
+		systemProperty "java.io.tmpdir", nativeTempRoot.absolutePath
+	}
 }
 
 tasks.register("giLiveAbiUnitTest", JavaExec) {
@@ -679,7 +847,7 @@ tasks.register("sodiumRelightPlanUnitTest", JavaExec) {
 	description = "Runs dependency-free Sodium relight recipe, replay, and cache tests"
 	dependsOn(tasks.named("testClasses"))
 	classpath = sourceSets.test.runtimeClasspath
-	mainClass.set("com.metallum.client.sodium.SodiumRelightPlanTests")
+	mainClass.set("com.metallum.client.compat.sodium.SodiumRelightPlanTests")
 }
 
 tasks.register("sodiumRelightOracleUnitTest", JavaExec) {
@@ -687,7 +855,7 @@ tasks.register("sodiumRelightOracleUnitTest", JavaExec) {
 	description = "Runs dependency-free Sodium relight oracle lifecycle and counter tests"
 	dependsOn(tasks.named("testClasses"))
 	classpath = sourceSets.test.runtimeClasspath
-	mainClass.set("com.metallum.client.sodium.SodiumRelightOracleTests")
+	mainClass.set("com.metallum.client.compat.sodium.SodiumRelightOracleTests")
 	environment "METALLUM_SODIUM_RELIGHT_ORACLE", "0"
 	environment "METALLUM_SODIUM_RELIGHT_FAST_PATH", "0"
 	environment "METALLUM_SODIUM_LIGHT_SIDECAR", "0"
@@ -710,6 +878,55 @@ tasks.register("visualStyleUnitTest", JavaExec) {
 	mainClass.set("com.metallum.client.renderer.style.VisualStyleTests")
 }
 
+tasks.register("graphicsPresetPolicyUnitTest", JavaExec) {
+	group = "verification"
+	description = "Validates quick quality selection preserves explicit features and reconstruction"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.renderer.GraphicsPresetPolicyTests")
+	// Preset setters persist their fallback files relative to the process working
+	// directory. Keep those writes away from the user's real project config.
+	def isolatedDir = layout.buildDirectory.dir("test-work/graphics-preset").get().asFile
+	workingDir = isolatedDir
+	doFirst { isolatedDir.mkdirs() }
+}
+
+tasks.named("check") {
+	dependsOn(tasks.named("graphicsPresetPolicyUnitTest"))
+}
+
+tasks.register("appearancePresetUnitTest", JavaExec) {
+	group = "verification"
+	description = "Validates named appearance preset persistence, isolation, corruption and bounded values"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.renderer.style.AppearancePresetStoreTests")
+}
+
+tasks.named("check") {
+	dependsOn(tasks.named("appearancePresetUnitTest"))
+}
+
+tasks.register("styleCustomizationUnitTest", JavaExec) {
+	group = "verification"
+	description = "Validates independent customization fixtures, migration, CRUD and artistic invariants"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.renderer.style.StyleCustomizationTests")
+}
+
+tasks.register("styleCustomizationRuntimeUnitTest", JavaExec) {
+	group = "verification"
+	description = "Validates startup restoration, same-base editing and one-shot temporal resets"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.renderer.style.StyleCustomizationRuntimeTests")
+}
+
+tasks.named("check") {
+	dependsOn(tasks.named("styleCustomizationUnitTest"), tasks.named("styleCustomizationRuntimeUnitTest"), tasks.named("styleEditorArchitectureUnitTest"), tasks.named("colorGradingAndLutUnitTest"), tasks.named("stage5PreviewAndSharingUnitTest"))
+}
+
 tasks.register("atmosphereStyleUnitTest", JavaExec) {
 	group = "verification"
 	description = "Runs dependency-free ATMOSPHERE-1 style-aware aerial perspective and fog modulation tests"
@@ -724,6 +941,15 @@ tasks.register("rendererArchitectureUnitTest", JavaExec) {
 	dependsOn(tasks.named("testClasses"))
 	classpath = sourceSets.test.runtimeClasspath
 	mainClass.set("com.metallum.client.renderer.RendererArchitectureTests")
+	systemProperty "metallum.frameInterpolation.experimental", "true"
+}
+
+tasks.register("sodiumArchitectureTest", JavaExec) {
+	group = "verification"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.renderer.terrain.SodiumBoundaryTests")
+	args(sourceSets.main.output.classesDirs.asPath)
 }
 
 tasks.register("sodiumConfigUnitTest", JavaExec) {
@@ -731,7 +957,44 @@ tasks.register("sodiumConfigUnitTest", JavaExec) {
 	description = "Validates Metallum options against the pinned Sodium Config API"
 	dependsOn(tasks.named("testClasses"))
 	classpath = sourceSets.test.runtimeClasspath
-	mainClass.set("com.metallum.client.gui.MetallumSodiumConfigTests")
+	mainClass.set("com.metallum.client.compat.sodium.settings.MetallumSodiumConfigTests")
+	systemProperty "metallum.tests.sourceRoot", projectDir.absolutePath
+	def isolatedDir = layout.buildDirectory.dir("test-work/sodium-config").get().asFile
+	workingDir = isolatedDir
+	doFirst { isolatedDir.mkdirs() }
+}
+
+tasks.register("styleEditorArchitectureUnitTest", JavaExec) {
+	group = "verification"
+	description = "Validates extensible Style Editor registry, unlimited preset repository, and edit session"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.gui.style.StyleEditorArchitectureTests")
+}
+
+tasks.register("colorGradingAndLutUnitTest", JavaExec) {
+	group = "verification"
+	description = "Validates Stage 3A ColorGradingProfile, TonemapOperator curves, Adobe .cube parser, and LutRegistry"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.renderer.style.ColorGradingAndLutTests")
+}
+
+tasks.register("stage3BContextualAndLightingUnitTest", JavaExec) {
+	group = "verification"
+	description = "Validates Stage 3B sunPathRotation, extended uniforms, contextual overrides, blender lerp, and Dimensions tab"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.renderer.style.Stage3BContextualAndLightingTests")
+}
+
+tasks.register("stage5PreviewAndSharingUnitTest", JavaExec) {
+	group = "verification"
+	description = "Validates Stage 5 MACLUMA1 sharing codec, split-screen math, preview ABI packing, and 30 FPS water throttle"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.gui.style.Stage5PreviewAndSharingTests")
+	jvmArgs "--enable-native-access=ALL-UNNAMED"
 }
 
 tasks.register("temporalContractValidation", JavaExec) {
@@ -790,6 +1053,56 @@ tasks.register("drsScalingUnitTest", JavaExec) {
 	mainClass.set("com.metallum.client.metalfx.DrsScalingTests")
 }
 
+def hybridWaterSsrValidationSource = layout.projectDirectory.file("src/test/native/HybridWaterSsrValidation.swift")
+def hybridWaterSsrValidationBinary = layout.buildDirectory.file("native-tests/HybridWaterSsrValidation")
+tasks.register("compileHybridWaterSsrValidation", Exec) {
+	group = "verification"
+	onlyIf { isAppleSiliconMac }
+	inputs.file(hybridWaterSsrValidationSource)
+	inputs.property("swiftCompilerVersion", swiftCompilerVersion)
+	inputs.property("macOsSdkVersion", macOsSdkVersion)
+	outputs.file(hybridWaterSsrValidationBinary)
+	doFirst { hybridWaterSsrValidationBinary.get().asFile.parentFile.mkdirs() }
+	commandLine "swiftc", "-O", "-target", "arm64-apple-macosx14.0", "-framework", "Metal",
+		"-o", hybridWaterSsrValidationBinary.get().asFile.absolutePath,
+		hybridWaterSsrValidationSource.asFile.absolutePath
+}
+tasks.register("hybridWaterSsrValidation", Exec) {
+	group = "verification"
+	description = "Checks distant water hits, depth rejection and thin foliage on the GPU"
+	onlyIf { isAppleSiliconMac }
+	dependsOn(tasks.named("compileHybridWaterSsrValidation"))
+	inputs.file(macMetalSources.ReflectionHiZ)
+	inputs.file(layout.projectDirectory.file("src/main/metal/MetallumGlossySceneTrace.h"))
+	commandLine hybridWaterSsrValidationBinary.get().asFile.absolutePath,
+		macMetalSources.ReflectionHiZ.asFile.absolutePath
+}
+
+def giVisualImageValidationBinary = layout.buildDirectory.file("native-tests/GiVisualImageProbeValidation")
+tasks.register("compileGiVisualImageProbeValidation", Exec) {
+	group = "verification"
+	description = "Compiles the raw FP16 GI image-copy and asynchronous-completion harness"
+	onlyIf { isAppleSiliconMac }
+	inputs.file("src/test/native/GiVisualImageProbeValidation.swift")
+	inputs.property("swiftCompilerVersion", swiftCompilerVersion)
+	inputs.property("macOsSdkVersion", macOsSdkVersion)
+	outputs.file(giVisualImageValidationBinary)
+	doFirst { giVisualImageValidationBinary.get().asFile.parentFile.mkdirs() }
+	commandLine "swiftc", "-O", "-parse-as-library", "-target", "arm64-apple-macosx14.0",
+		"-framework", "Foundation", "-framework", "Metal",
+		"-o", giVisualImageValidationBinary.get().asFile.absolutePath,
+		"src/test/native/GiVisualImageProbeValidation.swift"
+}
+tasks.register("giVisualImageProbeValidation", Exec) {
+	group = "verification"
+	description = "Validates bit-exact FP16 crops, completion ordering and diagnostic guards on GPU"
+	onlyIf { isAppleSiliconMac }
+	dependsOn(tasks.named("buildMacNative"), tasks.named("compileGiVisualImageProbeValidation"))
+	inputs.file(macNativeLibrary)
+	commandLine giVisualImageValidationBinary.get().asFile.absolutePath,
+		macNativeLibrary.get().asFile.absolutePath, "64"
+}
+
 def hdrValueValidationBinary = layout.buildDirectory.file("native-tests/HdrValueValidation")
 def builtinShaderLibraryValidationBinary = layout.buildDirectory.file("native-tests/BuiltinShaderLibraryValidation")
 def spatialScalingValidationBinary = layout.buildDirectory.file("native-tests/SpatialScalingValidation")
@@ -807,6 +1120,7 @@ def metal4LifecycleValidationBinary = layout.buildDirectory.file("native-tests/M
 def lightClusterValidationBinary = layout.buildDirectory.file("native-tests/LightClusterValidation")
 def voxelOccupancyValidationBinary = layout.buildDirectory.file("native-tests/VoxelOccupancyValidation")
 def frameInterpolationValidationBinary = layout.buildDirectory.file("native-tests/FrameInterpolationValidation")
+def stylePreviewValidationBinary = layout.buildDirectory.file("native-tests/StylePreviewValidation")
 def metal4ValidationSupported = {
 	isAppleSiliconMac && (macOsSdkVersion.get().tokenize('.')[0] as int) >= 26
 }
@@ -845,7 +1159,7 @@ tasks.register("lightClusterValidation", Exec) {
 		tasks.named("compileLightClusterValidation")
 	)
 
-	inputs.file("src/main/native/MetallumNative.swift")
+	inputs.files(macNativeSources)
 	inputs.file("src/main/metal/MetallumClusterBuild.metal")
 	inputs.file(macNativeLibrary)
 	inputs.file(macBuiltinMetallib)
@@ -890,7 +1204,7 @@ tasks.register("voxelOccupancyValidation", Exec) {
 		tasks.named("compileVoxelOccupancyValidation")
 	)
 
-	inputs.file("src/main/native/MetallumNative.swift")
+	inputs.files(macNativeSources)
 	inputs.file("src/main/metal/MetallumVoxelOccupancy.metal")
 	inputs.file(macNativeLibrary)
 	inputs.file(macBuiltinMetallib)
@@ -935,7 +1249,7 @@ tasks.register("dynamicVoxelShadowValidation", Exec) {
 		tasks.named("linkMacBuiltinMetallib"),
 		tasks.named("compileDynamicVoxelShadowValidation")
 	)
-	inputs.file("src/main/native/MetallumNative.swift")
+	inputs.files(macNativeSources)
 	inputs.file("src/main/metal/MetallumDynamicVoxelShadow.metal")
 	inputs.file("src/main/metal/MetallumVoxelOccupancy.metal")
 	inputs.file(macNativeLibrary)
@@ -1017,7 +1331,7 @@ tasks.register("sodiumLightLegacyPatchNativeValidation", Exec) {
 		tasks.named("compileSodiumLightLegacyPatchValidation")
 	)
 
-	inputs.file("src/main/native/MetallumNative.swift")
+	inputs.files(macNativeSources)
 	inputs.file(macNativeLibrary)
 	inputs.file(macBuiltinMetallib)
 	environment "MTL_DEBUG_LAYER", "1"
@@ -1057,7 +1371,7 @@ tasks.register("staticGeometryHeapValidation", Exec) {
 	onlyIf { isAppleSiliconMac }
 	dependsOn(tasks.named("buildMacNative"), tasks.named("compileStaticGeometryHeapValidation"))
 
-	inputs.file("src/main/native/MetallumNative.swift")
+	inputs.files(macNativeSources)
 	inputs.file(macNativeLibrary)
 	environment "METALLUM_STATIC_GEOMETRY_HEAPS", "1"
 	environment "MTL_DEBUG_LAYER", "1"
@@ -1097,7 +1411,7 @@ tasks.register("resourceBindingAbiNativeValidation", Exec) {
 	onlyIf { isAppleSiliconMac }
 	dependsOn(tasks.named("buildMacNative"), tasks.named("compileResourceBindingAbiValidation"))
 
-	inputs.file("src/main/native/MetallumNative.swift")
+	inputs.files(macNativeSources)
 	inputs.file(macNativeLibrary)
 	environment "MTL_DEBUG_LAYER", "1"
 	environment "MTL_SHADER_VALIDATION", "1"
@@ -1161,10 +1475,46 @@ tasks.register("frameStateAbiNativeValidation", Exec) {
 		tasks.named("compileFrameStateAbiValidation")
 	)
 
-	inputs.file("src/main/native/MetallumNative.swift")
+	inputs.files(macNativeSources)
 	inputs.file(macNativeLibrary)
 	commandLine frameStateAbiValidationBinary.get().asFile.absolutePath,
 		macNativeLibrary.get().asFile.absolutePath
+}
+
+def terrainVertexValidationSource = layout.projectDirectory.file("src/test/native/TerrainVertexValidation.swift")
+def terrainVertexValidationBinary = layout.buildDirectory.file("native-tests/TerrainVertexValidation")
+tasks.register("compileTerrainVertexValidation", Exec) {
+	onlyIf { isAppleSiliconMac }
+	inputs.file(terrainVertexValidationSource)
+	inputs.property("swiftCompilerVersion", swiftCompilerVersion)
+	inputs.property("macOsSdkVersion", macOsSdkVersion)
+	outputs.file(terrainVertexValidationBinary)
+	doFirst {
+		terrainVertexValidationBinary.get().asFile.parentFile.mkdirs()
+	}
+	commandLine "swiftc", "-O", "-parse-as-library",
+		"-target", "arm64-apple-macosx14.0", "-framework", "Foundation", "-framework", "Metal",
+		"-o", terrainVertexValidationBinary.get().asFile.absolutePath, terrainVertexValidationSource.asFile.absolutePath
+}
+
+tasks.register("terrainVertexValidation", Exec) {
+	group = "verification"
+	description = "Validates the packed Sodium terrain ABI and native Metal raster specializations"
+	inputs.files(fileTree("src/main/metal") {
+		include "MetallumTerrain*.h", "MetallumClusterLightingAbi.h", "MetallumWaterWaveCommon.h"
+	})
+	onlyIf { isAppleSiliconMac }
+	dependsOn(tasks.named("buildMacNative"), tasks.named("linkMacBuiltinMetallib"),
+		tasks.named("compileTerrainVertexValidation"))
+	inputs.file(macNativeLibrary)
+	inputs.file(macBuiltinMetallib)
+	environment "MTL_DEBUG_LAYER", "1"
+	environment "MTL_SHADER_VALIDATION", "1"
+	environment "MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1"
+	def emission = layout.projectDirectory.file("src/main/metal/MetallumTerrainEmission.h")
+	inputs.file(emission)
+	commandLine terrainVertexValidationBinary.get().asFile.absolutePath, macNativeLibrary.get().asFile.absolutePath,
+		emission.asFile.absolutePath
 }
 
 tasks.register("compileMotionVectorValidation", Exec) {
@@ -1263,6 +1613,7 @@ tasks.register("compileTemporalDiagnosticRuntimeValidation", Exec) {
 }
 
 tasks.register("temporalDiagnosticRuntimeValidation", Exec) {
+	timeout = Duration.ofSeconds(120)
 	group = "verification"
 	description = "Runs the opt-in diagnostic render pass with Metal Validation"
 	onlyIf { isAppleSiliconMac }
@@ -1287,7 +1638,7 @@ tasks.register("frameGraphAbiNativeValidation", Exec) {
 	onlyIf { isAppleSiliconMac }
 	dependsOn(tasks.named("buildMacNative"), tasks.named("compileFrameGraphAbiValidation"))
 
-	inputs.file("src/main/native/MetallumNative.swift")
+	inputs.files(macNativeSources)
 	inputs.file(macNativeLibrary)
 	commandLine frameGraphAbiValidationBinary.get().asFile.absolutePath,
 		macNativeLibrary.get().asFile.absolutePath
@@ -1298,6 +1649,7 @@ tasks.register("compileGpuTimingValidation", Exec) {
 	description = "Compiles the native Metal GPU counter validation harness"
 	onlyIf { isAppleSiliconMac }
 
+	inputs.file("src/main/native/MetallumGpuTimingCapturePool.swift")
 	inputs.file("src/test/native/GpuTimingValidation.swift")
 	inputs.property("swiftCompilerVersion", swiftCompilerVersion)
 	inputs.property("macOsSdkVersion", macOsSdkVersion)
@@ -1314,6 +1666,7 @@ tasks.register("compileGpuTimingValidation", Exec) {
 		"-framework", "Foundation",
 		"-framework", "Metal",
 		"-o", gpuTimingValidationBinary.get().asFile.absolutePath,
+		"src/main/native/MetallumGpuTimingCapturePool.swift",
 		"src/test/native/GpuTimingValidation.swift"
 }
 
@@ -1478,13 +1831,15 @@ tasks.register("hdrValueValidation", Exec) {
 	group = "verification"
 	description = "Runs bounded GPU readback checks for HDR values and the native present ABI"
 	onlyIf { isAppleSiliconMac }
+	def packagedShaders = layout.buildDirectory.dir("resources/main/natives/macos/shaders")
 	dependsOn(
 		tasks.named("buildMacNative"),
 		tasks.named("linkMacBuiltinMetallib"),
+		tasks.named("processResources"),
 		tasks.named("compileHdrValueValidation")
 	)
 
-	inputs.files(macMetalSources.values())
+	inputs.dir(packagedShaders)
 	inputs.file(macNativeLibrary)
 	inputs.file(macBuiltinMetallib)
 
@@ -1492,7 +1847,51 @@ tasks.register("hdrValueValidation", Exec) {
 	environment "MTL_SHADER_VALIDATION", "1"
 	environment "MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1"
 	commandLine hdrValueValidationBinary.get().asFile.absolutePath,
-		file("src/main/metal").absolutePath,
+		packagedShaders.get().asFile.absolutePath,
+		macNativeLibrary.get().asFile.absolutePath
+}
+
+tasks.register("compileStylePreviewValidation", Exec) {
+	group = "verification"
+	description = "Compiles the native Metal Style Preview 3D diorama & split-screen validation harness"
+	onlyIf { isAppleSiliconMac }
+
+	inputs.file("src/test/native/StylePreviewValidation.swift")
+	inputs.property("swiftCompilerVersion", swiftCompilerVersion)
+	inputs.property("macOsSdkVersion", macOsSdkVersion)
+	outputs.file(stylePreviewValidationBinary)
+
+	doFirst {
+		stylePreviewValidationBinary.get().asFile.parentFile.mkdirs()
+	}
+
+	commandLine "swiftc",
+		"-O",
+		"-parse-as-library",
+		"-target", "arm64-apple-macosx14.0",
+		"-framework", "Foundation",
+		"-framework", "Metal",
+		"-o", stylePreviewValidationBinary.get().asFile.absolutePath,
+		"src/test/native/StylePreviewValidation.swift"
+}
+
+tasks.register("stylePreviewValidation", Exec) {
+	group = "verification"
+	description = "Validates Metal 3D diorama style preview shaders, dual 3D LUT binding, and split-screen rendering"
+	onlyIf { isAppleSiliconMac }
+	dependsOn(
+		tasks.named("buildMacNative"),
+		tasks.named("linkMacBuiltinMetallib"),
+		tasks.named("compileStylePreviewValidation")
+	)
+
+	inputs.file(macNativeLibrary)
+	inputs.file(macBuiltinMetallib)
+
+	environment "MTL_DEBUG_LAYER", "1"
+	environment "MTL_SHADER_VALIDATION", "1"
+	environment "MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1"
+	commandLine stylePreviewValidationBinary.get().asFile.absolutePath,
 		macNativeLibrary.get().asFile.absolutePath
 }
 
@@ -1592,6 +1991,7 @@ tasks.register("giG0FixtureContractTest", Exec) {
 tasks.register("giG1FieldContractTest", Exec) {
     group = "verification"
     description = "Validates G1 field evidence, fixed topology and absence of production bindings"
+    inputs.dir("src/main/java/com/metallum/client/lighting/shader")
     inputs.file("tools/gi_g1_contract.py")
     inputs.file("benchmark/gi/g1-field-evidence-v1.json")
     inputs.dir("src/main/java/com/metallum/client/gi/field")
@@ -1602,6 +2002,7 @@ tasks.register("giG1FieldContractTest", Exec) {
 tasks.register("giG2SemanticContractTest", Exec) {
 	group = "verification"
 	description = "Validates G2 accepted semantic evidence, bounded memory and structural-off scope"
+	inputs.dir("src/main/java/com/metallum/client/lighting/shader")
 	inputs.file("tools/gi_g2_contract.py")
 	inputs.file("benchmark/gi/g2-semantic-evidence-v1.json")
 	inputs.dir("src/main/java/com/metallum/client/gi/capture")
@@ -1613,7 +2014,7 @@ tasks.register("giG2SemanticContractTest", Exec) {
 	)
 	inputs.dir("src/main/java/com/metallum/mixin/gi")
 	inputs.file("src/main/metal/MetallumGiField.metal")
-	inputs.file("src/main/native/MetallumNative.swift")
+	inputs.files(macNativeSources)
 	commandLine "python3", "tools/gi_g2_contract.py", "--root", "."
 }
 
@@ -1626,14 +2027,17 @@ tasks.register("giG3SourceContractTest", Exec) {
 	inputs.files(
 		"src/main/java/com/metallum/client/gi/semantic/GiSemanticDirectFieldView.java",
 		"src/main/metal/MetallumGiField.metal",
-		"src/main/native/MetallumNative.swift"
+		macNativeSources
 	)
 	commandLine "python3", "tools/gi_g3_contract.py", "--root", "."
 }
 
 tasks.register("giG4TransportContractTest", Exec) {
 	group = "verification"
-	description = "Validates G4 frozen one-bounce evidence, energy/resource gates and field-only scope"
+	description = "Verifies historical G4 evidence at its original source and separately validates current transport"
+	dependsOn("giG6TopologySuccessorContractTest", "giTransportCpuUnitTest", "giTransportSourceChainUnitTest",
+			"giTransportGpuValidationSource", "giTransportGpuValidationBundled")
+	inputs.file("tools/gi_g4_historical_contract.py")
 	inputs.file("tools/gi_g4_contract.py")
 	inputs.file("benchmark/gi/g4-transport-evidence-v1.json")
 	inputs.file("benchmark/gi/g6-topology-successor-contract-v1.json")
@@ -1672,7 +2076,7 @@ tasks.register("giG4TransportContractTest", Exec) {
 		"src/main/java/com/metallum/mixin/MetallumMixinConfigPlugin.java",
 		"src/main/java/com/metallum/mixin/render/GameRendererMetalFxMixin.java",
 		"src/main/metal/MetallumGiTransport.metal",
-		"src/main/native/MetallumNative.swift",
+		macNativeSources,
 		"src/test/java/com/metallum/client/benchmark/BenchmarkWindowContractTests.java",
 		"src/test/java/com/metallum/client/gi/semantic/GiSemanticTransportFieldViewTests.java",
 		"src/test/java/com/metallum/client/gi/semantic/GiSemanticCpuTests.java",
@@ -1684,7 +2088,7 @@ tasks.register("giG4TransportContractTest", Exec) {
 		"src/test/java/com/metallum/client/metal/render/MetalRuntimeTests.java",
 		"src/test/java/com/metallum/client/metal/render/framegraph/FrameGraphTests.java"
 	)
-	commandLine "python3", "tools/gi_g4_contract.py", "--root", "."
+	commandLine "python3", "tools/gi_g4_historical_contract.py"
 }
 
 tasks.register("giReleaseContractGuardTest", Exec) {
@@ -1718,6 +2122,7 @@ tasks.register("giG5ReceiverContractTest", Exec) {
 		tasks.named("giReceiverCarrierCoexistenceUnitTest"),
 		tasks.named("realWorldVertexReflectionUnitTest")
 	)
+	inputs.dir("src/main/java/com/metallum/client/lighting/shader")
 	inputs.file("tools/gi_g5_contract.py")
 	inputs.file("docs/GI_G5.md")
 	inputs.file("benchmark/gi/g4-transport-evidence-v1.json")
@@ -1732,31 +2137,32 @@ tasks.register("giG5ReceiverContractTest", Exec) {
 		"src/main/java/com/metallum/client/metal/render/MetalCrossShaderCompiler.java",
 		"src/main/java/com/metallum/client/metal/render/MetalCompiledRenderPipeline.java",
 		"src/main/java/com/metallum/client/metal/render/MetalDevice.java",
-		"src/main/java/com/metallum/client/metal/render/MetalDrawContext.java",
+		"src/main/java/com/metallum/client/compat/sodium/MetalDrawContext.java",
 		"src/main/java/com/metallum/client/metal/render/MetalRenderPass.java",
-		"src/main/java/com/metallum/client/metal/render/SodiumIndexedIndirectBatcher.java",
+		"src/main/java/com/metallum/client/compat/sodium/SodiumIndexedIndirectBatcher.java",
 		"src/main/java/com/metallum/client/metal/render/bridge/MetalNativeBridge.java",
-		"src/main/java/com/metallum/client/hdr/SodiumHdrSemantic.java",
-		"src/main/java/com/metallum/client/sodium/SodiumG5CarrierBuilderAccess.java",
-		"src/main/java/com/metallum/client/sodium/SodiumG5CarrierInfoAccess.java",
-		"src/main/java/com/metallum/client/sodium/SodiumG5CarrierInfoBuilderAccess.java",
-		"src/main/java/com/metallum/client/sodium/SodiumG5CarrierMetadata.java",
-		"src/main/java/com/metallum/client/sodium/SodiumG5CarrierUpdatedQuadsAccess.java",
-		"src/main/java/com/metallum/client/sodium/SodiumIndexedIndirectBatchAccess.java",
-		"src/main/java/com/metallum/client/sodium/SodiumRelightFastPath.java",
+		"src/main/java/com/metallum/client/compat/sodium/SodiumHdrSemantic.java",
+		"src/main/java/com/metallum/client/compat/sodium/SodiumG5CarrierBuilderAccess.java",
+		"src/main/java/com/metallum/client/compat/sodium/SodiumG5CarrierInfoAccess.java",
+		"src/main/java/com/metallum/client/compat/sodium/SodiumG5CarrierInfoBuilderAccess.java",
+		"src/main/java/com/metallum/client/compat/sodium/SodiumG5CarrierMetadata.java",
+		"src/main/java/com/metallum/client/compat/sodium/SodiumG5CarrierUpdatedQuadsAccess.java",
+		"src/main/java/com/metallum/client/compat/sodium/SodiumIndexedIndirectBatchAccess.java",
+		"src/main/java/com/metallum/client/compat/sodium/SodiumRelightFastPath.java",
 		"src/main/java/com/metallum/client/benchmark/MetalFxBenchmarkController.java",
 		"src/main/java/com/metallum/mixin/MetallumMixinConfigPlugin.java",
-		"src/main/java/com/metallum/mixin/sodium/BSPWorkspaceG5CarrierMixin.java",
-		"src/main/java/com/metallum/mixin/sodium/BuiltSectionInfoBuilderG5CarrierMixin.java",
-		"src/main/java/com/metallum/mixin/sodium/BuiltSectionInfoG5CarrierMixin.java",
-		"src/main/java/com/metallum/mixin/sodium/ChunkBuildBuffersG5CarrierMixin.java",
-		"src/main/java/com/metallum/mixin/sodium/ChunkMeshBufferBuilderHdrMixin.java",
-		"src/main/java/com/metallum/mixin/sodium/DefaultChunkRendererShadowMixin.java",
-		"src/main/java/com/metallum/mixin/sodium/RenderRegionManagerG5CarrierMixin.java",
-		"src/main/java/com/metallum/mixin/sodium/UpdatedQuadsListG5CarrierMixin.java",
-		"src/main/java/com/metallum/mixin/sodium/VKIndirectDrawBatchMixin.java",
+		"src/main/java/com/metallum/client/compat/sodium/mixin/BSPWorkspaceG5CarrierMixin.java",
+		"src/main/java/com/metallum/client/compat/sodium/mixin/BuiltSectionInfoBuilderG5CarrierMixin.java",
+		"src/main/java/com/metallum/client/compat/sodium/mixin/BuiltSectionInfoG5CarrierMixin.java",
+		"src/main/java/com/metallum/client/compat/sodium/mixin/ChunkBuildBuffersG5CarrierMixin.java",
+		"src/main/java/com/metallum/client/compat/sodium/mixin/ChunkMeshBufferBuilderHdrMixin.java",
+		"src/main/java/com/metallum/client/compat/sodium/mixin/DefaultChunkRendererShadowMixin.java",
+		"src/main/java/com/metallum/client/compat/sodium/mixin/RenderRegionManagerG5CarrierMixin.java",
+		"src/main/java/com/metallum/client/compat/sodium/mixin/UpdatedQuadsListG5CarrierMixin.java",
+		"src/main/java/com/metallum/client/compat/sodium/mixin/VKIndirectDrawBatchMixin.java",
 		"src/main/resources/metallum.mixins.json",
-		"src/main/native/MetallumNative.swift"
+		"src/main/resources/metallum.sodium.mixins.json",
+		macNativeSources
 	)
 	commandLine "python3", "tools/gi_g5_contract.py", "--root", "."
 }
@@ -1803,6 +2209,34 @@ tasks.register("giVisualProbeRunnerContractTest", Exec) {
 	commandLine "bash", "tools/test_gi_visual_probe_runner_contract.sh"
 }
 
+tasks.register("giQualityAcceptanceContractTest", Exec) {
+	group = "verification"
+	description = "Validates isolated G7 receipts and matched GI OFF/ON quality-cost gates"
+	inputs.file("tools/gi_quality_acceptance.py")
+	commandLine "python3", "tools/gi_quality_acceptance.py", "self-test"
+}
+
+tasks.register("giVisualImageReportContractTest", Exec) {
+	group = "verification"
+	description = "Rejects field-only, HUD-only, and unmatched-camera GI visual false positives"
+	inputs.file("tools/gi_visual_image_report.py")
+    commandLine "python3", "tools/gi_visual_image_report.py", "--self-test"
+}
+
+tasks.register("giVisualReceiptContractTest", Exec) {
+	group = "verification"
+	description = "Rejects incomplete or stale GI visual runs before sealing their image evidence"
+	inputs.file("tools/gi_visual_receipt.py")
+	commandLine "python3", "tools/gi_visual_receipt.py", "--self-test"
+}
+
+tasks.register("giQualityRunnerContractTest", Exec) {
+	group = "verification"
+	description = "Verifies exact G7 ON/OFF profiles and restoration from a GI Off runtime"
+	inputs.file("tools/test_gi_quality_runner_contract.sh")
+	commandLine "bash", "tools/test_gi_quality_runner_contract.sh"
+}
+
 tasks.register("giG6EvidenceContractTest", Exec) {
 	group = "verification"
 	description = "Verifies the immutable source-bound G6 live, matrix and static-capture evidence"
@@ -1826,6 +2260,10 @@ tasks.register("giG6TopologySuccessorContractTest", Exec) {
 	description = "Separates block-scale C0 successor topology from immutable G0-G6 evidence"
 	inputs.files(
 		"benchmark/gi/g6-topology-successor-contract-v1.json",
+		"benchmark/gi/g6-topology-successor-extended-tests-v1.json",
+		"src/main/java/com/metallum/client/gi/capture/GiSemanticCaptureScope.java",
+		"src/test/java/com/metallum/client/gi/semantic/GiSemanticCpuTests.java",
+		"src/test/java/com/metallum/client/gi/source/GiDynamicSourceInjectionTests.java",
 		"benchmark/gi/g0-acceptance-v1.json",
 		"benchmark/gi/g1-field-evidence-v1.json",
 		"benchmark/gi/g2-semantic-evidence-v1.json",
@@ -1839,7 +2277,7 @@ tasks.register("giG6TopologySuccessorContractTest", Exec) {
 		"src/main/java/com/metallum/client/gi/live/GiLiveLayout.java",
 		"src/main/java/com/metallum/client/gi/live/GiLiveGpuResources.java",
 		"src/main/metal/MetallumGiTransport.metal",
-		"src/main/native/MetallumNative.swift",
+		macNativeSources,
 		"src/test/java/com/metallum/client/gi/field/GiFieldTests.java",
 		"src/test/java/com/metallum/client/gi/transport/GiTransportCpuTests.java"
 	)
@@ -1892,6 +2330,12 @@ tasks.named("check") {
 	dependsOn(tasks.named("giG5RunnerContractTest"))
 	dependsOn(tasks.named("giG6RunnerContractTest"))
 	dependsOn(tasks.named("giVisualProbeRunnerContractTest"))
+	dependsOn(tasks.named("giQualityAcceptanceContractTest"))
+	dependsOn(tasks.named("giVisualImageReportContractTest"))
+	dependsOn(tasks.named("giVisualReceiptContractTest"))
+	dependsOn(tasks.named("giQualityRunnerContractTest"))
+	dependsOn(tasks.named("giVisualImageProbeValidation"))
+	dependsOn(tasks.named("hybridWaterSsrValidation"))
 	dependsOn(tasks.named("giG6EvidenceContractTest"))
 	dependsOn(tasks.named("giG6TopologySuccessorContractTest"))
 	dependsOn(tasks.named("giReleaseContractGuardTest"))
@@ -1907,6 +2351,7 @@ tasks.named("check") {
 	dependsOn(tasks.named("giLiveReceiverSourceChainUnitTest"))
 	dependsOn(tasks.named("giDynamicSourceCollectorUnitTest"))
 	dependsOn(tasks.named("giDynamicSourceInjectionUnitTest"))
+	dependsOn(tasks.named("giStaticLocalPolicyUnitTest"))
 	dependsOn(tasks.named("giLiveCpuUnitTest"))
 	dependsOn(tasks.named("giLiveAbiUnitTest"))
 	dependsOn(tasks.named("giReceiverCarrierCoexistenceUnitTest"))
@@ -1933,6 +2378,7 @@ tasks.named("check") {
 	dependsOn(tasks.named("giDirectSourceSourceChainUnitTest"))
 	dependsOn(tasks.named("giDirectSourceGpuValidationSource"))
 	dependsOn(tasks.named("giDirectSourceGpuValidationBundled"))
+	dependsOn(tasks.named("giDirectTopologyScrollValidation"))
 	dependsOn(tasks.named("shadowValueValidation"))
 	dependsOn(tasks.named("godRayWorldSpaceUnitTest"))
 	dependsOn(tasks.named("voxelOccupancyUnitTest"))
@@ -1957,6 +2403,7 @@ tasks.named("check") {
 	dependsOn(tasks.named("atmosphereStyleUnitTest"))
 	dependsOn(tasks.named("rendererArchitectureUnitTest"))
 	dependsOn(tasks.named("sodiumConfigUnitTest"))
+	dependsOn(tasks.named("sodiumArchitectureTest"))
 	dependsOn(tasks.named("temporalContractValidation"))
 	dependsOn(tasks.named("frameSynthesisUnitTest"))
 	dependsOn(tasks.named("entityMotionUnitTest"))
@@ -1967,6 +2414,7 @@ tasks.named("check") {
 	dependsOn(tasks.named("entityMatrixValidation"))
 	dependsOn(tasks.named("temporalDiagnosticRuntimeValidation"))
 	dependsOn(tasks.named("resourceBindingAbiNativeValidation"))
+	dependsOn(tasks.named("terrainVertexValidation"))
 	dependsOn(tasks.named("sodiumLightLegacyPatchNativeValidation"))
 	dependsOn(tasks.named("staticGeometryHeapValidation"))
 	dependsOn(tasks.named("spatialScalingUnitTest"))
@@ -1994,18 +2442,25 @@ java {
 
 jar {
 	inputs.property "projectName", project.name
+	preserveFileTimestamps = false
+	reproducibleFileOrder = true
 
 	from("LICENSE") {
 		rename { "${it}_${project.name}"}
 	}
 
-	outputs.file(layout.projectDirectory.file("HRDMetal.jar"))
+	from(files("NOTICE", "THANKS.md")) {
+		into "META-INF"
+	}
 
-	doLast {
-		copy {
-			from archiveFile
-			into projectDir
-			rename { "HRDMetal.jar" }
+	if (!providers.gradleProperty("metallumSkipRootJar").isPresent()) {
+		outputs.file(layout.projectDirectory.file("HDRMetal.jar"))
+		doLast {
+			copy {
+				from archiveFile
+				into projectDir
+				rename { "HDRMetal.jar" }
+			}
 		}
 	}
 }
@@ -2025,4 +2480,563 @@ publishing {
 		// The repositories here will be used for publishing your artifact, not for
 		// retrieving dependencies.
 	}
+}
+
+// Opt-in accepted-terrain geometry reflection source/oracle gates.
+tasks.register("geometryReflectionUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    // Retain the pre-range 64-cell/32,768-triangle oracle explicitly.
+    systemProperty("metallum.geometryReflection.profile", "off")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionTests")
+}
+tasks.register("geometryReflectionShaderUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometry.expectedStyles", providers.gradleProperty("geometryExpectedStyles").getOrElse("vanilla,natural,realism,painterly,twilight"))
+    environment("METALLUM_GEOMETRY_DIAGNOSTIC", "1")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.metal.render.GeometryReflectionShaderTests")
+    args("--require-integrated-default")
+}
+tasks.register("geometryReflectionReducedWaterShaderUnitTest", JavaExec) {
+	group = "verification"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	systemProperty("metallum.water_reflection_mode", "geometry")
+	systemProperty("metallum.reflection.water.reducedPass", "true")
+	systemProperty("metallum.reflection.water.opaqueDepth", "true")
+	systemProperty("metallum.reflection.water.leanCapture", "true")
+	systemProperty("metallum.reflection.water.cloudApprox", providers.gradleProperty("geometryCloudApprox").getOrElse("false"))
+	systemProperty("metallum.geometryReflection.pagedTerrain", "true")
+    for (property in ["metallum.reflection.water.distantSsr", "metallum.reflection.water.distantSsrProof"]) {
+        systemProperty(property, System.getProperty(property, "false"))
+    }
+	environment("METALLUM_GEOMETRY_DIAGNOSTIC", "1")
+	environment("JAVA_TOOL_OPTIONS", "")
+	mainClass.set("com.metallum.client.metal.render.GeometryReflectionShaderTests")
+	args("--require-integrated-default", "--paged-bindings", "--cell-lookup")
+}
+
+// Backward-compatible name for the actual five-current-style default shader gate above.
+tasks.register("geometryReflectionDefaultShaderUnitTest") {
+    group = "verification"
+    dependsOn(tasks.named("geometryReflectionShaderUnitTest"))
+}
+
+// Opt-in experiment coverage only; production default remains FULL with proxy disabled.
+tasks.register("geometryReflectionExperimentalFarMeshSimplifierHalf4UnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "simplified")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "true")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionFarMeshSimplifierTests")
+}
+
+tasks.register("geometryReflectionDefaultRangeContractUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionRangeShaderContractTests")
+    args("--require-full-default")
+}
+
+// Opt-in compact field retains FULL-detail paged terrain and dynamic model admission.
+tasks.register("geometryReflectionCompactFullRangeUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.compactFull", "true")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionRangeShaderContractTests")
+    args("--require-compact-full")
+}
+tasks.register("geometryReflectionCompactFullShaderUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.compactFull", "true")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.metal.render.GeometryReflectionShaderTests")
+    args("--paged-bindings", "--cell-lookup")
+}
+
+// Prove the integrated FULL route keeps eligible far source triangles one-for-one.
+tasks.register("geometryReflectionFullDefaultOutputUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionSceneTests")
+    args("--full-default-source-count")
+}
+
+// Default-profile packet carry must retain dynamic known-cell authority beyond bit 63.
+tasks.register("geometryReflectionReceiptCarryUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionReceiptCarryTests")
+    args("--require-full-default")
+}
+
+// Exercise the roughness helper against the integrated dynamic BVH header/default field.
+tasks.register("geometryReflectionRoughnessFilterUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionRoughnessFilterTests")
+    args("--require-full-default")
+}
+
+// Opt-in half-8 experiment fixtures; never used by the production default.
+tasks.register("geometryReflectionExperimentalFarMeshSimplifierHalf8UnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "simplified")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "8")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "true")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionFarMeshSimplifierTests")
+}
+
+tasks.register("geometryReflectionExperimentalRangeHalf8UnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "simplified")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "8")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "true")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionRangeShaderContractTests")
+}
+
+// Explicit parent-slot qualification only. This task emits current production MSL, no GPU/game.
+tasks.register("signedMetalLabCodegenTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometry_reflection_debug", "off")
+    systemProperty("metallum.metal_delta_lab", "true")
+    environment("METALLUM_METAL_DELTA_LAB", "1")
+    mainClass.set("com.metallum.client.metal.render.SignedMetalLabCodegenTests")
+    args(providers.gradleProperty("roughnessCodegenOutput").getOrElse("build/roughness-current-codegen"))
+}
+
+tasks.register("geometryReflectionSceneUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "off")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionSceneTests")
+}
+
+tasks.named("check") {
+    dependsOn("geometryReflectionUnitTest", "geometryReflectionDefaultShaderUnitTest",
+            "geometryReflectionExperimentalFarMeshSimplifierHalf4UnitTest", "geometryReflectionDefaultRangeContractUnitTest",
+            "geometryReflectionFullDefaultOutputUnitTest",
+            "geometryReflectionReceiptCarryUnitTest", "geometryReflectionRoughnessFilterUnitTest",
+            "geometryReflectionSceneUnitTest", "geometryReflectionExperimentalFarMeshSimplifierHalf8UnitTest",
+            "geometryReflectionExperimentalRangeHalf8UnitTest")
+}
+
+tasks.register("geometryReflectionPreparationUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "full")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionPreparationTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionPreparationUnitTest") }
+
+tasks.register("geometryReflectionModelSourceUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.entityTextureArray", "false")
+    systemProperty("metallum.geometryReflection.profile", "off")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionModelSourceTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionModelSourceUnitTest") }
+
+tasks.register("geometryReflectionModelContinuityUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.entityTextureArray", "true")
+    systemProperty("metallum.geometryReflection.profile", "full")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionModelSourceTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionModelContinuityUnitTest") }
+
+tasks.register("geometryReflectionOwnerAdmissionUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "off")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionOwnerAdmissionTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionOwnerAdmissionUnitTest") }
+
+tasks.register("geometryReflectionPacketContractUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "off")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionPacketContractTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionPacketContractUnitTest") }
+
+tasks.register("geometryReflectionModelLifecycleEpochUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "off")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.ModelLifecycleTerrainEpochRegression")
+}
+tasks.named("check") { dependsOn("geometryReflectionModelLifecycleEpochUnitTest") }
+
+// Closed regular chest renderer-equivalent sources, same geometry buffer and bounds.
+tasks.register("chestReflectionUnitTest", JavaExec) {
+    group = "verification"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "off")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.ChestReflectionTests")
+}
+tasks.named("check") { dependsOn("chestReflectionUnitTest") }
+
+apply from: "gradle/labpbr.gradle"
+
+// Keep jumping across section boundaries from repeatedly invalidating the FULL vertical census.
+[Full: "full", Off: "off", Simplified: "simplified"].each { suffix, profile ->
+    def taskName = "geometryReflectionVerticalHysteresis${suffix}UnitTest"
+    tasks.register(taskName, JavaExec) {
+        group = "verification"
+        dependsOn(tasks.named("testClasses"))
+        classpath = sourceSets.test.runtimeClasspath
+        systemProperty("metallum.water_reflection_mode", "geometry")
+        systemProperty("metallum.geometryReflection.profile", profile)
+        systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+        systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+        mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionVerticalHysteresisTests")
+    }
+    tasks.named("check") { dependsOn(taskName) }
+}
+
+
+tasks.register("frameRateModeCpuUnitTest", JavaExec) {
+	group = "verification"
+	description = "Runs frame-rate profile transition, hysteresis and monitor-refresh tests"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.renderer.interpolation.AdaptiveFrameRateModeControllerTests")
+}
+
+
+tasks.register("geometryReflectionOffHardBarrierUnitTest", JavaExec) {
+    group = "verification"
+    description = "Proves local source invalidation revokes ACK authority when overlap retention is unavailable"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "off")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionSceneTests")
+    args("--off-local-hard-barrier-only")
+}
+tasks.named("check") { dependsOn("geometryReflectionOffHardBarrierUnitTest") }
+
+
+tasks.register("geometryReflectionOverlapRebaseUnitTest", JavaExec) {
+    group = "verification"
+    description = "Runs current-origin overlap rebase, UNKNOWN halo, coalescing and late-ACK CPU proofs"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "full")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionSceneTests")
+    args("--overlap-rebase-only")
+}
+tasks.named("check") { dependsOn("geometryReflectionOverlapRebaseUnitTest") }
+
+
+tasks.register("geometryReflectionStaleDisplayFullUnitTest", JavaExec) {
+	group = "verification"
+	description = "Verifies bounded FULL-profile display of the immutable last ACK across local edits"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	systemProperty("metallum.water_reflection_mode", "geometry")
+	systemProperty("metallum.geometryReflection.profile", "full")
+	systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+	systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+	environment("JAVA_TOOL_OPTIONS", "")
+	mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionSceneTests")
+	args("--stale-display-only")
+}
+tasks.named("check") { dependsOn("geometryReflectionStaleDisplayFullUnitTest") }
+
+
+tasks.register("geometryReflectionGuardSlotPoolUnitTest", JavaExec) {
+    group = "verification"
+    description = "Verifies immutable regional guard-buffer retirement at the Metal queue depth"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.metal.render.GeometryReflectionGuardSlotPoolTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionGuardSlotPoolUnitTest") }
+
+
+tasks.register("geometryReflectionQueuedPreparationUnitTest", JavaExec) {
+    group = "verification"
+    description = "Runs the compact OFF-profile exact queued-preparation lifecycle cases"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "off")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionQueuedPreparationTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionQueuedPreparationUnitTest") }
+
+
+tasks.register("geometryReflectionQueuedPreparationFullUnitTest", JavaExec) {
+    group = "verification"
+    description = "Runs full-profile queued-preparation lifecycle cases at configured field edges"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "full")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionQueuedPreparationTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionQueuedPreparationFullUnitTest") }
+
+
+tasks.register("geometryReflectionOrdinaryTaskReceiptUnitTest", JavaExec) {
+    group = "verification"
+    description = "Exercises one-use typed scope for exact ordinary Sodium reflection source tasks"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "full")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionOrdinaryTaskReceiptTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionOrdinaryTaskReceiptUnitTest") }
+
+
+tasks.register("geometryReflectionFullChestReflectionUnitTest", JavaExec) {
+	group = "verification"
+	description = "Runs chest geometry, retention, and atomic replacement regressions with FULL regional guards"
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	systemProperty("metallum.water_reflection_mode", "geometry")
+	systemProperty("metallum.geometryReflection.profile", "full")
+	systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+	systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+	environment("JAVA_TOOL_OPTIONS", "")
+	mainClass.set("com.metallum.client.lighting.reflection.geometry.ChestReflectionTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionFullChestReflectionUnitTest") }
+
+
+tasks.register("geometryReflectionSourceProgressUnitTest", JavaExec) {
+    group = "verification"
+    description = "Deterministic moving-origin source completion, UNKNOWN refill, copy/ACK and hard-barrier replay"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "full")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    environment("JAVA_TOOL_OPTIONS", "")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionSceneTests")
+    args("--source-progress-only")
+}
+tasks.named("check") { dependsOn("geometryReflectionSourceProgressUnitTest") }
+
+
+tasks.register("geometryReflectionPacketViewUnitTest", JavaExec) {
+    group = "verification"
+    description = "Runs standalone CPU assertions for immutable BVH storage-frame and coverage projection"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionPacketViewTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionPacketViewUnitTest") }
+
+
+tasks.register("geometryReflectionCellContinuityUnitTest", JavaExec) {
+    group = "verification"
+    description = "Proves reflection coverage continuity is compared by world section key across origin shifts"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionCellContinuityTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionCellContinuityUnitTest") }
+
+
+tasks.register("geometryReflectionLongKeyCpuUnitTest", JavaExec) {
+    group = "verification"
+    description = "Checks primitive reflection source-key lookups stay allocation-free"
+    dependsOn(tasks.named("testClasses"))
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.profile", "full")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionLongKeyCpuTests")
+}
+tasks.named("check") { dependsOn("geometryReflectionLongKeyCpuUnitTest") }
+
+def fullscreenTransitionValidationBinary = layout.buildDirectory.file("native-tests/FullscreenTransitionValidation")
+tasks.register("compileFullscreenTransitionValidation", Exec) {
+    inputs.files("src/main/native/display/MetallumFullscreenCoordinator.swift", "src/test/native/fullscreen/main.swift")
+    outputs.file(fullscreenTransitionValidationBinary)
+    doFirst { fullscreenTransitionValidationBinary.get().asFile.parentFile.mkdirs() }
+    commandLine("swiftc", "-framework", "AppKit", "-framework", "QuartzCore",
+        "src/main/native/display/MetallumFullscreenCoordinator.swift", "src/test/native/fullscreen/main.swift",
+        "-o", fullscreenTransitionValidationBinary.get().asFile.absolutePath)
+}
+tasks.register("fullscreenTransitionValidation", Exec) {
+    dependsOn(tasks.named("compileFullscreenTransitionValidation"))
+    commandLine(fullscreenTransitionValidationBinary.get().asFile.absolutePath)
+}
+tasks.named("check") { dependsOn("fullscreenTransitionValidation") }
+
+tasks.register("entityRecoveredSamplerValidation", JavaExec) {
+    dependsOn(tasks.named("testClasses")); classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionModelSamplerPolicyTests"); jvmArgs "-ea"
+}
+tasks.register("entityRecoveredBoundaryValidation", JavaExec) {
+    dependsOn(tasks.named("testClasses")); classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionWorldFrameBoundaryTests"); jvmArgs "-ea"
+}
+tasks.register("entityModelFullProfileValidation", JavaExec) {
+    dependsOn(tasks.named("testClasses")); classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("com.metallum.client.lighting.reflection.geometry.GeometryReflectionModelSourceTests")
+    systemProperty("metallum.water_reflection_mode", "geometry")
+    systemProperty("metallum.geometryReflection.entityTextureArray", "false")
+    systemProperty("metallum.geometryReflection.profile", "full")
+    systemProperty("metallum.geometryReflection.farFieldHalfSections", "4")
+    systemProperty("metallum.geometryReflection.farVoxelProxy", "false")
+}
+tasks.named("check") { dependsOn("entityModelFullProfileValidation", "entityRecoveredSamplerValidation", "entityRecoveredBoundaryValidation") }
+
+def localRayTemporalReactiveValidationBinary = layout.buildDirectory.file(
+        "native-tests/LocalRayTemporalReactiveValidation")
+tasks.register("compileLocalRayTemporalReactiveValidation", Exec) {
+    group = "verification"
+    onlyIf { isAppleSiliconMac }
+    inputs.file("src/test/native/LocalRayTemporalReactiveValidation.swift")
+    inputs.property("swiftCompilerVersion", swiftCompilerVersion)
+    outputs.file(localRayTemporalReactiveValidationBinary)
+    doFirst { localRayTemporalReactiveValidationBinary.get().asFile.parentFile.mkdirs() }
+    commandLine "swiftc", "-O", "-parse-as-library", "-target", "arm64-apple-macosx14.0",
+            "-framework", "Foundation", "-framework", "Metal", "-o",
+            localRayTemporalReactiveValidationBinary.get().asFile.absolutePath,
+            "src/test/native/LocalRayTemporalReactiveValidation.swift"
+}
+tasks.register("localRayTemporalReactiveValidation", Exec) {
+    group = "verification"
+    description = "Checks local God-Ray reactive history and mask blending on Metal"
+    onlyIf { isAppleSiliconMac }
+    dependsOn(tasks.named("linkMacBuiltinMetallib"), tasks.named("compileLocalRayTemporalReactiveValidation"))
+    inputs.file(macBuiltinMetallib)
+    environment "MTL_DEBUG_LAYER", "1"
+    environment "MTL_SHADER_VALIDATION", "1"
+    environment "MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1"
+    commandLine localRayTemporalReactiveValidationBinary.get().asFile.absolutePath,
+            macBuiltinMetallib.get().asFile.absolutePath
+}
+tasks.named("check") { dependsOn("localRayTemporalReactiveValidation") }
+
+// Separate JVMs exercise startup-cached preferences without touching the user's config.
+["default", "disabled"].each { variant ->
+    def taskName = "localGodRayPreference${variant.capitalize()}UnitTest"
+    tasks.register(taskName, JavaExec) {
+        group = "verification"
+        dependsOn(tasks.named("testClasses"))
+        classpath = sourceSets.test.runtimeClasspath
+        mainClass.set("com.metallum.client.metal.render.GodRayLocalPresetTests")
+        def isolatedDir = layout.buildDirectory.dir("test-work/local-rays-${variant}").get().asFile
+        workingDir = isolatedDir
+        args(variant == "default" ? "true" : "false")
+        doFirst {
+            def configDir = new File(isolatedDir, "config")
+            configDir.mkdirs()
+            def pref = new File(configDir, "metallum-local-god-rays.properties")
+            if (variant == "default") {
+                if (pref.exists()) throw new GradleException("Default test directory contains a saved preference")
+            } else {
+                pref.text = "enabled=false\n"
+            }
+        }
+    }
+    tasks.named("check") { dependsOn(tasks.named(taskName)) }
+}
+
+
+tasks.register("sodiumWaterCensusUnitTest", JavaExec) {
+	dependsOn(tasks.named("testClasses"))
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = "com.metallum.client.compat.sodium.SodiumWaterCensusTests"
+	systemProperty "metallum.reflection.water.computeHiZ", "true"
+}
+
+tasks.named("check") {
+	dependsOn(tasks.named("sodiumWaterCensusUnitTest"))
 }

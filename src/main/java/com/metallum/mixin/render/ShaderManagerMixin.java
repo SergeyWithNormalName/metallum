@@ -9,6 +9,8 @@ import com.metallum.client.hdr.SceneLinearShaderPatcher;
 import com.metallum.client.lighting.AdvancedLightingRuntime;
 import com.metallum.client.lighting.shader.AdvancedDirectLightingShaderPatcher;
 import com.metallum.client.lighting.shader.AdvancedLightingPreflightGate;
+import com.metallum.client.metal.render.MetalDevice;
+import com.metallum.client.renderer.terrain.TerrainBackendBridge;
 import com.metallum.client.renderer.temporal.FrameState;
 import com.metallum.client.renderer.temporal.TemporalResetEvents;
 import com.mojang.blaze3d.shaders.ShaderType;
@@ -106,10 +108,13 @@ abstract class ShaderManagerMixin {
                 loader.isModLoaded("sodium")
         );
         MetallumMaterialPreflightGate.beginCandidate(materialEvaluation);
+        MetalDevice device = MetalDevice.getInstance();
         AdvancedLightingPreflightGate.beginCandidate(AdvancedLightingPreflightGate.evaluate(
                 advancedSources,
                 AdvancedLightingRuntime.isRequested(),
-                materialEvaluation.active()
+                materialEvaluation.active(),
+                device != null && TerrainBackendBridge.installed()
+                        .map(TerrainBackendBridge::usesNativeAdvancedTerrainSources).orElse(false)
         ));
     }
 
@@ -132,7 +137,8 @@ abstract class ShaderManagerMixin {
                             + material.reason()
             );
         }
-        AdvancedLightingPreflightGate.commitCandidate();
+        // The Advanced candidate is committed after the block atlas and its material
+        // companions have been published, before the reload exposes the new generation.
         TemporalResetEvents.signal(FrameState.HistoryResetReason.RESOURCE_PACK_SHADER_RELOAD);
     }
 

@@ -99,6 +99,15 @@ public final class VoxelClipmapController {
         return this.budget.preset();
     }
 
+    /** Returns the immutable accepted geometry only while its section revision is current. */
+    public synchronized VoxelSectionSnapshot acceptedSectionSnapshot(final Object worldIdentity, final long sectionKey) {
+        if (this.activeWorld == null || this.activeWorld.identity != worldIdentity) {
+            return null;
+        }
+        SectionState section = this.activeWorld.sections.get(sectionKey);
+        return section != null && section.snapshotRevision == section.revision ? section.snapshot : null;
+    }
+
     public synchronized VoxelWorldToken openWorld(final Object worldIdentity, final String dimensionId) {
         requireWorldIdentity(worldIdentity);
         requireDimension(dimensionId);
@@ -206,6 +215,7 @@ public final class VoxelClipmapController {
             this.stalePublications++;
             return false;
         }
+        this.activeWorld.terrainRevision = saturatingIncrement(this.activeWorld.terrainRevision);
         section.snapshot = candidate.snapshot();
         section.snapshotRevision = task.revision();
         section.acceptedOwnerToken = task.ownerToken();
@@ -246,6 +256,7 @@ public final class VoxelClipmapController {
         );
         SectionState section = world.sections.computeIfAbsent(sectionKey, ignored -> new SectionState());
         section.revision++;
+        world.terrainRevision = saturatingIncrement(world.terrainRevision);
         // Packing cannot consume this revision until Sodium publishes the matching immutable
         // section snapshot. Remember the urgency and let publishAccepted enqueue exactly once;
         // scheduling now only re-scans contributors and defers the same unavailable bricks.
@@ -267,6 +278,7 @@ public final class VoxelClipmapController {
             return false;
         }
         this.activeWorld.sections.remove(sectionKey);
+        this.activeWorld.terrainRevision = saturatingIncrement(this.activeWorld.terrainRevision);
         enqueueSectionBricks(this.activeWorld, sectionKey, VoxelDirtyQueue.Priority.HIGH);
         this.sectionUnloads++;
         this.activeWorld.unloadClearsPending++;
@@ -462,7 +474,8 @@ public final class VoxelClipmapController {
                 world.scrollSlabsPending,
                 world.unloadClearsPending,
                 queueDelta.coalesced(),
-                queueDelta.rejected()
+                queueDelta.rejected(),
+                world.terrainRevision
         );
         world.inFlight.put(batchId, new InFlightBatch(batch, leased));
         world.scrollSlabsPending = 0;
@@ -557,7 +570,7 @@ public final class VoxelClipmapController {
                     retry.leased().stream().map(ReadyBrick::patch).toList(),
                     previous.queueRemaining(), previous.oldestAgeTicks(),
                     previous.scrollSlabs(), previous.unloadClears(),
-                    previous.coalescedDelta(), previous.rejectedDelta()
+                    previous.coalescedDelta(), previous.rejectedDelta(), previous.terrainRevision()
             );
             world.inFlight.put(batchId, new InFlightBatch(batch, retry.leased()));
             this.batchesLeased++;
@@ -738,7 +751,7 @@ public final class VoxelClipmapController {
                 );
         VoxelDirtyQueue.BrickKey previous = world.queued.get(coordinate);
         if (previous != null && !previous.equals(key)) {
-            world.dirtyQueue.discardIf(previous::equals);
+            world.dirtyQueue.discard(previous);
         }
         VoxelDirtyQueue.OfferResult offered = world.dirtyQueue.offer(
                 key,
@@ -894,7 +907,7 @@ public final class VoxelClipmapController {
             if (coordinate.level < 0 || coordinate.level >= world.levels.size()
                     || !isVisible(world.levels.get(coordinate.level), coordinate.x, coordinate.y,
                     coordinate.z)) {
-                world.dirtyQueue.discardIf(entry.getValue()::equals);
+                world.dirtyQueue.discard(entry.getValue());
                 world.queued.remove(coordinate);
             }
         }
@@ -913,41 +926,29 @@ public final class VoxelClipmapController {
     }
 
     private void schedulePackJobs(final WorldState world) {
-        int scanBudget = world.dirtyQueue.size();
-        int scanned = 0;
-        while (scanned < scanBudget) {
-            int freePipeline = world.readyCapacity - pipelineCount(world);
-            int requested = Math.min(
-                    freePipeline,
-                    VoxelBrickPacker.MAX_PENDING_JOBS - world.packer.pendingJobs()
-            );
-            requested = Math.min(requested, scanBudget - scanned);
-            if (requested <= 0) {
-                return;
+        int freePipeline = world.readyCapacity - pipelineCount(world);
+        int available = Math.min(freePipeline,
+                VoxelBrickPacker.MAX_PENDING_JOBS - world.packer.pendingJobs());
+        if (available <= 0) return;
+
+        // Inspect one ordered batch per submit. Unready contributors rotate out of the way
+        // without restarting a sort or consuming a worker slot.
+        int scanBudget = VoxelBrickPacker.MAX_PENDING_JOBS * 4;
+        world.dirtyQueue.packAvailable(scanBudget, available, dirty -> {
+            BrickCoordinate coordinate = coordinate(dirty.key());
+            world.queued.remove(coordinate, dirty.key());
+            VoxelBrickPacker.Ticket ticket = captureTicket(world, dirty);
+            if (ticket == null) {
+                this.deferredWithoutAcceptedGeometry++;
+                if (isDirtyCurrentBasic(world, dirty.key())) deferLeasedBrick(world, dirty);
+                return false;
             }
-            VoxelDirtyQueue.Drain drain = world.dirtyQueue.drainForAsyncPacking(requested);
-            if (drain.actualCount() == 0) {
-                return;
-            }
-            scanned += drain.actualCount();
-            for (VoxelDirtyQueue.DirtyBrick dirty : drain.bricks()) {
-                BrickCoordinate coordinate = coordinate(dirty.key());
-                world.queued.remove(coordinate, dirty.key());
-                VoxelBrickPacker.Ticket ticket = captureTicket(world, dirty);
-                if (ticket == null) {
-                    this.deferredWithoutAcceptedGeometry++;
-                    if (isDirtyCurrentBasic(world, dirty.key())) {
-                        deferLeasedBrick(world, dirty);
-                    }
-                    continue;
-                }
-                world.packing.add(ticket);
-                if (!world.packer.submit(ticket)) {
-                    world.packing.remove(ticket);
-                    deferLeasedBrick(world, dirty);
-                }
-            }
-        }
+            world.packing.add(ticket);
+            if (world.packer.submit(ticket)) return true;
+            world.packing.remove(ticket);
+            deferLeasedBrick(world, dirty);
+            return false;
+        });
     }
 
     private void harvestPackResults(final WorldState world) {
@@ -1242,6 +1243,8 @@ public final class VoxelClipmapController {
         private final VoxelBrickPacker packer;
         private final int readyCapacity;
         private final long starvationBoundTicks;
+        // Uploads for scrolling and asynchronous packing leave the rasterized mesh unchanged.
+        private long terrainRevision = 1L;
         private long clipmapGeneration = 1L;
         private long frameTick;
         private int scrollSlabsPending;

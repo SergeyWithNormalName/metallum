@@ -28,14 +28,41 @@ public final class GiSemanticCpuTests {
         acceptedQuadOverridesSeedMediumAndMaterial();
         unknownQuadMaterialFailsClosed();
         controllerGatesReloadAndRetiresCandidateLeases();
+        budgetMissesRecoverAcrossTenMinuteRenderSession();
+        materialTagRefreshRetiresStaleKeysAndPreservesAtlasBarrier();
         resourceReloadRootsAdvanceMonotonicallyAcrossReopen();
         resourceCloseOpenSeedsCameraBeforeFirstPrepareFrame();
         activeFieldCacheTracksSoleWorldLifecycle();
         publicationOrderDoesNotChangeFieldTruth();
         cameraScrollPreservesNegativeCoordinateOverlap();
+        liveCameraRetainsCenteredGrids();
+        unchangedRigRebuildRestoresScrolledPlacement();
+        unchangedCornerRebuildRestoresEachCascade();
+        retryHashSurvivesChurn();
+        nearRecaptureMetadataPreservesOverlapAndRetries();
         tenThousandPublicationsRemainBounded();
         assemblerIsRenderThreadConfined();
+        ReflectionPhysicalSourceTests.main(new String[0]);
+        GiSemanticPhysicalEqualityOracle.main(new String[0]);
         System.out.println("G2 semantic CPU contract tests passed");
+    }
+
+    private static void liveCameraRetainsCenteredGrids() {
+        GiSemanticWorldToken world = new GiSemanticWorldToken(1, 1, 1, DIMENSION);
+        GiSemanticPalette palette = GiSemanticPalette.build(1, 1, 1, List.of());
+        GiSemanticFieldAssembler assembler = new GiSemanticFieldAssembler(world, palette, 0, 0, 0);
+        int[] initial = assembler.origins();
+        for (int x = -7; x <= 7; x++) {
+            require(!assembler.updateCamera(x, 0, 0, true),
+                    "small camera motion must leave pending live GI work on the same grid");
+        }
+        require(assembler.updateCamera(8, 0, 2, true), "C0 must recenter before leaving its middle half");
+        int[] moved = assembler.origins();
+        require(moved[0] == initial[0] + 8 && moved[2] == initial[2] + 2
+                        && moved[3] == initial[3] && moved[6] == initial[6],
+                "near recenter must align all C0 axes and preserve the coarser grids");
+        require(!assembler.updateCamera(7, 0, 2, true),
+                "crossing the previous threshold on the way back must not scroll again");
     }
 
     private static void activeFieldCacheTracksSoleWorldLifecycle() {
@@ -314,6 +341,9 @@ public final class GiSemanticCpuTests {
         );
         require(controller.updateCamera(world, 2, 0, 0), "clipmap generation did not rotate");
         require(!controller.publishAccepted(clipmapStale), "old clipmap candidate was accepted");
+        long[] recapture = new long[1];
+        require(controller.pollBudgetCaptureRetry(world, 0, recapture) && recapture[0] == section,
+                "an overlapping section must get another chance in the new grid");
         GiSemanticSectionTask beforeMaterialAdvance = requireNonNull(
                 controller.beginSectionTask(world, DIMENSION, section), "current task missing before atlas advance"
         );
@@ -325,6 +355,135 @@ public final class GiSemanticCpuTests {
         require(!controller.publishAccepted(materialStale), "old material/palette candidate was accepted");
         require(controller.budgetSnapshot().activeCandidates() == 0,
                 "generation-stale candidates retained leases");
+    }
+
+    private static void budgetMissesRecoverAcrossTenMinuteRenderSession() {
+        GiFieldCandidateBudget budget = new GiFieldCandidateBudget(
+                1, GiSemanticSectionSnapshot.PAYLOAD_BYTES
+        );
+        GiSemanticController controller = new GiSemanticController(budget);
+        Object world = new Object();
+        controller.openWorld(world, DIMENSION);
+        controller.advanceMaterialAtlasEpoch(paletteSeeds());
+        long[] retryKey = new long[1];
+        int completedRetries = 0;
+        boolean forceOneRetryMiss = false;
+
+        // Ten minutes at 60 rendered submits. Every five seconds a second worker temporarily
+        // owns the sole candidate lease, forcing G2 to skip but queue its stamped section.
+        for (long frame = 0; frame < 10L * 60L * 60L; frame++) {
+            if (frame % 300L == 0L) {
+                int cameraX = Math.toIntExact(frame / 300L * 16L);
+                controller.updateCamera(world, cameraX, 0, 0);
+                long section = GiSemanticCoordinates.sectionKey(
+                        Math.floorDiv(cameraX, 16), 0, 0
+                );
+                GiFieldCandidateBudget.Lease competing = requireNonNull(
+                        budget.tryAcquire(GiSemanticSectionSnapshot.PAYLOAD_BYTES),
+                        "temporary candidate-pressure lease was not acquired"
+                );
+                GiSemanticSectionTask missed = requireNonNull(
+                        controller.beginSectionTask(world, DIMENSION, section),
+                        "budget-pressure source task was not admitted"
+                );
+                require(controller.reserve(missed) == null,
+                        "G2 capture ignored a full candidate budget");
+                competing.close();
+                forceOneRetryMiss = true;
+            }
+
+            if (!controller.pollBudgetCaptureRetry(world, frame, retryKey)) continue;
+            long key = retryKey[0];
+            controller.deferBudgetCaptureRetry(
+                    world, key, frame + GiSemanticNearRecaptureQueue.RETRY_FRAMES
+            );
+            GiSemanticSectionTask retry = requireNonNull(
+                    controller.beginSectionTask(world, DIMENSION, key),
+                    "deferred section was not restamped for recapture"
+            );
+            if (forceOneRetryMiss) {
+                GiFieldCandidateBudget.Lease competing = requireNonNull(
+                        budget.tryAcquire(GiSemanticSectionSnapshot.PAYLOAD_BYTES),
+                        "retry-pressure lease was not acquired"
+                );
+                require(controller.reserve(retry) == null,
+                        "retry ignored a second temporary budget miss");
+                competing.close();
+                forceOneRetryMiss = false;
+                continue;
+            }
+
+            GiSemanticSectionCandidate recovered;
+            try (var reservation = requireNonNull(
+                    controller.reserve(retry), "deferred G2 retry did not recover its lease"
+            )) {
+                recovered = reservation.authoritativeEmpty();
+            }
+            require(controller.publishAccepted(recovered),
+                    "recovered G2 candidate was not accepted");
+            completedRetries++;
+        }
+
+        GiSemanticController.Telemetry telemetry = controller.telemetry();
+        require(completedRetries == 120 && telemetry.budgetCaptureMisses() == 240L,
+                "ten-minute pressure/recovery cadence lost budget-miss retries");
+        require(telemetry.budgetCaptureRetryCompletions() == 120L
+                        && telemetry.budgetCaptureRetryOverflows() == 0L
+                        && telemetry.pendingBudgetCaptureRetries() == 0,
+                "G2 retry queue did not fully drain within its long-session budget");
+        require(budget.snapshot().activeCandidates() == 0,
+                "long-session G2 retry leaked its candidate lease");
+    }
+
+    private static void materialTagRefreshRetiresStaleKeysAndPreservesAtlasBarrier() {
+        String before = "block:minecraft:red_wool|family:dielectric|medium:opaque|emission:0";
+        String after = "block:minecraft:red_wool|family:porous|medium:opaque|emission:0";
+        GiSemanticController controller = new GiSemanticController();
+        Object world = new Object();
+        long section = GiSemanticCoordinates.sectionKey(0, 0, 0);
+        controller.openWorld(world, DIMENSION);
+        require(!controller.refreshMaterialTags(List.of(seed(after)))
+                        && controller.beginSectionTask(world, DIMENSION, section) == null,
+                "tag refresh admitted work before the first atlas upload");
+        controller.advanceMaterialAtlasEpoch(List.of(seed(before)));
+        GiSemanticSectionTask old = requireNonNull(
+                controller.beginSectionTask(world, DIMENSION, section), "missing pre-tag task");
+        GiSemanticSectionCandidate stale = requireNonNull(
+                controller.createAuthoritativeEmptyCandidate(old), "missing pre-tag candidate");
+        GiSemanticPalette oldPalette = requireNonNull(controller.paletteFor(old), "missing old palette");
+        require(oldPalette.idFor(after) == GiSemanticPalette.FALLBACK_ID,
+                "fixture no longer represents the absent post-sync material key");
+        require(controller.refreshMaterialTags(List.of(seed(after))), "ready atlas tag refresh rejected");
+        GiSemanticSectionTask current = requireNonNull(
+                controller.beginSectionTask(world, DIMENSION, section), "missing post-tag task");
+        GiSemanticPalette currentPalette = requireNonNull(controller.paletteFor(current), "missing current palette");
+        require(current.world().materialEpoch() > old.world().materialEpoch()
+                        && current.paletteGeneration() > old.paletteGeneration()
+                        && current.world().worldGeneration() == old.world().worldGeneration()
+                        && current.world().resourceEpoch() == old.world().resourceEpoch(),
+                "tag refresh rotated the wrong identity or retained a material generation");
+        require(currentPalette.idFor(after) != GiSemanticPalette.FALLBACK_ID
+                        && currentPalette.idFor(before) == GiSemanticPalette.FALLBACK_ID
+                        && controller.paletteFor(old) == null
+                        && !controller.publishAccepted(stale)
+                        && controller.budgetSnapshot().activeCandidates() == 0,
+                "tag refresh retained stale material authority or a candidate lease");
+        require(oldPalette.idFor(before) != GiSemanticPalette.FALLBACK_ID,
+                "tag refresh mutated a worker's immutable old palette");
+        controller.closeWorld(world);
+        Object reopened = new Object();
+        controller.openWorld(reopened, DIMENSION);
+        GiSemanticSectionTask rejoin = requireNonNull(
+                controller.beginSectionTask(reopened, DIMENSION, section), "rejoin lost the refreshed atlas keys");
+        require(controller.paletteFor(rejoin).idFor(after) != GiSemanticPalette.FALLBACK_ID,
+                "rejoin restored stale pre-sync keys");
+        controller.beginResourceReload(reopened, DIMENSION);
+        require(!controller.refreshMaterialTags(List.of(seed(after)))
+                        && controller.beginSectionTask(reopened, DIMENSION, section) == null,
+                "tag refresh bypassed a resource reload's missing-atlas barrier");
+        controller.advanceMaterialAtlasEpoch(List.of(seed(after)));
+        require(controller.beginSectionTask(reopened, DIMENSION, section) != null,
+                "actual replacement atlas failed to readmit tasks after tag refresh");
     }
 
     private static void resourceCloseOpenSeedsCameraBeforeFirstPrepareFrame() {
@@ -446,6 +605,204 @@ public final class GiSemanticCpuTests {
                 "newly exposed scroll slab was not invalidated");
         require(after.residentSections() == 1 && after.contentGeneration() > generationBefore,
                 "scroll lost intersecting residency or failed to advance content generation");
+    }
+
+    private static void unchangedRigRebuildRestoresScrolledPlacement() {
+        GiSemanticController controller = new GiSemanticController();
+        Object world = new Object();
+        controller.openWorld(world, DIMENSION, 104, 76, -110);
+        controller.advanceMaterialAtlasEpoch(paletteSeeds());
+        long section = GiSemanticCoordinates.sectionKey(5, 4, -7);
+        int[][] points = {{80, 75, -112}, {84, 77, -110}, {82, 77, -110},
+                {83, 77, -110}, {81, 76, -111}};
+        GiSemanticSectionSeed.Builder builder = GiSemanticSectionSeed.acceptedEmptyBuilder();
+        for (int index : new int[]{1, 2, 4}) {
+            int[] point = points[index];
+            builder.set(GiSemanticStateSeed.content(
+                    (point[0] - 80) + (point[2] + 112) * 16 + (point[1] - 64) * 256,
+                    MATERIAL_A, 1.0F, GiSemanticPacking.FACE_MASK,
+                    GiSemanticProvenance.MATERIAL_DERIVED));
+        }
+        GiSemanticSectionSeed seed = builder.build();
+        publishSeed(controller, world, section, seed);
+        require(!controller.needsNearRecapture(world, section), "accepted initial near placement requested a rebuild");
+        long oldOwner = controller.currentOwnerToken(world, section);
+        GiSemanticSectionTask oldTask = controller.beginSectionTask(world, DIMENSION, section);
+        GiSemanticSectionCandidate staleCandidate = controller.createCandidate(oldTask, seed, List.of());
+        require(controller.updateCamera(world, 82, 76, -110), "rig camera did not scroll");
+        GiSemanticFieldSnapshot scrolled = controller.fieldSnapshot(world);
+        require(java.util.Arrays.equals(java.util.Arrays.copyOf(scrolled.origins(), 3),
+                        new int[]{66, 60, -126}), "rig C0 reproduction origin differs");
+        for (int[] point : points) {
+            require(scrolled.validity(scrolled.cellIndexForWorld(0, point[0], point[1], point[2]))
+                            == GiSemanticValidity.UNKNOWN,
+                    "rig point was not newly exposed UNKNOWN before unchanged rebuild");
+        }
+        require(controller.needsNearRecapture(world, section), "newly exposed rig section was not queued for recapture");
+        require(!controller.publishAccepted(staleCandidate), "old-grid candidate published after scroll");
+        GiSemanticDirectFieldView direct = controller.directField(world);
+        long[] stamps = new long[GiSemanticDirectFieldView.BRICK_COUNT];
+        for (int brick = 0; brick < stamps.length; brick++) stamps[brick] = direct.brickContentStamp(brick);
+        publishSeed(controller, world, section, seed);
+        GiSemanticFieldSnapshot restored = controller.fieldSnapshot(world);
+        require(!controller.needsNearRecapture(world, section), "accepted rig redeposit did not settle recapture");
+        for (int index = 0; index < points.length; index++) {
+            int[] point = points[index];
+            GiSemanticValidity expected = index == 0 || index == 3
+                    ? GiSemanticValidity.KNOWN_EMPTY : GiSemanticValidity.KNOWN_CONTENT;
+            int cell = restored.cellIndexForWorld(0, point[0], point[1], point[2]);
+            require(restored.validity(cell) == expected,
+                    "unchanged accepted rig rebuild left its visible semantic point UNKNOWN: " + index);
+        }
+        require(restored.contentGeneration() == scrolled.contentGeneration() + 1L
+                        && restored.clipmapGeneration() == scrolled.clipmapGeneration(),
+                "redeposit did not publish exactly one content generation in the current grid");
+        int changed = 0;
+        int[] origins = restored.origins();
+        for (int brick = 0; brick < stamps.length; brick++) {
+            if (stamps[brick] == direct.brickContentStamp(brick)) continue;
+            changed++;
+            int cascade = GiSemanticDirectFieldView.cascade(brick);
+            int span = GiSemanticDirectFieldView.BRICK_EDGE
+                    * com.metallum.client.gi.field.GiFieldLayout.cellSizeBlocks(cascade);
+            int minX = origins[cascade * 3] + GiSemanticDirectFieldView.brickX(brick) * span;
+            int minY = origins[cascade * 3 + 1] + GiSemanticDirectFieldView.brickY(brick) * span;
+            int minZ = origins[cascade * 3 + 2] + GiSemanticDirectFieldView.brickZ(brick) * span;
+            require(minX < 96 && minX + span > 80 && minY < 80 && minY + span > 64
+                            && minZ < -96 && minZ + span > -112,
+                    "same-digest redeposit dirtied a G3 brick outside its section intersection");
+        }
+        require(changed > 0, "same-digest redeposit failed to invalidate G3 brick content stamps");
+        require(restored.validity(restored.cellIndexForWorld(0, 79, 77, -110))
+                        == GiSemanticValidity.UNKNOWN, "redeposit invented neighboring section truth");
+        long currentOwner = controller.currentOwnerToken(world, section);
+        require(currentOwner != oldOwner, "accepted rebuild did not hand off semantic ownership");
+        controller.removeSectionIfOwner(world, section, oldOwner);
+        require(controller.currentOwnerToken(world, section) == currentOwner,
+                "retired pre-scroll owner removed the current semantic placement");
+        publishSeed(controller, world, section, seed);
+        require(controller.fieldSnapshot(world).contentGeneration() == restored.contentGeneration(),
+                "same-grid identical rebuild lost idempotent publication");
+        controller.removeSectionIfOwner(world, section, controller.currentOwnerToken(world, section));
+        require(controller.fieldSnapshot(world).validity(
+                        restored.cellIndexForWorld(0, 82, 77, -110)) == GiSemanticValidity.UNKNOWN,
+                "current owner removal failed to invalidate redeposited truth");
+    }
+
+    private static void unchangedCornerRebuildRestoresEachCascade() {
+        int[] oldCameras = {104, 4, 8};
+        int[] nextCameras = {82, 8, 16};
+        int[] sections = {5, 4, 8};
+        int[] exposedPoints = {82, 70, 140};
+        for (int cascade = 0; cascade < 3; cascade++) {
+            GiSemanticController controller = new GiSemanticController();
+            Object world = new Object();
+            int oldCamera = oldCameras[cascade];
+            controller.openWorld(world, DIMENSION, oldCamera, oldCamera, oldCamera);
+            controller.advanceMaterialAtlasEpoch(paletteSeeds());
+            int sectionPosition = sections[cascade];
+            long section = GiSemanticCoordinates.sectionKey(sectionPosition, sectionPosition, sectionPosition);
+            int local = exposedPoints[cascade] - sectionPosition * 16;
+            GiSemanticSectionSeed.Builder builder = GiSemanticSectionSeed.acceptedEmptyBuilder();
+            // A floor/wall corner survives reduction independently at 1/4/8-block cell scales.
+            for (int z = 0; z < 16; z++) for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+                if (x == local || y == local) builder.set(GiSemanticStateSeed.content(
+                        x + z * 16 + y * 256, MATERIAL_A, 1.0F,
+                        GiSemanticPacking.FACE_POS_X | GiSemanticPacking.FACE_POS_Y,
+                        GiSemanticProvenance.MATERIAL_DERIVED));
+            }
+            GiSemanticSectionSeed seed = builder.build();
+            publishSeed(controller, world, section, seed);
+            int nextCamera = nextCameras[cascade];
+            controller.updateCamera(world, nextCamera, nextCamera, nextCamera);
+            GiSemanticFieldSnapshot scrolled = controller.fieldSnapshot(world);
+            int point = exposedPoints[cascade];
+            require(scrolled.validity(scrolled.cellIndexForWorld(cascade, point, point, point))
+                            == GiSemanticValidity.UNKNOWN, "corner repro did not expose cascade " + cascade);
+            publishSeed(controller, world, section, seed);
+            GiSemanticFieldSnapshot restored = controller.fieldSnapshot(world);
+            require(restored.validity(restored.cellIndexForWorld(cascade, point, point, point))
+                            == GiSemanticValidity.KNOWN_CONTENT, "corner was not restored in cascade " + cascade);
+            int size = com.metallum.client.gi.field.GiFieldLayout.cellSizeBlocks(cascade);
+            int anchor = Math.floorDiv(point, size) * size;
+            for (int z = 0; z < 2; z++) for (int y = 0; y < 2; y++) for (int x = 0; x < 2; x++) {
+                int cell = restored.cellIndexForWorld(cascade,
+                        anchor - x * size, anchor - y * size, anchor - z * size);
+                require(cell >= 0 && restored.validity(cell) != GiSemanticValidity.UNKNOWN,
+                        "restored corner omitted an eight-anchor neighbor in cascade " + cascade);
+            }
+        }
+    }
+
+    private static void retryHashSurvivesChurn() {
+        var queue = new GiSemanticCaptureRetryQueue();
+        // Keep other entries resident throughout deletion, including wraparound collisions.
+        for (int i = 0; i < 128; i++) queue.offer(GiSemanticCoordinates.sectionKey(i, 0, 0), 0);
+        for (int i = 1; i <= 100_000; i++) {
+            long key = GiSemanticCoordinates.sectionKey(i & 15, 4, i / 16);
+            require(queue.offer(key, 0) == GiSemanticCaptureRetryQueue.OfferResult.ENQUEUED
+                            && queue.cancel(key) && queue.size() == 128,
+                    "G2 retry queue exhausted after cancellation");
+        }
+        long[] result = new long[1];
+        for (int i = 0; i < 128; i++) {
+            long key = GiSemanticCoordinates.sectionKey(i, 0, 0);
+            require(queue.poll(0, result) && result[0] == key && queue.cancel(key),
+                    "G2 deletion damaged a live collision chain or changed FIFO order");
+        }
+        require(!queue.poll(0, result), "cancelled retries remained reachable");
+    }
+
+    private static void nearRecaptureMetadataPreservesOverlapAndRetries() {
+        GiSemanticController controller = readyController();
+        Object world = WORLD_BY_CONTROLLER.remove(controller);
+        long central = GiSemanticCoordinates.sectionKey(0, 0, 0);
+        publishEmpty(controller, world, central);
+        controller.updateCamera(world, 2, 0, 0);
+        require(!controller.needsNearRecapture(world, central),
+                "fully retained central C0 section was unnecessarily recaptured");
+        require(controller.needsNearRecapture(world, GiSemanticCoordinates.sectionKey(1, 0, 0)),
+                "camera-local cached mesh without accepted semantic owner was omitted");
+        require(!controller.needsNearRecapture(world, GiSemanticCoordinates.sectionKey(6, 0, 0)),
+                "near repair requested an outer-only section");
+
+        GiSemanticNearRecaptureQueue queue = new GiSemanticNearRecaptureQueue();
+        queue.refresh(66, 60, -126, 1L, 2L);
+        require(queue.size() == 27, "unaligned 32-block C0 exceeded or omitted its 27 sections");
+        long nearest = queue.sectionKey(0);
+        require(nearest == GiSemanticCoordinates.sectionKey(5, 4, -7),
+                "near repair did not prioritize the current rig camera section");
+        queue.attempted(0, 100L);
+        require(!queue.canAttempt(0, 131L) && queue.canAttempt(0, 132L),
+                "near retry lost its bounded cooldown");
+        queue.refresh(68, 60, -126, 1L, 2L);
+        int retainedSlot = -1;
+        for (int slot = 0; slot < queue.size(); slot++) if (queue.sectionKey(slot) == nearest) retainedSlot = slot;
+        require(retainedSlot >= 0 && !queue.canAttempt(retainedSlot, 101L),
+                "compatible camera scroll discarded an in-flight near retry guard");
+        queue.refresh(68, 60, -126, 2L, 2L);
+        for (int slot = 0; slot < queue.size(); slot++) require(queue.canAttempt(slot, 101L),
+                "new world inherited stale near retry guards");
+        queue.refresh(-32, -32, -32, 2L, 3L);
+        require(queue.size() == 8, "aligned negative C0 section floor mapping changed");
+        for (int slot = 0; slot < queue.size(); slot++) {
+            long key = queue.sectionKey(slot);
+            require(GiSemanticCoordinates.sectionX(key) >= -2 && GiSemanticCoordinates.sectionX(key) <= -1
+                            && GiSemanticCoordinates.sectionY(key) >= -2 && GiSemanticCoordinates.sectionY(key) <= -1
+                            && GiSemanticCoordinates.sectionZ(key) >= -2 && GiSemanticCoordinates.sectionZ(key) <= -1,
+                    "negative near section queue did not use floor division");
+        }
+        require(GiSemanticNearRecaptureQueue.MAX_REQUESTS_PER_FRAME == 2,
+                "near recapture request budget changed");
+    }
+
+    private static void publishSeed(final GiSemanticController controller, final Object world,
+                                    final long section, final GiSemanticSectionSeed seed) {
+        GiSemanticSectionTask task = requireNonNull(controller.beginSectionTask(world, DIMENSION, section),
+                "seed section task was not admitted");
+        GiSemanticSectionCandidate candidate = requireNonNull(controller.createCandidate(task, seed, List.of()),
+                "seed candidate was not created");
+        require(controller.publishAccepted(candidate), "seed candidate was rejected");
     }
 
     private static void tenThousandPublicationsRemainBounded() {

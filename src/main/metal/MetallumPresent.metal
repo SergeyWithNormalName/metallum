@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
+#include "MetallumColorGradingCommon.metalh"
 
 struct PresentVertexOut {
   float4 position [[position]];
@@ -40,35 +41,6 @@ struct ActualHdrExposureState {
   uint valid;
 };
 
-float3 metallum_finite_or_zero(float3 value) {
-  return select(float3(0.0), value, isfinite(value));
-}
-
-float3 metallum_finite_nonnegative(float3 value) {
-  return max(metallum_finite_or_zero(value), 0.0);
-}
-
-float metallum_safe_headroom(float value) {
-  return isfinite(value) ? clamp(value, 1.0, 8.0) : 1.0;
-}
-
-float3 metallum_sanitize_output(float3 value, float headroom) {
-  return clamp(
-    metallum_finite_or_zero(value),
-    0.0,
-    metallum_safe_headroom(headroom)
-  );
-}
-
-float3 metallum_srgb_to_linear(float3 encoded, bool extendedRange) {
-  encoded = metallum_finite_or_zero(encoded);
-  float3 magnitude = extendedRange ? abs(encoded) : clamp(encoded, 0.0, 1.0);
-  float3 low = magnitude / 12.92;
-  float3 high = pow((magnitude + 0.055) / 1.055, float3(2.4));
-  float3 decoded = select(high, low, magnitude <= float3(0.04045));
-  return extendedRange ? copysign(decoded, encoded) : decoded;
-}
-
 float3 metallum_decode(float3 value, uint sourceEncoding) {
   value = metallum_finite_or_zero(value);
   if (sourceEncoding == 0u) {
@@ -78,14 +50,6 @@ float3 metallum_decode(float3 value, uint sourceEncoding) {
     return max(metallum_srgb_to_linear(value, true), 0.0);
   }
   return max(value, 0.0);
-}
-
-float3 metallum_linear_to_srgb(float3 linearValue) {
-  linearValue = metallum_finite_or_zero(linearValue);
-  float3 bounded = clamp(linearValue, 0.0, 1.0);
-  float3 low = bounded * 12.92;
-  float3 high = 1.055 * pow(bounded, float3(1.0 / 2.4)) - 0.055;
-  return select(high, low, bounded <= float3(0.0031308));
 }
 
 float3 metallum_linear_to_extended_srgb(float3 linearValue) {
@@ -101,12 +65,8 @@ float3 metallum_encode_sdr(float3 value, uint sourceEncoding) {
   // is disabled live, because the startup-only scene contract remains
   // linear until Minecraft is restarted.
   return sourceEncoding == 2u
-    ? metallum_linear_to_srgb(value)
+    ? metallum_linear_to_srgb(metallum_fit_sdr_highlight(value))
     : clamp(value, 0.0, 1.0);
-}
-
-float metallum_luminance(float3 color) {
-  return dot(metallum_finite_nonnegative(color), float3(0.2126, 0.7152, 0.0722));
 }
 
 float metallum_spatial_scene_visibility(float4 uiValue, float3 expectedBackdrop) {
@@ -134,27 +94,6 @@ float metallum_spatial_scene_visibility(float4 uiValue, float3 expectedBackdrop)
   return expectedY > 1e-7
     ? clamp(finalY / expectedY, 0.0, 1.0)
     : 1.0;
-}
-
-float metallum_peak_metric(float3 color) {
-  return max(color.r, max(color.g, color.b));
-}
-
-float3 metallum_map_to_headroom(float3 color, float headroom) {
-  color = metallum_finite_nonnegative(color);
-  headroom = metallum_safe_headroom(headroom);
-  if (headroom <= 1.0001) {
-    return min(color, 1.0);
-  }
-
-  float peak = metallum_peak_metric(color);
-  float knee = 1.0 + 0.65 * (headroom - 1.0);
-  if (peak > knee) {
-    float span = max(headroom - knee, 1e-5);
-    float mappedPeak = knee + span * (1.0 - exp(-(peak - knee) / span));
-    color *= mappedPeak / max(peak, 1e-6);
-  }
-  return color;
 }
 
 float metallum_diagnostic_level(float x) {
@@ -827,6 +766,18 @@ float3 metallum_spatial_composite_linear(
   return metallum_sanitize_output(uiLinear + visibleDelta, currentHeadroom);
 }
 
+float3 metallum_sample_world_for_ui(
+  texture2d<float> world,
+  uint2 coordinate,
+  uint2 uiSize
+) {
+  if (all(uint2(world.get_width(), world.get_height()) == uiSize)) {
+    return world.read(coordinate).rgb;
+  }
+  constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+  return world.sample(linearSampler, (float2(coordinate) + 0.5) / float2(uiSize)).rgb;
+}
+
 fragment float4 metallum_spatial_present_fs(
   PresentVertexOut in [[stage_in]],
   texture2d<float> uiFrame [[texture(0)]],
@@ -841,7 +792,7 @@ fragment float4 metallum_spatial_present_fs(
   }
   float4 uiValue = uiFrame.read(coordinate);
   float3 spatialHdr = metallum_finite_nonnegative(
-    spatialHdrFrame.read(coordinate).rgb
+    metallum_sample_world_for_ui(spatialHdrFrame, coordinate, textureSize)
   );
   return float4(
     metallum_spatial_composite_linear(
@@ -925,7 +876,8 @@ fragment MenuBlurOutput metallum_menu_blur_resolve_fs(
     metallum_srgb_to_linear(encoded, true),
     uniforms.currentHeadroom
   );
-  float3 seedEncoded = floor(clamp(encoded, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+  float3 seedEncoded = metallum_encode_sdr(linear, 2u);
+  seedEncoded = floor(seedEncoded * 255.0 + 0.5) / 255.0;
   MenuBlurOutput out;
   out.hdr = float4(linear, 1.0);
   out.uiSeed = float4(seedEncoded, 0.0);
@@ -947,7 +899,7 @@ fragment float4 metallum_spatial_screenshot_fs(
   float4 uiValue = uiFrame.read(coordinate);
   float3 uiEncoded = clamp(uiValue.rgb, 0.0, 1.0);
 
-  float3 spatialHdr = metallum_finite_nonnegative(spatialHdrFrame.read(coordinate).rgb);
+  float3 spatialHdr = metallum_finite_nonnegative(metallum_sample_world_for_ui(spatialHdrFrame, coordinate, textureSize));
   float3 seedEncoded = metallum_encode_sdr(spatialHdr, 2u);
   seedEncoded = floor(clamp(seedEncoded, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
   float visibility = metallum_spatial_scene_visibility(uiValue, seedEncoded);
@@ -965,8 +917,7 @@ fragment float4 metallum_spatial_screenshot_fs(
     visibleDelta,
     uniforms.currentHeadroom
   );
-  float3 finalLinear = clamp(uiLinear + visibleDelta, 0.0, 1.0);
-  return float4(metallum_linear_to_srgb(finalLinear), 1.0);
+  return float4(metallum_encode_sdr(uiLinear + visibleDelta, 2u), 1.0);
 }
 
 struct DebugPostPassUniforms {
@@ -1044,4 +995,396 @@ fragment float4 metallum_debug_postpass_fs(
     }
 
     return float4(color, 1.0f);
+}
+
+// Stage 3A ColorGrading definitions & helpers are shared via MetallumColorGradingCommon.metalh
+
+fragment float4 metallum_sdr_graded_present_fs(
+  PresentVertexOut in [[stage_in]],
+  texture2d<float> finalFrame [[texture(0)]],
+  texture2d<float> uiFrame [[texture(1)]],
+  texture3d<float> lutTexture [[texture(8)]],
+  sampler smp [[sampler(0)]],
+  sampler lutSampler [[sampler(2)]],
+  constant PresentUniforms& uniforms [[buffer(0)]],
+  constant ColorGradingUniforms& grading [[buffer(2)]],
+  constant ColorGradingAutoExposureState& autoExposure [[buffer(3)]]
+) {
+  if (uniforms.diagnosticPattern != 0u) {
+    float level = min(metallum_diagnostic_level(in.uv.x), 1.0);
+    float grid = step(0.012, fract(in.uv.x * 11.0));
+    return float4(metallum_linear_to_srgb(float3(level * grid)), 1.0);
+  }
+  float3 rawRgb = uniforms.uiAvailable != 0u
+    ? clamp(uiFrame.sample(smp, in.uv).rgb, 0.0, 1.0)
+    : finalFrame.sample(smp, in.uv).rgb;
+  uint encoding = uniforms.uiAvailable != 0u ? 0u : uniforms.sourceEncoding;
+  float3 linear = metallum_decode(rawRgb, encoding);
+  float3 gradedLinear = metallum_grade_linear_world(
+    linear, in.uv, 1.0, grading, autoExposure, lutTexture, lutSampler
+  );
+  return float4(metallum_linear_to_srgb(gradedLinear), 1.0);
+}
+
+static inline float3 metallum_actual_hdr_world_raw(
+  float2 uv,
+  texture2d<float> sceneFrame,
+  texture2d<float> bloomFrame,
+  sampler smp,
+  sampler auxiliarySmp,
+  constant PresentUniforms& uniforms,
+  constant ActualHdrExposureState& exposureState
+) {
+  float exposureCandidate = exposureState.valid != 0u ? exposureState.exposure : 1.0;
+  float exposure = isfinite(exposureCandidate) ? clamp(exposureCandidate, 0.25, 1.0) : 1.0;
+  float3 sceneRadiance = metallum_finite_nonnegative(sceneFrame.sample(smp, uv).rgb);
+  float3 bloomRadiance = metallum_finite_nonnegative(bloomFrame.sample(auxiliarySmp, uv).rgb);
+  float availableBloomRange = clamp(uniforms.currentHeadroom - 1.0, 0.0, 2.0);
+  float headroomActivation = smoothstep(1.0, 1.15, uniforms.currentHeadroom);
+  float bloomScale = clamp(uniforms.bloomStrength, 0.0, 1.0) * headroomActivation * availableBloomRange;
+  float3 bloomContribution = bloomRadiance * bloomScale;
+  float maximumBloomPeak = 0.15 * availableBloomRange;
+  float bloomPeak = metallum_peak_metric(bloomContribution);
+  if (bloomPeak > maximumBloomPeak && maximumBloomPeak > 0.0) {
+    bloomContribution *= maximumBloomPeak / bloomPeak;
+  }
+  return sceneRadiance * exposure + bloomContribution;
+}
+
+static inline float3 metallum_reconstruct_world_raw(
+  float2 uv,
+  texture2d<float> sceneFrame,
+  texture2d<float> emissionFrame,
+  texture2d<float> bloomFrame,
+  texture2d<float> semanticFrame,
+  depth2d<float> sceneDepthFrame,
+  sampler smp,
+  sampler auxiliarySmp,
+  constant PresentUniforms& uniforms,
+  constant HdrAdaptiveState& adaptive
+) {
+  float headroomActivation = smoothstep(1.0, 1.15, uniforms.currentHeadroom);
+  float strength = uniforms.hdrStrength * headroomActivation;
+  float3 sceneLinear = metallum_decode(sceneFrame.sample(smp, uv).rgb, uniforms.sourceEncoding);
+  float4 emissionSample = max(emissionFrame.sample(auxiliarySmp, uv), 0.0);
+  float3 bloom = max(bloomFrame.sample(auxiliarySmp, uv).rgb, 0.0);
+  float availableBloomRange = min(max(uniforms.currentHeadroom - 1.0, 0.0), 2.0);
+  float bloomScale = uniforms.bloomStrength * strength * availableBloomRange;
+  float3 bloomContribution = bloom * bloomScale;
+  float maximumBloomPeak = 0.15 * availableBloomRange;
+  float bloomPeak = metallum_peak_metric(bloomContribution);
+  if (bloomPeak > maximumBloomPeak && maximumBloomPeak > 0.0) {
+    bloomContribution *= maximumBloomPeak / bloomPeak;
+  }
+
+  float semanticStrength = 0.0;
+  float semanticExact = 0.0;
+  if (uniforms.semanticAvailable != 0u) {
+    float2 boundedUv = clamp(uv, float2(0.0), float2(0.999999));
+    uint2 semanticSize = uint2(semanticFrame.get_width(), semanticFrame.get_height());
+    uint2 semanticMaximum = max(semanticSize, uint2(1u)) - 1u;
+    uint2 semanticCoordinate = min(uint2(boundedUv * float2(semanticSize)), semanticMaximum);
+    uint4 semanticBytes = uint4(round(clamp(semanticFrame.read(semanticCoordinate), 0.0, 1.0) * 255.0));
+    uint code = semanticBytes.x;
+    uint strengthCode = code & 127u;
+    if (strengthCode != 0u) {
+      uint markerPackedDepth = semanticBytes.y | (semanticBytes.z << 8u) | (semanticBytes.w << 16u);
+      uint2 depthSize = uint2(sceneDepthFrame.get_width(), sceneDepthFrame.get_height());
+      uint2 depthMaximum = max(depthSize, uint2(1u)) - 1u;
+      uint2 depthCoordinate = min(uint2(boundedUv * float2(depthSize)), depthMaximum);
+      uint scenePackedDepth = uint(round(clamp(sceneDepthFrame.read(depthCoordinate), 0.0, 1.0) * 16777215.0));
+      if (markerPackedDepth + 2u >= scenePackedDepth) {
+        semanticStrength = float(strengthCode) / 127.0;
+        semanticExact = (code & 128u) != 0u ? 1.0 : 0.0;
+      }
+    }
+  }
+
+  float sceneY = metallum_luminance(sceneLinear);
+  float scenePeak = metallum_peak_metric(sceneLinear);
+  float chromaticHighlightGate = smoothstep(0.18, 0.45, sceneY);
+  float sceneSignal = max(sceneY, scenePeak * chromaticHighlightGate);
+  float localY = emissionSample.a;
+  float isolationDetail = max(sceneY - localY, 0.0);
+  float localIsolation = smoothstep(0.06, 0.42, isolationDetail);
+  float adaptiveBreakpoint = clamp(adaptive.breakpoint, 0.34, 0.70);
+  float isolatedBreakpoint = max(0.34, adaptiveBreakpoint - 0.15);
+  float expansionStart = mix(adaptiveBreakpoint, isolatedBreakpoint, localIsolation);
+  float expansionX = clamp((min(sceneSignal, 1.0) - expansionStart) / max(1.0 - expansionStart, 1.0e-5), 0.0, 1.0);
+  float expansionCurve = expansionX * expansionX * (3.0 - 2.0 * expansionX);
+  float adaptivePeak = clamp(adaptive.inferredPeak, 1.0, min(uniforms.currentHeadroom, 3.0));
+  float adaptiveActivation = smoothstep(1.0, 1.02, adaptivePeak);
+  float reconstructedPeak = scenePeak + max(adaptivePeak - scenePeak, 0.0) * expansionCurve * strength * adaptiveActivation;
+  float3 inferredScene = sceneLinear * (reconstructedPeak / max(scenePeak, 1.0e-6));
+
+  float availableSemanticRange = max(min(uniforms.currentHeadroom, 4.0) - 1.0, 0.0);
+  float semanticFraction = semanticStrength * mix(0.55, 0.78, semanticExact);
+  float semanticDetail = smoothstep(0.12, 0.90, scenePeak);
+  float semanticScale = 1.0 + availableSemanticRange * semanticFraction * semanticDetail * strength;
+  float3 semanticScene = sceneLinear * semanticScale;
+  float semanticAuthority = smoothstep(0.0, 0.20, semanticStrength);
+  float3 selectedScene = mix(inferredScene, semanticScene, semanticAuthority);
+  return selectedScene + bloomContribution;
+}
+
+fragment float4 metallum_actual_spatial_graded_world_fs(
+  PresentVertexOut in [[stage_in]],
+  texture2d<float> sceneFrame [[texture(0)]],
+  texture2d<float> bloomFrame [[texture(1)]],
+  texture3d<float> lutTexture [[texture(8)]],
+  sampler smp [[sampler(0)]],
+  sampler auxiliarySmp [[sampler(1)]],
+  sampler lutSampler [[sampler(2)]],
+  constant PresentUniforms& uniforms [[buffer(0)]],
+  constant ActualHdrExposureState& exposureState [[buffer(1)]],
+  constant ColorGradingUniforms& grading [[buffer(2)]],
+  constant ColorGradingAutoExposureState& autoExposure [[buffer(3)]]
+) {
+  float3 raw = metallum_actual_hdr_world_raw(
+    in.uv, sceneFrame, bloomFrame, smp, auxiliarySmp, uniforms, exposureState
+  );
+  float3 graded = metallum_grade_linear_world(
+    raw, in.uv, uniforms.currentHeadroom, grading, autoExposure, lutTexture, lutSampler
+  );
+  return float4(graded, 1.0);
+}
+
+fragment NativeWorldUiOutput metallum_actual_native_graded_world_ui_fs(
+  PresentVertexOut in [[stage_in]],
+  texture2d<float> sceneFrame [[texture(0)]],
+  texture2d<float> bloomFrame [[texture(1)]],
+  texture3d<float> lutTexture [[texture(8)]],
+  sampler smp [[sampler(0)]],
+  sampler auxiliarySmp [[sampler(1)]],
+  sampler lutSampler [[sampler(2)]],
+  constant PresentUniforms& uniforms [[buffer(0)]],
+  constant ActualHdrExposureState& exposureState [[buffer(1)]],
+  constant ColorGradingUniforms& grading [[buffer(2)]],
+  constant ColorGradingAutoExposureState& autoExposure [[buffer(3)]]
+) {
+  float3 raw = metallum_actual_hdr_world_raw(
+    in.uv, sceneFrame, bloomFrame, smp, auxiliarySmp, uniforms, exposureState
+  );
+  // The common identity profile still uses the actual exposure, bloom,
+  // headroom compression and attachment clamp of the graded pipeline.
+  const bool identity = grading.tonemapOperator == 0u && grading.autoExposureEnabled == 0u
+      && grading.exposureEv == 0.0f && grading.contrast == 1.0f && grading.saturation == 1.0f
+      && grading.vibrance == 0.0f && grading.whiteBalanceTemp == 0.0f && grading.whiteBalanceTint == 0.0f
+      && grading.vignetteStrength == 0.0f && grading.lutDomainMin.w == 0.0f;
+  float3 sceneHdr = identity
+      ? metallum_sanitize_output(metallum_map_to_headroom(raw, uniforms.currentHeadroom), uniforms.currentHeadroom)
+      : metallum_grade_linear_world(
+          raw, in.uv, uniforms.currentHeadroom, grading, autoExposure, lutTexture, lutSampler);
+  float3 seedEncoded = metallum_encode_sdr(sceneHdr, 2u);
+  seedEncoded = floor(clamp(seedEncoded, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+  NativeWorldUiOutput out;
+  out.hdr = float4(sceneHdr, 1.0);
+  out.uiSeed = float4(seedEncoded, 0.0);
+  return out;
+}
+
+fragment float4 metallum_actual_graded_present_fs(
+  PresentVertexOut in [[stage_in]],
+  texture2d<float> finalFrame [[texture(0)]],
+  texture2d<float> sceneFrame [[texture(1)]],
+  texture2d<float> bloomFrame [[texture(2)]],
+  texture2d<float> uiMaskFrame [[texture(3)]],
+  texture2d<float> uiFrame [[texture(4)]],
+  texture3d<float> lutTexture [[texture(8)]],
+  sampler smp [[sampler(0)]],
+  sampler auxiliarySmp [[sampler(1)]],
+  sampler lutSampler [[sampler(2)]],
+  constant PresentUniforms& uniforms [[buffer(0)]],
+  constant ActualHdrExposureState& exposureState [[buffer(1)]],
+  constant ColorGradingUniforms& grading [[buffer(2)]],
+  constant ColorGradingAutoExposureState& autoExposure [[buffer(3)]]
+) {
+  if (uniforms.diagnosticPattern != 0u) {
+    float level = metallum_diagnostic_level(in.uv.x);
+    float grid = step(0.012, fract(in.uv.x * 11.0));
+    return float4(float3(level * grid), 1.0);
+  }
+  float3 sceneRadiance = metallum_finite_nonnegative(sceneFrame.sample(smp, in.uv).rgb);
+  float3 raw = metallum_actual_hdr_world_raw(
+    in.uv, sceneFrame, bloomFrame, smp, auxiliarySmp, uniforms, exposureState
+  );
+  float3 mappedScene = metallum_grade_linear_world(
+    raw, in.uv, uniforms.currentHeadroom, grading, autoExposure, lutTexture, lutSampler
+  );
+  if (uniforms.uiAvailable == 0u) {
+    return float4(mappedScene, 1.0);
+  }
+  float3 uiLinear = metallum_srgb_to_linear(clamp(uiFrame.sample(auxiliarySmp, in.uv).rgb, 0.0, 1.0), false);
+  float3 mappedSeed = metallum_map_to_headroom(sceneRadiance, uniforms.currentHeadroom);
+  float2 uiControl = clamp(uiMaskFrame.sample(auxiliarySmp, in.uv).rg, 0.0, 1.0);
+  float visibility = (1.0 - uiControl.r) * (1.0 - uiControl.g);
+  float3 visibleDelta = visibility * (mappedScene - mappedSeed);
+  visibleDelta *= metallum_visible_delta_scale(uiLinear, visibleDelta, uniforms.currentHeadroom);
+  return float4(metallum_sanitize_output(uiLinear + visibleDelta, uniforms.currentHeadroom), 1.0);
+}
+
+fragment float4 metallum_spatial_graded_world_fs(
+  PresentVertexOut in [[stage_in]],
+  texture2d<float> sceneFrame [[texture(0)]],
+  texture2d<float> emissionFrame [[texture(1)]],
+  texture2d<float> bloomFrame [[texture(2)]],
+  texture2d<float> semanticFrame [[texture(3)]],
+  depth2d<float> sceneDepthFrame [[texture(4)]],
+  texture3d<float> lutTexture [[texture(8)]],
+  sampler smp [[sampler(0)]],
+  sampler auxiliarySmp [[sampler(1)]],
+  sampler lutSampler [[sampler(2)]],
+  constant PresentUniforms& uniforms [[buffer(0)]],
+  constant HdrAdaptiveState& adaptive [[buffer(1)]],
+  constant ColorGradingUniforms& grading [[buffer(2)]],
+  constant ColorGradingAutoExposureState& autoExposure [[buffer(3)]]
+) {
+  float3 raw = metallum_reconstruct_world_raw(
+    in.uv, sceneFrame, emissionFrame, bloomFrame, semanticFrame, sceneDepthFrame,
+    smp, auxiliarySmp, uniforms, adaptive
+  );
+  float3 graded = metallum_grade_linear_world(
+    raw, in.uv, uniforms.currentHeadroom, grading, autoExposure, lutTexture, lutSampler
+  );
+  return float4(graded, 1.0);
+}
+
+fragment NativeWorldUiOutput metallum_native_graded_world_ui_fs(
+  PresentVertexOut in [[stage_in]],
+  texture2d<float> sceneFrame [[texture(0)]],
+  texture2d<float> emissionFrame [[texture(1)]],
+  texture2d<float> bloomFrame [[texture(2)]],
+  texture2d<float> semanticFrame [[texture(3)]],
+  depth2d<float> sceneDepthFrame [[texture(4)]],
+  texture3d<float> lutTexture [[texture(8)]],
+  sampler smp [[sampler(0)]],
+  sampler auxiliarySmp [[sampler(1)]],
+  sampler lutSampler [[sampler(2)]],
+  constant PresentUniforms& uniforms [[buffer(0)]],
+  constant HdrAdaptiveState& adaptive [[buffer(1)]],
+  constant ColorGradingUniforms& grading [[buffer(2)]],
+  constant ColorGradingAutoExposureState& autoExposure [[buffer(3)]]
+) {
+  float3 raw = metallum_reconstruct_world_raw(
+    in.uv, sceneFrame, emissionFrame, bloomFrame, semanticFrame, sceneDepthFrame,
+    smp, auxiliarySmp, uniforms, adaptive
+  );
+  float3 sceneHdr = metallum_grade_linear_world(
+    raw, in.uv, uniforms.currentHeadroom, grading, autoExposure, lutTexture, lutSampler
+  );
+  float3 seedEncoded = metallum_encode_sdr(sceneHdr, 2u);
+  seedEncoded = floor(clamp(seedEncoded, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+  NativeWorldUiOutput out;
+  out.hdr = float4(sceneHdr, 1.0);
+  out.uiSeed = float4(seedEncoded, 0.0);
+  return out;
+}
+
+fragment float4 metallum_graded_present_fs(
+  PresentVertexOut in [[stage_in]],
+  texture2d<float> finalFrame [[texture(0)]],
+  texture2d<float> sceneFrame [[texture(1)]],
+  texture2d<float> emissionFrame [[texture(2)]],
+  texture2d<float> bloomFrame [[texture(3)]],
+  texture2d<float> uiMaskFrame [[texture(4)]],
+  texture2d<float> uiFrame [[texture(5)]],
+  texture2d<float> semanticFrame [[texture(6)]],
+  depth2d<float> sceneDepthFrame [[texture(7)]],
+  texture3d<float> lutTexture [[texture(8)]],
+  sampler smp [[sampler(0)]],
+  sampler auxiliarySmp [[sampler(1)]],
+  sampler lutSampler [[sampler(2)]],
+  constant PresentUniforms& uniforms [[buffer(0)]],
+  constant HdrAdaptiveState& adaptive [[buffer(1)]],
+  constant ColorGradingUniforms& grading [[buffer(2)]],
+  constant ColorGradingAutoExposureState& autoExposure [[buffer(3)]]
+) {
+  if (uniforms.diagnosticPattern != 0u) {
+    float level = metallum_diagnostic_level(in.uv.x);
+    float grid = step(0.012, fract(in.uv.x * 11.0));
+    float3 value = float3(level * grid);
+    if (in.uv.y > 0.92) {
+      value = in.uv.x <= min(uniforms.currentHeadroom / 8.0, 1.0)
+        ? float3(0.0, min(uniforms.currentHeadroom, 8.0), 0.0)
+        : float3(0.0);
+    }
+    return float4(uniforms.mode == 0u ? metallum_linear_to_srgb(min(value, 1.0)) : value, 1.0);
+  }
+  float4 displayBase = uniforms.uiAvailable != 0u
+    ? uiFrame.sample(auxiliarySmp, in.uv)
+    : finalFrame.sample(smp, in.uv);
+  if (uniforms.mode == 0u) {
+    float3 rawRgb = uniforms.uiAvailable != 0u ? clamp(displayBase.rgb, 0.0, 1.0) : displayBase.rgb;
+    uint enc = uniforms.uiAvailable != 0u ? 0u : uniforms.sourceEncoding;
+    float3 graded = metallum_grade_linear_world(
+      metallum_decode(rawRgb, enc), in.uv, 1.0, grading, autoExposure, lutTexture, lutSampler
+    );
+    return float4(metallum_linear_to_srgb(graded), 1.0);
+  }
+  float3 linearColor = uniforms.uiAvailable != 0u
+    ? metallum_srgb_to_linear(clamp(displayBase.rgb, 0.0, 1.0), false)
+    : metallum_decode(displayBase.rgb, uniforms.sourceEncoding);
+  float3 mappedBaseColor = metallum_map_to_headroom(linearColor, uniforms.currentHeadroom);
+  if (uniforms.mode != 2u || uniforms.sceneAvailable == 0u || uniforms.currentHeadroom <= 1.001) {
+    float3 gradedBase = metallum_grade_linear_world(
+      linearColor, in.uv, uniforms.currentHeadroom, grading, autoExposure, lutTexture, lutSampler
+    );
+    return float4(gradedBase, 1.0);
+  }
+  float3 raw = metallum_reconstruct_world_raw(
+    in.uv, sceneFrame, emissionFrame, bloomFrame, semanticFrame, sceneDepthFrame,
+    smp, auxiliarySmp, uniforms, adaptive
+  );
+  float3 sceneHdr = metallum_grade_linear_world(
+    raw, in.uv, uniforms.currentHeadroom, grading, autoExposure, lutTexture, lutSampler
+  );
+  float3 sceneLinear = metallum_decode(sceneFrame.sample(smp, in.uv).rgb, uniforms.sourceEncoding);
+  float3 mappedSceneBase = metallum_map_to_headroom(sceneLinear, uniforms.currentHeadroom);
+  float2 uiControl = clamp(uiMaskFrame.sample(auxiliarySmp, in.uv).rg, 0.0, 1.0);
+  float sceneVisibility = (1.0 - uiControl.r) * (1.0 - uiControl.g);
+  float3 visibleDelta = sceneVisibility * (sceneHdr - mappedSceneBase);
+  visibleDelta *= metallum_visible_delta_scale(mappedBaseColor, visibleDelta, uniforms.currentHeadroom);
+  return float4(mappedBaseColor + visibleDelta, 1.0);
+}
+
+struct LiveWorldCaptureUniforms {
+  uint applyColorGrading;
+  uint sourceEncoding;
+  float currentHeadroom;
+  uint _pad;
+};
+
+fragment float4 metallum_live_world_preview_capture_fs(
+  PresentVertexOut in [[stage_in]],
+  texture2d<float> sourceFrame [[texture(0)]],
+  texture3d<float> lutTexture [[texture(8)]],
+  sampler linearSmp [[sampler(1)]],
+  sampler lutSampler [[sampler(2)]],
+  constant LiveWorldCaptureUniforms& capture [[buffer(0)]],
+  constant ColorGradingUniforms& grading [[buffer(2)]],
+  constant ColorGradingAutoExposureState& autoExposure [[buffer(3)]]
+) {
+  float srcW = max(float(sourceFrame.get_width()), 1.0);
+  float srcH = max(float(sourceFrame.get_height()), 1.0);
+  float srcAspect = srcW / srcH;
+  constexpr float dstAspect = 16.0 / 9.0;
+  float2 cropScale = srcAspect > dstAspect
+    ? float2(dstAspect / srcAspect, 1.0)
+    : float2(1.0, srcAspect / dstAspect);
+  float2 sampleUv = clamp(float2(0.5) + (in.uv - float2(0.5)) * cropScale, 0.0, 1.0);
+  float3 sampled = metallum_finite_or_zero(sourceFrame.sample(linearSmp, sampleUv).rgb);
+  if (capture.applyColorGrading == 0u) {
+    return float4(clamp(sampled, 0.0, 1.0), 1.0);
+  }
+  float3 linear = metallum_decode(sampled, capture.sourceEncoding);
+  float3 graded = metallum_grade_linear_world(
+    linear,
+    sampleUv,
+    max(capture.currentHeadroom, 1.0),
+    grading,
+    autoExposure,
+    lutTexture,
+    lutSampler
+  );
+  return float4(metallum_linear_to_srgb(min(graded, 1.0)), 1.0);
 }

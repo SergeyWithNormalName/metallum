@@ -43,6 +43,8 @@ private let clusterCap = 256
 private let tileSize = 64
 private let depthSlices = 6
 private let clusterMaskBatchFlag: UInt32 = 1 << 1
+private let adaptiveLocalShadowsBatchFlag: UInt32 = 1 << 2
+private let denseStaticReceiverBatchFlag: UInt32 = 1 << 3
 private let maximumLightCandidates: UInt32 = 4_096
 private let membershipWordsPerCluster = 128
 
@@ -203,10 +205,11 @@ private func framePacket(
     lightCount: UInt32,
     hdr: Bool,
     preset: UInt32 = 1,
-    projectionOverride: simd_float4x4? = nil
+    projectionOverride: simd_float4x4? = nil,
+    view: simd_float4x4 = matrix_identity_float4x4
 ) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 848)
-    writeUInt32(3, at: 0, into: &bytes)
+    writeUInt32(4, at: 0, into: &bytes)
     writeUInt32(848, at: 4, into: &bytes)
     writeUInt32(1, at: 8, into: &bytes)
     writeUInt32(2, at: 12, into: &bytes)
@@ -248,10 +251,9 @@ private func framePacket(
     writeUInt32(6, at: 268, into: &bytes)
     writeUInt64(UInt64(headerBytes) + UInt64(lightCount) * UInt64(lightBytes), at: 272, into: &bytes)
     for index in 0..<6 { writeDouble(0, at: 280 + index * 8, into: &bytes) }
-    let identity = matrix_identity_float4x4
     let projection = projectionOverride
         ?? perspective(near: 0.1, far: 100, aspect: Float(width) / Float(height))
-    for offset in [328, 456, 584, 712] { writeMatrix(identity, at: offset, into: &bytes) }
+    for offset in [328, 456, 584, 712] { writeMatrix(view, at: offset, into: &bytes) }
     for offset in [392, 520, 648, 776] { writeMatrix(projection, at: offset, into: &bytes) }
     return bytes
 }
@@ -903,7 +905,8 @@ private func runGpu(
     hdr: Bool,
     preset: UInt32 = 1,
     batchFlags: UInt32 = 1,
-    projectionOverride: simd_float4x4? = nil
+    projectionOverride: simd_float4x4? = nil,
+    view: simd_float4x4 = matrix_identity_float4x4
 ) throws -> GpuResult {
     try setFrame(api, framePacket(
         generation: generation,
@@ -914,7 +917,8 @@ private func runGpu(
         lightCount: UInt32(lights.count),
         hdr: hdr,
         preset: preset,
-        projectionOverride: projectionOverride
+        projectionOverride: projectionOverride,
+        view: view
     ))
     let packet = batchPacket(
         generation: generation,
@@ -931,8 +935,9 @@ private func runGpu(
 
     var nativeBuffers: [MTLBuffer] = []
     var readbacks: [MTLBuffer] = []
-    for kind in 0...5 {
-        let source = try borrowedBuffer(api, context: context, kind: Int32(kind))
+    let bufferKinds: [Int32] = [0, 1, 2, 3, 4, 5, 7]
+    for kind in bufferKinds {
+        let source = try borrowedBuffer(api, context: context, kind: kind)
         guard let readback = source.device.makeBuffer(length: source.length, options: .storageModeShared) else {
             throw ValidationFailure.message("Could not allocate buffer-kind \(kind) readback")
         }
@@ -963,7 +968,7 @@ private func runGpu(
         commandBuffer.status == .completed,
         "Clustered-lighting GPU work failed: \(commandBuffer.error?.localizedDescription ?? "unknown")"
     )
-    for (kind, readback) in readbacks.enumerated() {
+    for (kind, readback) in zip(bufferKinds, readbacks) {
         let bytes = readback.contents().bindMemory(to: UInt8.self, capacity: readback.length)
         try require(
             ((readback.length - guardBytes)..<readback.length).allSatisfy { bytes[$0] == 0xa5 },
@@ -1013,6 +1018,18 @@ private func runGpu(
     let lightByteCount = Int(api.contextBufferBytes(context, 0))
     let lightPointer = readbacks[0].contents().bindMemory(to: UInt8.self, capacity: lightByteCount)
     let gpuLights = Array(UnsafeBufferPointer(start: lightPointer, count: lightByteCount))
+    let worldPositionStride = MemoryLayout<SIMD4<Float>>.stride
+    let worldPositionCount = Int(api.contextBufferBytes(context, 7)) / worldPositionStride
+    try require(worldPositionCount * lightBytes == lightByteCount,
+                "World-light position capacity differs from the view-space light capacity")
+    let worldPositions = readbacks[6].contents().bindMemory(
+        to: SIMD4<Float>.self, capacity: worldPositionCount
+    )
+    for index in 0..<min(lights.count, worldPositionCount) {
+        let light = lights[index]
+        try require(worldPositions[index] == SIMD4(light.position, light.radius),
+                    "World-light position/radius differs from the upload at index \(index)")
+    }
     let paramsPointer = readbacks[3].contents().bindMemory(to: UInt8.self, capacity: paramsBytes)
     let params = Array(UnsafeBufferPointer(start: paramsPointer, count: paramsBytes))
     var stats = [UInt8](repeating: 0, count: 128)
@@ -1160,7 +1177,7 @@ private func loadApi(_ library: UnsafeMutableRawPointer) throws -> NativeApi {
         abiVersion: symbol("metallum_lighting_batch_abi_version_v1", as: NativeAbiVersion.self),
         layout: symbol("metallum_lighting_layout_v1", as: NativeLayout.self),
         initialize: symbol("metallum_init_pipelines", as: NativeInit.self),
-        setFrame: symbol("metallum_set_frame_state_v3", as: NativeSetFrame.self),
+        setFrame: symbol("metallum_set_frame_state_v4", as: NativeSetFrame.self),
         createContext: symbol("metallum_lighting_create_context_v1", as: NativeCreateContext.self),
         releaseContext: symbol("metallum_lighting_release_context_v1", as: NativeReleaseContext.self),
         uploadAndBuild: symbol("metallum_lighting_upload_and_build_v1", as: NativeUploadAndBuild.self),
@@ -1762,6 +1779,25 @@ private enum LightClusterValidationMain {
                         "Rejected packets damaged the command buffer")
 
             var submit: UInt64 = 1
+
+            let rotatedView = simd_float4x4(columns: (
+                SIMD4(0, 1, 0, 0), SIMD4(-1, 0, 0, 0),
+                SIMD4(0, 0, 1, 0), SIMD4(0, 0, 0, 1)
+            ))
+            let rotatedLight = Light(
+                position: SIMD3(2, 3, -8), radius: 5, color: SIMD3(repeating: 1),
+                intensity: 1, stableId: 1, flags: 0
+            )
+            let rotatedGpu = try runGpu(
+                api: api, context: context, queue: queue, generation: generation,
+                frameId: submit + 1, submitIndex: submit, width: width, height: height,
+                lights: [rotatedLight], hdr: false, view: rotatedView
+            )
+            try require(
+                [0, 4, 8, 12].map { readFloat(rotatedGpu.lights, at: $0) } == [-3, 2, -8, 5],
+                "View-space light did not rotate independently of its world-space position"
+            )
+            submit += 1
 
             // A diagonal corner miss remains inside both individual radius-expanded
             // planes, but it cannot intersect their shared wedge. Exercise the actual
@@ -2536,6 +2572,48 @@ private enum LightClusterValidationMain {
                 )
                 try requireMatches(maskGpu, maskCpu, context: "legacy flag compact output")
                 try requireMaskMatches(maskGpu, maskCpu, context: "legacy flag scratch oracle")
+
+                let taggedLights = [
+                    Light(position: SIMD3(-0.5, 0, -8), radius: 2, color: SIMD3(repeating: 1),
+                          intensity: 1, stableId: 50, flags: 1 | (1 << 2) | (1 << 3)),
+                    Light(position: SIMD3(0.5, 0, -8), radius: 2, color: SIMD3(repeating: 1),
+                          intensity: 1, stableId: 51, flags: 2),
+                    Light(position: SIMD3(0, 0.5, -8), radius: 2, color: SIMD3(repeating: 1),
+                          intensity: 1, stableId: 52, flags: 1)
+                ]
+                submit += 1
+                let taggedGpu = try runGpu(
+                    api: api, context: maskContext, queue: queue,
+                    generation: maskGeneration, frameId: 49, submitIndex: submit,
+                    width: width, height: height, lights: taggedLights, hdr: false,
+                    batchFlags: 1 | adaptiveLocalShadowsBatchFlag
+                )
+                try requireMatches(taggedGpu, reference(
+                    lights: taggedLights, width: width, height: height,
+                    indexCapacity: Int(fullIndexCapacity)
+                ), context: "adaptive shadows compact output")
+                try require(readUInt32(taggedGpu.params, at: 216) == (1 | adaptiveLocalShadowsBatchFlag),
+                            "Adaptive shadows frame flag did not reach the receiver")
+                let preparedBlockFlag: UInt32 = 1 << 4
+                try require(readUInt32(taggedGpu.lights, at: 44) == (3 | (1 << 3) | preparedBlockFlag)
+                            && readUInt32(taggedGpu.lights, at: lightBytes + 44) == 1
+                            && readUInt32(taggedGpu.lights, at: 2 * lightBytes + 44) == (1 | preparedBlockFlag),
+                            "Cluster preparation did not preserve the block source kind independently of shadow flags")
+
+                submit += 1
+                let denseTaggedGpu = try runGpu(
+                    api: api, context: maskContext, queue: queue,
+                    generation: maskGeneration, frameId: 50, submitIndex: submit,
+                    width: width, height: height, lights: taggedLights, hdr: false,
+                    batchFlags: 1 | adaptiveLocalShadowsBatchFlag | denseStaticReceiverBatchFlag
+                )
+                try require(readUInt32(denseTaggedGpu.params, at: 216)
+                            == (1 | adaptiveLocalShadowsBatchFlag | denseStaticReceiverBatchFlag),
+                            "Dense receiver frame flag did not reach the receiver")
+                try requireMatches(denseTaggedGpu, reference(
+                    lights: taggedLights, width: width, height: height,
+                    indexCapacity: Int(fullIndexCapacity)
+                ), context: "dense receiver flag preserves cluster output")
 
                 // Repeating the same compact build across SDR/HDR must preserve exact output
                 // and all cluster-work counters even when old Java still sends the flag.

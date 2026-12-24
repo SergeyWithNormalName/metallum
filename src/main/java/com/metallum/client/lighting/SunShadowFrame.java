@@ -116,6 +116,7 @@ public final class SunShadowFrame {
         Arrays.setAll(worldRelativeMatrices, ignored -> new Matrix4f());
 
         if (environment.sunShadowEligible()) {
+            float radiusFactor = receiverRadiusFactor(projection, stabilizer);
             float previousSplit = nearPlane;
             for (int cascade = 0; cascade < budget.cascadeCount(); cascade++) {
                 float cascadeNearDepth = previousSplit;
@@ -133,7 +134,7 @@ public final class SunShadowFrame {
                 CascadePlan planned = planCascade(
                         splits[cascade],
                         budget,
-                        projection,
+                        radiusFactor,
                         camera,
                         toLightWorld,
                         stabilizer,
@@ -197,6 +198,20 @@ public final class SunShadowFrame {
             throw new IllegalArgumentException("Invalid cascade " + cascade);
         }
         return new Matrix4f(this.shadowFromView[cascade]);
+    }
+
+    /** Copy the selected (possibly rebased) cascade without allocating a matrix on the render thread. */
+    public void writeShadowFromWorldRelative(int cascade, java.nio.ByteBuffer destination, int offset) {
+        validateCascade(cascade);
+        // JOML's unsafe ByteBuffer overload assumes a native address. Keep
+        // heap-backed tests and Metal's mapped storage on the same checked path.
+        Objects.checkFromIndexSize(offset, 16 * Float.BYTES, destination.limit());
+        Matrix4f matrix = this.shadowFromWorldRelative[cascade];
+        for (int column = 0; column < 4; column++) {
+            for (int row = 0; row < 4; row++) {
+                destination.putFloat(offset + (column * 4 + row) * Float.BYTES, matrix.get(column, row));
+            }
+        }
     }
 
     /** Orthographic caster volume accepting camera-relative world coordinates. */
@@ -300,7 +315,7 @@ public final class SunShadowFrame {
      * frozen cascade's real 1.06 footprint.  The test is performed in each frozen cascade's
      * light-space coordinates, rather than with an arbitrary world-space distance.
      *
-     * <p>{@link #planCascade(float, SunShadowLayout.Budget, Matrix4f, Matrix4f,
+     * <p>{@link #planCascade(float, SunShadowLayout.Budget, float, Matrix4f,
      * Vector3f, SunShadowStabilizer, int)} fits the receiver frustum into a sphere of radius
      * {@code halfExtent / CASCADE_PADDING}; the remaining normalized map border is therefore
      * exactly {@code 1 - 1 / CASCADE_PADDING}.  A sphere contains every yaw/pitch variant of
@@ -331,7 +346,9 @@ public final class SunShadowFrame {
             return false;
         }
         for (int cascade = 0; cascade < frozen.cascadeCount(); cascade++) {
-            Vector3f translated = frozen.shadowFromWorldRelative[cascade].transformDirection(
+            // Include the frozen grid's sub-period offset in XY. Z uses the
+            // symmetric world-space guard above, independent of caster extrusion.
+            Vector3f translated = frozen.shadowFromWorldRelative[cascade].transformPosition(
                     new Vector3f((float) deltaX, (float) deltaY, (float) deltaZ)
             );
             float worldPadding = frozen.cascadeCacheWorldPadding(cascade);
@@ -435,36 +452,44 @@ public final class SunShadowFrame {
                 && Math.abs(left - right) <= Math.max(1.0e-5f, Math.abs(left) * 1.0e-5f);
     }
 
-    private static CascadePlan planCascade(
-            final float farDepth,
-            final SunShadowLayout.Budget budget,
-            final Matrix4f projection,
-            final Matrix4f viewToWorld,
-            final Vector3f toLightWorld,
-            final SunShadowStabilizer stabilizer,
-            final int cascade
-    ) {
+    private static float receiverRadiusFactor(final Matrix4f projection, final SunShadowStabilizer stabilizer) {
         float tangentX = Math.abs(1.0f / projection.m00());
         float tangentY = Math.abs(1.0f / projection.m11());
         if (!Float.isFinite(tangentX) || !Float.isFinite(tangentY)
                 || tangentX <= 0.0f || tangentY <= 0.0f) {
             throw new IllegalArgumentException("Invalid projection for cascade planning");
         }
-        // Celestial directions are constrained to the world XY plane. A fixed Z up axis keeps
-        // the light basis continuous through noon instead of switching the cascade roll by 90°.
-        Vector3f up = new Vector3f(0.0f, 0.0f, 1.0f);
+        return stabilizer == null
+                ? (float) Math.sqrt(1.0f + tangentX * tangentX + tangentY * tangentY)
+                : stabilizer.receiverRadiusFactor(tangentX, tangentY);
+    }
+
+    private static CascadePlan planCascade(
+            final float farDepth,
+            final SunShadowLayout.Budget budget,
+            final float radiusFactor,
+            final Matrix4f viewToWorld,
+            final Vector3f toLightWorld,
+            final SunShadowStabilizer stabilizer,
+            final int cascade
+    ) {
+        // Keep light basis continuous along XY orbits using +Z up; fall back smoothly when
+        // extreme sunPathRotation aligns the light vector near ±Z so lookAlong never degenerates.
+        Vector3f up = Math.abs(toLightWorld.z) < 0.99f
+                ? new Vector3f(0.0f, 0.0f, 1.0f)
+                : new Vector3f(0.0f, 1.0f, 0.0f);
+        // A fixed roll prevents long axis-aligned edges (fences, roofs)
+        // crossing a whole row of samples simultaneously as the sun moves.
         Matrix4f lightView = new Matrix4f().lookAlong(
                 new Vector3f(toLightWorld).negate(),
                 up
-        );
+        ).rotateLocalZ((float) (Math.PI / 8.0));
 
         // Enclose the receiver slice in a camera-centred sphere. Its world-space footprint is
         // independent of camera yaw/pitch, so looking around cannot move either the shadow
         // texel lattice or its receiver depth interval. Camera translation remains continuous
         // in camera-relative coordinates.
-        float halfExtent = farDepth * (float) Math.sqrt(
-                1.0f + tangentX * tangentX + tangentY * tangentY
-        ) * CASCADE_PADDING;
+        float halfExtent = farDepth * radiusFactor * CASCADE_PADDING;
         halfExtent = Math.max(halfExtent, 1.0f);
         float worldUnitsPerTexel = (2.0f * halfExtent) / budget.resolution();
         SunShadowStabilizer.LightSpaceCenter center = stabilizer == null

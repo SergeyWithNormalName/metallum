@@ -1,7 +1,9 @@
 package com.metallum.client.metal.render;
 
+import com.metallum.client.metalfx.MetalFxRenderSettings;
 import com.metallum.client.metal.render.bridge.MetalNativeBridge;
 import com.metallum.client.metal.render.mtl.MTLPixelFormat;
+import com.metallum.client.metalfx.MetalFxUpscaling;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
@@ -12,6 +14,29 @@ import java.util.Optional;
 /** Typed Java owner for the native coordinator handle introduced in stage 5. */
 final class NativeFrameInterpolationCoordinator implements FrameInterpolationCommitBoundary.TicketBridge, AutoCloseable {
     private static final long DEFAULT_DRAIN_TIMEOUT_NANOS = 1_000_000_000L;
+    // Keep these prepare-v2 flags in sync with ProductionSourceFlags in Swift.
+    private static final int SOURCE_FLAG_SPATIAL_HDR_PRECOMPOSED = 1 << 0;
+    private static final int SOURCE_FLAG_STEADY_THIRTY_FPS = 1 << 1;
+    private static final int SOURCE_FLAG_TARGET_FPS_LIMITED = 1 << 2;
+    private static final int SOURCE_FLAG_UNCAPPED_SAMPLE_PACING = 1 << 3;
+    private static final int SOURCE_PANEL_RATE_SHIFT = 8;
+    private static final int SOURCE_PANEL_RATE_MAXIMUM = 0xff;
+    private static final int SOURCE_TARGET_RATE_SHIFT = 16;
+    private static final int SOURCE_TARGET_RATE_MAXIMUM = 1_000;
+
+    // Values match the create-v3 native input-mode contract.
+    enum Inputs {
+        LINKED_TEMPORAL(0),
+        SPATIAL(1),
+        // 2 was a retired non-MetalFX path. Never reuse its ABI value.
+        DYNAMIC_TEMPORAL(3);
+
+        private final int nativeValue;
+
+        Inputs(int nativeValue) {
+            this.nativeValue = nativeValue;
+        }
+    }
 
     private final Arena scratchArena;
     private final MemorySegment outTicketScratch;
@@ -32,7 +57,7 @@ final class NativeFrameInterpolationCoordinator implements FrameInterpolationCom
             final int displayHeight,
             final MTLPixelFormat pixelFormat,
             final long rendererGeneration,
-            final boolean spatialInputs
+            final Inputs inputs
     ) {
         Objects.requireNonNull(pixelFormat, "pixelFormat");
         if (renderWidth <= 0 || renderHeight <= 0 || displayWidth <= 0 || displayHeight <= 0
@@ -48,7 +73,7 @@ final class NativeFrameInterpolationCoordinator implements FrameInterpolationCom
                 displayHeight,
                 pixelFormat.value,
                 rendererGeneration,
-                spatialInputs
+                inputs.nativeValue
         );
         return MetalNativeBridge.isNullHandle(context)
                 ? Optional.empty()
@@ -85,6 +110,21 @@ final class NativeFrameInterpolationCoordinator implements FrameInterpolationCom
             );
         }
         this.outTicketScratch.set(ValueLayout.JAVA_LONG, 0L, 0L);
+        int panelSourceRate = MetalFxUpscaling.manualFrameInterpolationPanelSourceRate();
+        int panelSourceFlags = panelSourceRate >= 35 && panelSourceRate <= SOURCE_PANEL_RATE_MAXIMUM
+                ? panelSourceRate << SOURCE_PANEL_RATE_SHIFT : 0;
+        boolean benchmarkOverride = MetalFxUpscaling.isBenchmarkScalerOverrideActive();
+        int activeSourceCap = MetalFxUpscaling.frameRateProfileSourceLimitHz();
+        int requestedTargetFps = !benchmarkOverride && MetalFxRenderSettings.isFpsLimitEnabled()
+                ? activeSourceCap > 0 ? 2 * activeSourceCap : MetalFxRenderSettings.getTargetFps()
+                : 0;
+        int targetFlags = benchmarkOverride ? 0
+                : requestedTargetFps > 0 && requestedTargetFps <= SOURCE_TARGET_RATE_MAXIMUM
+                ? SOURCE_FLAG_TARGET_FPS_LIMITED | requestedTargetFps << SOURCE_TARGET_RATE_SHIFT
+                : SOURCE_FLAG_UNCAPPED_SAMPLE_PACING;
+        int sourceFlags = (input.spatialHdrPrecomposed() ? SOURCE_FLAG_SPATIAL_HDR_PRECOMPOSED : 0)
+                | (MetalFxUpscaling.hasExplicitThirtyFpsSourceLimit() ? SOURCE_FLAG_STEADY_THIRTY_FPS : 0)
+                | panelSourceFlags | targetFlags;
         int rawStatus = MetalNativeBridge.metallum_frame_interpolation_prepare_v2(
                 this.context,
                 input.commandBuffer(),
@@ -95,7 +135,7 @@ final class NativeFrameInterpolationCoordinator implements FrameInterpolationCom
                 input.semanticTexture(),
                 input.uiTexture(),
                 input.globalFence(),
-                input.spatialHdrPrecomposed() ? 1 : 0,
+                sourceFlags,
                 input.outputMode(),
                 input.sourceEncoding(),
                 input.materialGenerationActive() ? 1 : 0,

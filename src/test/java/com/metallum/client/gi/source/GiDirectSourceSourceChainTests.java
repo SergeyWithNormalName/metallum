@@ -37,9 +37,30 @@ public final class GiDirectSourceSourceChainTests {
         liveContentRebasePreservesPendingOwnership();
         coherentEnvironmentBoundaryIsLiveOnlyAndFailClosedAtWorldStart();
         asynchronousAcceptedBatchIsRetiredExactlyOnce();
+        liveReplayDependsOnGeometryBeforeInjectionAndCurrentReceipt();
         sameCommandLiveHandoffIsExactAndFailClosed();
         cumulativeLiveMasksAreAcknowledgedPerCascadeAndRaceClosed();
         roundedDdaExcludesOnlyTheActualSourceEndpoint();
+    }
+
+    private static void liveReplayDependsOnGeometryBeforeInjectionAndCurrentReceipt() throws IOException {
+        String swift = Files.readString(Path.of("src/main/native/gi/GiDirectSource.swift"));
+        int apply = swift.indexOf("encoder.setComputePipelineState(geometryPipeline)");
+        int barrier = swift.indexOf("encoder.memoryBarrier(scope: [.textures, .buffers])", apply);
+        int inject = swift.indexOf("encoder.setComputePipelineState(injectPipeline)", apply);
+        require(apply >= 0 && barrier > apply && inject > barrier
+                        && swift.substring(barrier, inject).contains("for index in 0..<Int(header.dirtyBrickCount)"),
+                "final primary batch can only skip replay when its entire geometry is visible before injection");
+        String coordinator = Files.readString(Path.of(
+                "src/main/java/com/metallum/client/gi/source/GiDirectSourceCoordinator.java"));
+        int success = coordinator.indexOf("if (state == AcceptedBatchState.COMPLETED_CURRENT)");
+        int publish = coordinator.indexOf("this.acceptedBatch.publishTo(", success);
+        int record = coordinator.indexOf("this.geometryReplay.completeBatch(");
+        int retry = coordinator.indexOf("if (state == AcceptedBatchState.FAILED_CURRENT)", success);
+        require(success >= 0 && publish > success && record > publish && retry > record
+                        && coordinator.substring(record, retry).contains("this.acceptedBatch.geometryIndependentMask")
+                        && coordinator.indexOf("this.geometryReplay.completeBatch(", record + 1) < 0,
+                "live replay proofs must follow an exact successful G3 completion");
     }
 
     private static void roundedDdaExcludesOnlyTheActualSourceEndpoint() throws IOException {
@@ -62,7 +83,7 @@ public final class GiDirectSourceSourceChainTests {
         String coordinator = Files.readString(Path.of(
                 "src/main/java/com/metallum/client/gi/source/GiDirectSourceCoordinator.java"
         ));
-        String swift = Files.readString(Path.of("src/main/native/MetallumNative.swift"));
+        String swift = Files.readString(Path.of("src/main/native/gi/GiDirectSource.swift"));
         require(queue.contains("next.g2WorldGeneration() <= previous.g2WorldGeneration()")
                         && queue.contains("previous=\"")
                         && queue.contains("\", next=\"")
@@ -81,9 +102,9 @@ public final class GiDirectSourceSourceChainTests {
                         && coordinator.contains("production_root_regressed"),
                 "G3 production root does not separate monotonic reset from stale no-mutation");
         int resetStart = swift.indexOf(
-                "    func reset(world: UInt64, clipmap: UInt64, palette: UInt64,");
+                "    func reset(world: UInt64, clipmap: UInt64, palette: UInt64, content: UInt64, staticSources: UInt64,");
         int resetEnd = swift.indexOf(
-                "\n    private func copyCompactRows", resetStart);
+                "\n    func captureSliceOnce(", resetStart);
         require(resetStart >= 0 && resetEnd > resetStart,
                 "native G3 trusted reset body is missing");
         String reset = swift.substring(resetStart, resetEnd);
@@ -98,7 +119,7 @@ public final class GiDirectSourceSourceChainTests {
 
     private static void metadataOnlyRelabelIsWiredAndNonDestructive() throws IOException {
         String symbol = "metallum_gi_direct_source_relabel_v1";
-        String swift = Files.readString(Path.of("src/main/native/MetallumNative.swift"));
+        String swift = Files.readString(Path.of("src/main/native/gi/GiDirectSource.swift"));
         String bridge = Files.readString(Path.of(
                 "src/main/java/com/metallum/client/metal/render/bridge/MetalNativeBridge.java"
         ));
@@ -215,7 +236,7 @@ public final class GiDirectSourceSourceChainTests {
         String coordinator = Files.readString(Path.of(
                 "src/main/java/com/metallum/client/gi/source/GiDirectSourceCoordinator.java"
         ));
-        String swift = Files.readString(Path.of("src/main/native/MetallumNative.swift"));
+        String swift = Files.readString(Path.of("src/main/native/gi/GiDirectSource.swift"));
 
         require(queue.contains("entry.inFlight = true;")
                         && queue.contains("validateInFlight(brickIds, count);")
@@ -258,6 +279,11 @@ public final class GiDirectSourceSourceChainTests {
                         && !retire.contains("awaitReady(")
                         && !retire.contains("Arena.allocate"),
                 "G3 accepted retirement is not allocation-free retry-or-terminal");
+        String failure = retire.substring(retire.indexOf("AcceptedBatchState.FAILED_CURRENT"));
+        require(failure.contains("Arrays.fill(this.submittedGeometryStamps, GiDirectSourceLayout.BRICKS_PER_CASCADE,")
+                        && failure.contains("GiDirectSourceLayout.TOTAL_BRICKS, 0L)")
+                        && swift.contains("fineTopologyWorldGeneration = 0"),
+                "Failed live writes must invalidate C1/C2 before native fine topology is cleared");
 
         int encodeStart = swift.indexOf("    func encodeDirty(");
         int completionStart = swift.indexOf(
@@ -352,7 +378,7 @@ public final class GiDirectSourceSourceChainTests {
         String live = Files.readString(Path.of(
                 "src/main/java/com/metallum/client/gi/live/GiLiveCoordinator.java"
         ));
-        String swift = Files.readString(Path.of("src/main/native/MetallumNative.swift"));
+        String swift = Files.readString(Path.of("src/main/native/gi/GiDirectSource.swift"));
 
         int acceptedStart = coordinator.indexOf("static final class AcceptedBatch");
         int acceptedEnd = coordinator.indexOf(
@@ -384,6 +410,7 @@ public final class GiDirectSourceSourceChainTests {
                         && source.contains("this.acceptedBatch.epoch().equals(this.activeEpoch)")
                         && source.contains("this.dirtyQueue.inFlightCount()")
                         && source.contains("this.acceptedBatch.matchesSubmission(")
+                        && source.contains("this.geometryReplay.finishesInBatch(")
                         && source.contains("this.acceptedBatch.closesEveryGapInCascade(")
                         && source.contains("if (!settled && !projected)"),
                 "G3 live source relaxed the settled gate without exact accepted ownership");
@@ -392,7 +419,7 @@ public final class GiDirectSourceSourceChainTests {
                         && live.contains("g3_source=")
                         && coordinator.contains("accepted_closes="),
                 "G6 does not use or diagnose the exact same-submit source on every query");
-        int planStart = live.indexOf("private boolean prepareNextCascadePlan(");
+        int planStart = live.indexOf("private int prepareCascadePlan(");
         int planEnd = live.indexOf("\n    /**\n     * Advances G3's cumulative-mask", planStart);
         require(planStart >= 0 && planEnd > planStart,
                 "G6 authoritative plan body is missing");
@@ -412,9 +439,9 @@ public final class GiDirectSourceSourceChainTests {
                         && plan.contains("source.affectedBrickMask()"),
                 "G6 plan did not atomically move sticky dirt into retained exact/required ownership");
 
-        int directStart = swift.indexOf("private final class MetallumGiDirectSourceContextV1");
+        int directStart = swift.indexOf("final class MetallumGiDirectSourceContextV1");
         int directEnd = swift.indexOf(
-                "private enum MetallumGiDirectSourceContextRegistryV1", directStart
+                "enum MetallumGiDirectSourceContextRegistryV1", directStart
         );
         require(directStart >= 0 && directEnd > directStart,
                 "native G3 direct context source is missing");
@@ -446,13 +473,14 @@ public final class GiDirectSourceSourceChainTests {
                         && snapshot.contains("guard schedulerOwned, settled || sameCommandProjected"),
                 "native G3 snapshot admits another command buffer/header or drops settled gating");
 
-        int liveEncodeStart = swift.indexOf("    func encodeCascade(");
-        int liveEncodeEnd = swift.indexOf(
+        String liveSwift = Files.readString(Path.of("src/main/native/gi/GiLive.swift"));
+        int liveEncodeStart = liveSwift.indexOf("    func encodeCascade(");
+        int liveEncodeEnd = liveSwift.indexOf(
                 "\n    func bindVertex(", liveEncodeStart
         );
         require(liveEncodeStart >= 0 && liveEncodeEnd > liveEncodeStart,
                 "native G6 cascade encoder is missing");
-        String liveEncode = swift.substring(liveEncodeStart, liveEncodeEnd);
+        String liveEncode = liveSwift.substring(liveEncodeStart, liveEncodeEnd);
         require(liveEncode.contains(
                         "commandBuffer: commandBuffer, fence: fence,")
                         && liveEncode.contains("cascade: cascade, header: header")

@@ -39,6 +39,7 @@ public final class GodRayWorldSpaceContractTests {
     }
 
     public static void main(final String[] args) {
+        com.metallum.client.metal.render.HeatHazeTests.checkFalloff();
         testNdcAndViewRayReconstructionFiniteAndCorrect();
         testViewSpacePointProjectsToShadowCoordinates();
         testReverseZCompareSemantics();
@@ -914,12 +915,12 @@ public final class GodRayWorldSpaceContractTests {
         require(evaluatedLights == 1, "God-Ray visibility volume must evaluate exactly 1 directional light regardless of local light count");
     }
 
-    /** Contract T: Normal surface-shadow sampler/settings have not changed. */
+    /** Contract T: God rays retain the normal surface-shadow sampler and common preset reach. */
     private static void testNormalSurfaceShadowSamplerSettingsUnchanged() {
         SunShadowLayout.Budget budget = SunShadowLayout.forPreset(LightingPreset.BALANCED);
         require(budget.cascadeCount() == 3, "Cascade count must be 3");
         require(budget.resolution() == 1024, "Cascade resolution must remain 1024 for Balanced");
-        require(budget.maximumDistance() == 112.0f, "CSM max distance must remain 112.0m for Balanced");
+        require(budget.maximumDistance() == 160.0f, "God rays must retain the common 160.0m surface-shadow reach");
     }
 
     // -----------------------------------------------------------------------

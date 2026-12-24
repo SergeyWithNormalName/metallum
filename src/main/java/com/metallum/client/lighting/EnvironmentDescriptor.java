@@ -34,7 +34,9 @@ public record EnvironmentDescriptor(
         float moonPhaseBrightness,
         boolean moon,
         boolean sunShadowEligible,
-        float waterSurfaceY
+        float waterSurfaceY,
+        int moonPhaseIndex,
+        float sunPathRotationDeg
 ) {
     public static final int VERSION = 1;
 
@@ -102,7 +104,59 @@ public record EnvironmentDescriptor(
                 moonPhaseBrightness,
                 moon,
                 sunShadowEligible,
-                64.0f
+                64.0f,
+                0,
+                0.0f
+        );
+    }
+
+    public EnvironmentDescriptor(
+            final int version,
+            final Profile profile,
+            final Medium medium,
+            final float toLightX,
+            final float toLightY,
+            final float toLightZ,
+            final float directionalRed,
+            final float directionalGreen,
+            final float directionalBlue,
+            final float skyRed,
+            final float skyGreen,
+            final float skyBlue,
+            final float ambientRed,
+            final float ambientGreen,
+            final float ambientBlue,
+            final float rain,
+            final float thunder,
+            final float moonPhaseBrightness,
+            final boolean moon,
+            final boolean sunShadowEligible,
+            final float waterSurfaceY
+    ) {
+        this(
+                version,
+                profile,
+                medium,
+                toLightX,
+                toLightY,
+                toLightZ,
+                directionalRed,
+                directionalGreen,
+                directionalBlue,
+                skyRed,
+                skyGreen,
+                skyBlue,
+                ambientRed,
+                ambientGreen,
+                ambientBlue,
+                rain,
+                thunder,
+                moonPhaseBrightness,
+                moon,
+                sunShadowEligible,
+                waterSurfaceY,
+                0,
+                0.0f
         );
     }
 
@@ -128,6 +182,8 @@ public record EnvironmentDescriptor(
         thunder = clampUnit(thunder, "thunder");
         moonPhaseBrightness = clampUnit(moonPhaseBrightness, "moon phase brightness");
         requireFinite(waterSurfaceY, "water surface Y");
+        moonPhaseIndex = Math.floorMod(moonPhaseIndex, 8);
+        requireFinite(sunPathRotationDeg, "sun path rotation");
 
         float directionLengthSquared = toLightX * toLightX
                 + toLightY * toLightY
@@ -135,11 +191,6 @@ public record EnvironmentDescriptor(
         if (profile == Profile.CELESTIAL) {
             if (!(directionLengthSquared > 0.999f && directionLengthSquared < 1.001f)) {
                 throw new IllegalArgumentException("Celestial light direction must be normalized");
-            }
-            if (toLightZ != 0.0f) {
-                throw new IllegalArgumentException(
-                        "The current celestial shadow contract requires a world-XY orbit"
-                );
             }
         } else if (directionLengthSquared != 0.0f || sunShadowEligible || moon) {
             throw new IllegalArgumentException(
@@ -173,7 +224,9 @@ public record EnvironmentDescriptor(
                 this.moonPhaseBrightness,
                 this.moon,
                 this.sunShadowEligible,
-                surfaceY
+                surfaceY,
+                this.moonPhaseIndex,
+                this.sunPathRotationDeg
         );
     }
 
@@ -296,6 +349,44 @@ public record EnvironmentDescriptor(
             final float waterSurfaceY,
             final LightningEnvironmentPolicy.FlashContribution flash
     ) {
+        return celestial(
+                medium,
+                sunAngle,
+                skyRed,
+                skyGreen,
+                skyBlue,
+                skyFactor,
+                ambientRed,
+                ambientGreen,
+                ambientBlue,
+                rain,
+                thunder,
+                moonPhaseBrightness,
+                celestial,
+                waterSurfaceY,
+                flash,
+                0
+        );
+    }
+
+    public static EnvironmentDescriptor celestial(
+            final Medium medium,
+            final float sunAngle,
+            final float skyRed,
+            final float skyGreen,
+            final float skyBlue,
+            final float skyFactor,
+            final float ambientRed,
+            final float ambientGreen,
+            final float ambientBlue,
+            final float rain,
+            final float thunder,
+            final float moonPhaseBrightness,
+            final CelestialLightingProfile celestial,
+            final float waterSurfaceY,
+            final LightningEnvironmentPolicy.FlashContribution flash,
+            final int moonPhaseIndex
+    ) {
         CelestialLightingProfile effectiveCelestial = celestial == null
                 ? VisualStyleProfiles.profile(VisualStyle.VANILLA).celestialLighting()
                 : celestial;
@@ -317,8 +408,28 @@ public record EnvironmentDescriptor(
         float sunX = (float) -Math.sin(sunAngle);
         float sunY = (float) Math.cos(sunAngle);
         boolean moon = sunY < 0.0f;
-        float toLightX = moon ? -sunX : sunX;
-        float toLightY = moon ? -sunY : sunY;
+        float baseX = moon ? -sunX : sunX;
+        float baseY = moon ? -sunY : sunY;
+        float tiltDeg = effectiveCelestial.sunPathRotation();
+        float toLightX;
+        float toLightY;
+        float toLightZ;
+        if (Math.abs(tiltDeg) <= 1.0e-5f) {
+            toLightX = baseX;
+            toLightY = baseY;
+            toLightZ = 0.0f;
+        } else {
+            double tiltRad = Math.toRadians(tiltDeg);
+            double cosTilt = Math.cos(tiltRad);
+            double sinTilt = Math.sin(tiltRad);
+            toLightX = baseX;
+            toLightY = (float) (baseY * cosTilt);
+            toLightZ = (float) (baseY * sinTilt);
+            float invLen = (float) (1.0 / Math.sqrt(toLightX * toLightX + toLightY * toLightY + toLightZ * toLightZ));
+            toLightX *= invLen;
+            toLightY *= invLen;
+            toLightZ *= invLen;
+        }
         float altitude = Math.max(toLightY, 0.0f);
         float horizon = smoothstep(0.015f, 0.16f, altitude);
         float weatherTransmission = Math.max(
@@ -353,28 +464,33 @@ public record EnvironmentDescriptor(
         float skyScale = 0.46f * (float) Math.sqrt(skyFactor) * diffuseWeather
                 * Math.max(mediumTransmission, 0.12f);
 
+        LinearColor skyMod = effectiveCelestial.evaluateSkyModulation(altitude, moon);
+        LinearColor ambientMod = effectiveCelestial.evaluateAmbientModulation(altitude, moon);
+
         return new EnvironmentDescriptor(
                 VERSION,
                 Profile.CELESTIAL,
                 medium,
                 toLightX,
                 toLightY,
-                0.0f,
+                toLightZ,
                 directionalRed,
                 directionalGreen,
                 directionalBlue,
-                skyRed * skyScale + safeFlash.skyRed(),
-                skyGreen * skyScale + safeFlash.skyGreen(),
-                skyBlue * skyScale + safeFlash.skyBlue(),
-                ambientRed * diffuseToIrradiance + safeFlash.ambientRed(),
-                ambientGreen * diffuseToIrradiance + safeFlash.ambientGreen(),
-                ambientBlue * diffuseToIrradiance + safeFlash.ambientBlue(),
+                skyRed * skyScale * skyMod.red() + safeFlash.skyRed(),
+                skyGreen * skyScale * skyMod.green() + safeFlash.skyGreen(),
+                skyBlue * skyScale * skyMod.blue() + safeFlash.skyBlue(),
+                ambientRed * diffuseToIrradiance * ambientMod.red() + safeFlash.ambientRed(),
+                ambientGreen * diffuseToIrradiance * ambientMod.green() + safeFlash.ambientGreen(),
+                ambientBlue * diffuseToIrradiance * ambientMod.blue() + safeFlash.ambientBlue(),
                 safeRain,
                 safeThunder,
                 safeMoonPhase,
                 moon,
                 altitude > 0.035f && directionalScale > 0.001f,
-                waterSurfaceY
+                waterSurfaceY,
+                moonPhaseIndex,
+                tiltDeg
         );
     }
 
@@ -409,7 +525,9 @@ public record EnvironmentDescriptor(
                 0.0f,
                 false,
                 false,
-                64.0f
+                64.0f,
+                0,
+                0.0f
         );
     }
 

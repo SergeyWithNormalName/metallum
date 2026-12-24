@@ -12,13 +12,13 @@ import static java.lang.foreign.MemoryLayout.PathElement.groupElement;
 
 /** Exact Java/Swift ABI and fixed topology for the G6 three-cascade live field. */
 public final class GiLiveLayout {
-    public static final int ABI_VERSION = 2;
+    public static final int ABI_VERSION = 5;
     public static final int LAYOUT_BYTES = 160;
     public static final int LAYOUT_WORDS = LAYOUT_BYTES / Integer.BYTES;
     public static final int HEADER_BYTES = 192;
     public static final int CELL_BYTES = GiSemanticTransportFieldView.CELL_BYTES;
-    public static final int STATS_BYTES = 216;
-    public static final int PARAMS_BYTES = 160;
+    public static final int STATS_BYTES = 232;
+    public static final int PARAMS_BYTES = 208;
 
     public static final int EDGE = GiSemanticTransportFieldView.EDGE;
     public static final int CELL_COUNT = GiSemanticTransportFieldView.CELL_COUNT;
@@ -47,9 +47,13 @@ public final class GiLiveLayout {
     public static final int FLAG_PREPARE_CASCADE = 1 << 3;
     /** Reuse the exact snapshot captured before an earlier compatible provisional epoch. */
     public static final int FLAG_RETAIN_CAPTURED_BASIS = 1 << 4;
+    /** Same-epoch plan refinement keeps an already prepared physical receiver grid. */
+    public static final int FLAG_RETAIN_PREPARED_CASCADE = 1 << 5;
+    /** The planned cascade has no overlap with its previous physical receiver grid. */
+    public static final int FLAG_RESET_CASCADE_HISTORY = 1 << 6;
     public static final int KNOWN_FLAGS = FLAG_INCREMENTAL_BRICKS
             | FLAG_PRESERVE_EXACT | FLAG_SCROLL_REMAP | FLAG_PREPARE_CASCADE
-            | FLAG_RETAIN_CAPTURED_BASIS;
+            | FLAG_RETAIN_CAPTURED_BASIS | FLAG_RETAIN_PREPARED_CASCADE | FLAG_RESET_CASCADE_HISTORY;
 
     public static final int BRICK_EDGE = 8;
     public static final int BRICKS_PER_AXIS = EDGE / BRICK_EDGE;
@@ -199,7 +203,9 @@ public final class GiLiveLayout {
             LE_LONG.withName("zeroBindings"), LE_LONG.withName("fieldBindings"),
             LE_INT.withName("resetWorld"), LE_INT.withName("resetTeleport"),
             LE_INT.withName("resetScroll"), LE_INT.withName("resetSource"),
-            LE_INT.withName("resetExplicit"), LE_INT.withName("resetDevice")
+            LE_INT.withName("resetExplicit"), LE_INT.withName("resetDevice"),
+            LE_INT.withName("lastFailureStatus"), LE_INT.withName("lastFailureDomainKind"),
+            LE_INT.withName("lastFailureCode"), LE_INT.withName("lastFailureRecoveryKind")
     );
 
     public static final int STATS_READY_MASK_OFFSET = 0;
@@ -234,6 +240,20 @@ public final class GiLiveLayout {
     public static final int STATS_RESET_SOURCE_OFFSET = 204;
     public static final int STATS_RESET_EXPLICIT_OFFSET = 208;
     public static final int STATS_RESET_DEVICE_OFFSET = 212;
+    public static final int STATS_LAST_FAILURE_STATUS_OFFSET = 216;
+    public static final int STATS_LAST_FAILURE_DOMAIN_KIND_OFFSET = 220;
+    public static final int STATS_LAST_FAILURE_CODE_OFFSET = 224;
+    public static final int STATS_LAST_FAILURE_RECOVERY_KIND_OFFSET = 228;
+
+    public static final int ERROR_DOMAIN_NONE = 0;
+    public static final int ERROR_DOMAIN_METAL_COMMAND_BUFFER = 1;
+    public static final int ERROR_DOMAIN_OTHER = 2;
+    public static final int ERROR_DOMAIN_ADMISSION = 3;
+    public static final int ERROR_RECOVERY_NONE = 0;
+    public static final int ERROR_RECOVERY_TIMEOUT = 1;
+    public static final int ERROR_RECOVERY_OUT_OF_MEMORY = 2;
+    /** Rejected before any atlas command was encoded; recover through a new zero-covered epoch. */
+    public static final int ERROR_RECOVERY_ADMISSION_REBUILD = 3;
 
     // Native receiver params written into the selected in-flight slot.
     public static final int PARAM_ORIGINS_OFFSET = 0;
@@ -271,6 +291,12 @@ public final class GiLiveLayout {
         requireOffset(STATS_LAYOUT, "transportDispatches", STATS_TRANSPORT_DISPATCHES_OFFSET);
         requireOffset(STATS_LAYOUT, "resetWorld", STATS_RESET_WORLD_OFFSET);
         requireOffset(STATS_LAYOUT, "resetDevice", STATS_RESET_DEVICE_OFFSET);
+        requireOffset(STATS_LAYOUT, "lastFailureStatus", STATS_LAST_FAILURE_STATUS_OFFSET);
+        requireOffset(STATS_LAYOUT, "lastFailureDomainKind",
+                STATS_LAST_FAILURE_DOMAIN_KIND_OFFSET);
+        requireOffset(STATS_LAYOUT, "lastFailureCode", STATS_LAST_FAILURE_CODE_OFFSET);
+        requireOffset(STATS_LAYOUT, "lastFailureRecoveryKind",
+                STATS_LAST_FAILURE_RECOVERY_KIND_OFFSET);
     }
 
     private static void requireOffset(

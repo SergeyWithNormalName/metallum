@@ -6,6 +6,7 @@ public final class L6DynamicShadowBenchmarkTelemetryTests {
 
     public static void main(final String[] arguments) {
         aggregatesEveryMeasuredFrame();
+        ownsExactlyTheDeclaredMeasurementWindow();
         rejectsBrokenPreparedFrameInvariants();
         abortClearsPartialMeasurement();
         System.out.println("L6 dynamic-shadow benchmark telemetry tests passed");
@@ -14,9 +15,9 @@ public final class L6DynamicShadowBenchmarkTelemetryTests {
     private static void aggregatesEveryMeasuredFrame() {
         L6DynamicShadowBenchmarkTelemetry.Recorder recorder =
                 L6DynamicShadowBenchmarkTelemetry.recorderForTests();
-        recorder.begin();
-        recorder.recordFrame(5, 2, 3, true, 1, 12_288, 2, 0, 0, 0, 393_216L);
-        recorder.recordFrame(5, 2, 3, true, 1, 12_288, 2, 0, 0, 0, 393_216L);
+        recorder.begin(2);
+        recorder.recordFrame(1, 5, 2, 3, true, 1, 12_288, 2, 0, 0, 0, 393_216L);
+        recorder.recordFrame(2, 5, 2, 3, true, 1, 12_288, 2, 0, 0, 0, 393_216L);
         L6DynamicShadowBenchmarkTelemetry.Snapshot snapshot = recorder.end();
 
         require(!snapshot.active(), "ended snapshot must be inactive");
@@ -41,20 +42,35 @@ public final class L6DynamicShadowBenchmarkTelemetryTests {
         require(snapshot.pageBytesMin() == 393_216L && snapshot.pageBytesMax() == 393_216L,
                 "dynamic page-byte range must remain exact");
 
-        recorder.recordFrame(1, 1, 0, true, 1, 1, 1, 0, 0, 0, 1L);
+        recorder.recordFrame(3, 1, 1, 0, true, 1, 1, 1, 0, 0, 0, 1L);
         require(recorder.snapshot().frames() == 2, "inactive recorder must ignore late frames");
+    }
+
+    private static void ownsExactlyTheDeclaredMeasurementWindow() {
+        L6DynamicShadowBenchmarkTelemetry.Recorder recorder =
+                L6DynamicShadowBenchmarkTelemetry.recorderForTests();
+        recorder.begin(3);
+        recorder.recordFrame(0, 5, 2, 3, true, 1, 12_288, 2, 0, 0, 0, 393_216L);
+        require(recorder.snapshot().frames() == 0, "warmup frame before window must be excluded");
+        for (int measuredFrame = 1; measuredFrame <= 3; measuredFrame++) {
+            recorder.recordFrame(measuredFrame, 5, 2, 3, true, 1, 12_288, 2, 0, 0, 0, 393_216L);
+        }
+        L6DynamicShadowBenchmarkTelemetry.Snapshot snapshot = recorder.end();
+        require(snapshot.frames() == 3, "measurement window must own exactly N source frames");
+        recorder.recordFrame(4, 5, 2, 3, true, 1, 12_288, 2, 0, 0, 0, 393_216L);
+        require(recorder.snapshot().frames() == 3, "post-window source frame must be excluded");
     }
 
     private static void rejectsBrokenPreparedFrameInvariants() {
         L6DynamicShadowBenchmarkTelemetry.Recorder recorder =
                 L6DynamicShadowBenchmarkTelemetry.recorderForTests();
-        recorder.begin();
+        recorder.begin(1);
         expectIllegalArgument(
-                () -> recorder.recordFrame(5, 2, 2, true, 1, 1, 2, 0, 0, 0, 1L),
+                () -> recorder.recordFrame(1, 5, 2, 2, true, 1, 1, 2, 0, 0, 0, 1L),
                 "candidate accounting"
         );
         expectIllegalArgument(
-                () -> recorder.recordFrame(5, 2, 3, true, 1, 1, 1, 0, 0, 0, 1L),
+                () -> recorder.recordFrame(1, 5, 2, 3, true, 1, 1, 1, 0, 0, 0, 1L),
                 "ready/fallback accounting"
         );
     }
@@ -62,8 +78,8 @@ public final class L6DynamicShadowBenchmarkTelemetryTests {
     private static void abortClearsPartialMeasurement() {
         L6DynamicShadowBenchmarkTelemetry.Recorder recorder =
                 L6DynamicShadowBenchmarkTelemetry.recorderForTests();
-        recorder.begin();
-        recorder.recordFrame(5, 1, 4, true, 1, 1_536, 1, 0, 0, 0, 49_152L);
+        recorder.begin(1);
+        recorder.recordFrame(1, 5, 1, 4, true, 1, 1_536, 1, 0, 0, 0, 49_152L);
         recorder.abort();
         L6DynamicShadowBenchmarkTelemetry.Snapshot snapshot = recorder.snapshot();
         require(!snapshot.active() && snapshot.frames() == 0,

@@ -1,6 +1,7 @@
 package com.metallum.mixin.render;
 
 import com.metallum.client.lighting.EnvironmentDescriptor;
+import com.metallum.client.lighting.LightningEnvironmentPolicy;
 import com.metallum.client.gi.live.GiLiveRuntime;
 import com.metallum.client.gi.source.GiEnvironmentObservationLatch;
 import com.metallum.client.gi.source.GiDirectSourceRuntime;
@@ -8,8 +9,10 @@ import com.metallum.client.gi.transport.GiTransportRuntime;
 import com.metallum.client.lighting.SurfaceMaterialPolicy;
 import com.metallum.client.lighting.water.WaterCausticsPolicy;
 import com.metallum.client.metalfx.MetalFxTemporalScaling;
+import com.metallum.client.metalfx.MetalFxRenderSettings;
 import com.metallum.client.metalfx.MetalFxUpscaling;
 import com.metallum.client.metal.render.MetalDevice;
+import com.metallum.client.renderer.style.CaveHorizon;
 import com.metallum.client.renderer.style.VisualStyleRuntime;
 import com.metallum.client.renderer.temporal.FrameCapture;
 import com.metallum.client.renderer.temporal.FrameState;
@@ -30,10 +33,12 @@ import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.LightmapRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
+import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.level.MoonPhase;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
+import com.metallum.client.renderer.terrain.TerrainProjectionAccess;
 import org.joml.Matrix4f;
 import org.joml.Vector3fc;
 import org.spongepowered.asm.mixin.Final;
@@ -44,9 +49,18 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.lang.ref.WeakReference;
+
 /** Keeps world render targets low-resolution while window and GUI state stay native-resolution. */
 @Mixin(GameRenderer.class)
 abstract class GameRendererMetalFxMixin {
+    @Inject(method = "extractOptions", at = @At("RETURN"))
+    private void metallum$useClassicTransparency(final CallbackInfo ci) {
+        if (MetalDevice.getInstance() != null) {
+            this.gameRenderState.optionsRenderState.improvedTransparency = false;
+        }
+    }
+
     @Shadow @Final
     private RenderTarget mainRenderTarget;
     @Shadow @Final
@@ -57,47 +71,61 @@ abstract class GameRendererMetalFxMixin {
     private final Matrix4f metallum$cameraInverse = new Matrix4f();
     private final Matrix4f metallum$jitteredProjection = new Matrix4f();
     private final Matrix4f metallum$postProjectionTransform = new Matrix4f();
-    private Entity metallum$previousCameraEntity;
+    private final Matrix4f metallum$hudProjection = new Matrix4f();
+    private FrameState.JitterOffset metallum$hudJitter;
+    // GameRenderer survives disconnects. A strong camera reference would retain its level.
+    private WeakReference<Entity> metallum$previousCameraEntity;
     private Object metallum$dimensionKey;
     private long metallum$dimensionIdentity;
+    private float metallum$cloudLightningFlash;
     private final GiEnvironmentObservationLatch metallum$giEnvironmentLatch =
             new GiEnvironmentObservationLatch();
 
-    @Inject(method = "render", at = @At("HEAD"))
-    private void metallum$applyDeferredScale(final CallbackInfo ci) {
+    @Inject(method = "render", at = @At("HEAD"), cancellable = true)
+    private void metallum$beginRendererFrame(final CallbackInfo ci) {
         MetalDevice device = MetalDevice.getInstance();
-        if (device != null) {
-            // FI health can restore the user's ordinary scaler dimensions.
-            // Poll before consuming the pending resize so the target and the
-            // renderer generation change together in this same frame.
-            device.refreshFrameInterpolationRuntimeHealthBeforeResize();
-        }
-        MetalFxUpscaling.updateDynamicResolution();
-        int displayWidth = MetalFxUpscaling.configuredDisplayWidth(this.mainRenderTarget.width);
-        int displayHeight = MetalFxUpscaling.configuredDisplayHeight(this.mainRenderTarget.height);
-        if (MetalFxUpscaling.consumePendingResize()) {
-            ((GameRenderer) (Object) this).resize(displayWidth, displayHeight);
-        }
-        if (!MetalFxUpscaling.isActive()) {
-            if (this.mainRenderTarget.width != displayWidth
-                    || this.mainRenderTarget.height != displayHeight) {
-                ((GameRenderer) (Object) this).resize(displayWidth, displayHeight);
-            }
-            if (device != null) {
-                device.publishRendererGenerationState(displayWidth, displayHeight);
-            }
+        if (device != null && !device.matchesAdmittedRenderExtent(
+                this.mainRenderTarget.width, this.mainRenderTarget.height)) {
+            // A deferred or failed resize can leave the old MainTarget in place.
+            // Its attachments cannot be used with the new generation.
+            device.invalidateFrameForResizeBoundary();
+            ci.cancel();
             return;
         }
-        MetalFxUpscaling.Dimensions dimensions = MetalFxUpscaling.effectiveDimensions(
-                displayWidth,
-                displayHeight
+        MetalFxUpscaling.recordRendererFrameStart(System.nanoTime());
+    }
+
+    @Inject(method = "render", at = @At("RETURN"))
+    private void metallum$recordRendererCpuFrameTime(final CallbackInfo ci) {
+        MetalFxUpscaling.recordRendererFrameEnd(System.nanoTime());
+    }
+
+    @Redirect(
+            method = "render",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/GameRenderer;resize(II)V"
+            )
+    )
+    private void metallum$preventLateResizeAfterExtraction(
+            final GameRenderer renderer,
+            final int displayWidth,
+            final int displayHeight
+    ) {
+        MetalFxUpscaling.Dimensions expected = MetalFxUpscaling.effectiveDimensions(
+                displayWidth, displayHeight
         );
-        if (this.mainRenderTarget.width != dimensions.renderWidth()
-                || this.mainRenderTarget.height != dimensions.renderHeight()) {
-            ((GameRenderer) (Object) this).resize(displayWidth, displayHeight);
+        if (this.mainRenderTarget.width == expected.renderWidth()
+                && this.mainRenderTarget.height == expected.renderHeight()) {
+            return;
         }
-        if (device != null) {
-            device.publishRendererGenerationState(displayWidth, displayHeight);
+        MetalDevice device = MetalDevice.getInstance();
+        if (device == null) {
+            renderer.resize(displayWidth, displayHeight);
+        } else {
+            // Pre-acquire admission was deferred or missed. Do not mutate targets
+            // after extraction; the current presentation is rejected by the guard.
+            device.invalidateFrameForResizeBoundary();
         }
     }
 
@@ -157,6 +185,8 @@ abstract class GameRendererMetalFxMixin {
             final Matrix4f finalProjection,
             final DeltaTracker deltaTracker
     ) {
+        this.metallum$hudJitter = null;
+        com.metallum.client.hdr.TemporalDebugCrosshair.reset();
         CameraRenderState camera = this.gameRenderState.levelRenderState.cameraRenderState;
         MetalDevice device = MetalDevice.getInstance();
         if (device != null && this.minecraft.level != null) {
@@ -178,13 +208,20 @@ abstract class GameRendererMetalFxMixin {
             }
             int displayWidth = MetalFxUpscaling.configuredDisplayWidth(this.mainRenderTarget.width);
             int displayHeight = MetalFxUpscaling.configuredDisplayHeight(this.mainRenderTarget.height);
-            device.publishRendererGenerationState(displayWidth, displayHeight);
-            Entity cameraEntity = this.minecraft.getCameraEntity();
-            if (this.metallum$previousCameraEntity != null
-                    && cameraEntity != this.metallum$previousCameraEntity) {
-                TemporalResetEvents.signal(FrameState.HistoryResetReason.CAMERA_CUT);
+            var outputExtent = device.admittedOutputExtent();
+            if (outputExtent != null) {
+                displayWidth = outputExtent.width();
+                displayHeight = outputExtent.height();
             }
-            this.metallum$previousCameraEntity = cameraEntity;
+            // Generation publication belongs to the pre-acquire resize boundary.
+            Entity cameraEntity = this.minecraft.getCameraEntity();
+            WeakReference<Entity> previousCamera = this.metallum$previousCameraEntity;
+            if (previousCamera == null || cameraEntity == null || !previousCamera.refersTo(cameraEntity)) {
+                if (previousCamera != null) {
+                    TemporalResetEvents.signal(FrameState.HistoryResetReason.CAMERA_CUT);
+                }
+                this.metallum$previousCameraEntity = cameraEntity == null ? null : new WeakReference<>(cameraEntity);
+            }
 
             float jitterX = 0f;
             float jitterY = 0f;
@@ -210,12 +247,13 @@ abstract class GameRendererMetalFxMixin {
                 // portal effects. Applying the classic m20/m21 projection
                 // jitter to P * B makes its pixel offset vary with B and scene
                 // depth. Build P_jittered * B instead.
+                this.metallum$hudJitter = new FrameState.JitterOffset(jitterX, jitterY);
                 TemporalJitterProjection.applyBeforePostProjection(
                         jitteredProjection,
                         camera.projectionMatrix,
                         finalProjection,
                         this.metallum$postProjectionTransform,
-                        new FrameState.JitterOffset(jitterX, jitterY),
+                        this.metallum$hudJitter,
                         this.mainRenderTarget.width,
                         this.mainRenderTarget.height
                 );
@@ -242,6 +280,14 @@ abstract class GameRendererMetalFxMixin {
                         this.minecraft.level.dimension().identifier().toString()
                 );
             }
+            if (this.minecraft.gameRenderer != null) {
+                VisualStyleRuntime.updateFrameContext(
+                        this.minecraft.level,
+                        this.minecraft.gameRenderer.mainCamera(),
+                        (float) deltaSeconds
+                );
+            }
+            this.metallum$cloudLightningFlash = 0.0f;
             EnvironmentDescriptor environment = metallum$environmentDescriptor(camera, deltaTracker);
             long worldIdentity = Integer.toUnsignedLong(
                     System.identityHashCode(this.minecraft.level)
@@ -270,6 +316,9 @@ abstract class GameRendererMetalFxMixin {
             }
             com.metallum.client.lighting.cloud.CloudShadowFrameState cloudShadow =
                     metallum$cloudShadowFrameState(environment, deltaTracker, device);
+            // Surface film remaps even trace precipitation to a wet material. The cloud deck
+            // needs the original interpolated rain level for a continuous atmospheric transition.
+            float cloudRain = this.minecraft.level.getRainLevel(deltaTracker.getGameTimeDeltaPartialTick(false));
             device.publishFrameState(new FrameCapture(
                     transforms,
                     new FrameState.CameraPosition(position.x, position.y, position.z),
@@ -282,10 +331,60 @@ abstract class GameRendererMetalFxMixin {
                     cloudShadow,
                     giEnvironment,
                     giEnvironmentReady
-            ));
+            ), cloudRain, this.metallum$cloudLightningFlash);
+            // Keep lighting extraction intact. Only suppress the background
+            // draws that would otherwise replace the dark fog clear color.
+            if (CaveHorizon.enclosed(camera.fogData)) {
+                this.gameRenderState.levelRenderState.skyRenderState.skybox = DimensionType.Skybox.NONE;
+                this.gameRenderState.levelRenderState.cloudColor = 0;
+            }
+            // Sodium copies the projection argument before this redirect
+            // replaces it. Its terrain uniforms must use the same raster
+            // projection as vanilla and the Temporal depth/motion packet.
+            if ((Object) this instanceof TerrainProjectionAccess terrain
+                    && terrain.metallum$terrainRasterProjection() instanceof Matrix4f terrainProjection) {
+                terrainProjection.set(jitteredProjection);
+            }
             return projectionBuffer.getBuffer(jitteredProjection);
         }
         return projectionBuffer.getBuffer(finalProjection);
+    }
+
+    // MetalFX resolves the hand and held item together with the world.
+    // Keep vanilla's HUD FOV, but sample it at the same subpixel position.
+    @Redirect(
+            method = "renderLevel",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/ProjectionMatrixBuffer;getBuffer(Lnet/minecraft/client/renderer/Projection;)Lcom/mojang/blaze3d/buffers/GpuBufferSlice;"
+            )
+    )
+    private GpuBufferSlice metallum$jitter3dHud(
+            final ProjectionMatrixBuffer buffer,
+            final net.minecraft.client.renderer.Projection projection
+    ) {
+        if (this.metallum$hudJitter == null) {
+            return buffer.getBuffer(projection);
+        }
+        Matrix4f matrix = projection.getMatrix(this.metallum$hudProjection);
+        TemporalJitterProjection.apply(matrix, this.metallum$hudJitter,
+                this.mainRenderTarget.width, this.mainRenderTarget.height);
+        return buffer.getBuffer(matrix);
+    }
+
+    @Shadow @Final
+    private net.minecraft.client.renderer.Projection hudProjection;
+
+    // Thin F3 axes can disappear between samples at low render scales.
+    @Redirect(method = "renderLevel", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/renderer/DebugCrosshairRenderer;render(Lnet/minecraft/client/renderer/state/level/CameraRenderState;I)V"))
+    private void metallum$renderDebugAxes(net.minecraft.client.renderer.DebugCrosshairRenderer renderer,
+                                           CameraRenderState camera, int scale) {
+        if (this.metallum$hudJitter == null) {
+            renderer.render(camera, scale);
+        } else {
+            com.metallum.client.hdr.TemporalDebugCrosshair.defer(renderer, camera, scale, this.hudProjection);
+        }
     }
 
     private com.metallum.client.lighting.cloud.CloudShadowFrameState metallum$cloudShadowFrameState(
@@ -293,7 +392,8 @@ abstract class GameRendererMetalFxMixin {
             final DeltaTracker deltaTracker,
             final MetalDevice device
     ) {
-        if (this.minecraft == null || this.minecraft.options == null || this.gameRenderState == null) {
+        if (this.minecraft == null || this.minecraft.options == null || this.gameRenderState == null
+                || this.gameRenderState.levelRenderState.skyRenderState.skybox != DimensionType.Skybox.OVERWORLD) {
             return com.metallum.client.lighting.cloud.CloudShadowFrameState.disabled();
         }
         net.minecraft.client.CloudStatus cloudStatus = this.minecraft.options.cloudStatus().get();
@@ -314,7 +414,10 @@ abstract class GameRendererMetalFxMixin {
                 gameTime,
                 partialTick,
                 environment,
-                source
+                source,
+                sky.starAngle,
+                sky.starBrightness,
+                sky.rainBrightness
         );
     }
 
@@ -341,7 +444,9 @@ abstract class GameRendererMetalFxMixin {
         SkyRenderState sky = this.gameRenderState.levelRenderState.skyRenderState;
         DimensionType.Skybox skybox = sky.skybox;
         float ambient = Math.max(this.minecraft.level.dimensionType().ambientLight(), 0.0f);
-        if (skybox == DimensionType.Skybox.OVERWORLD) {
+        boolean submergedOverworld = medium == EnvironmentDescriptor.Medium.WATER
+                && this.minecraft.level.dimensionType().skybox() == DimensionType.Skybox.OVERWORLD;
+        if (skybox == DimensionType.Skybox.OVERWORLD || submergedOverworld) {
             float partialTick = deltaTracker.getGameTimeDeltaPartialTick(false);
             float rain = SurfaceMaterialPolicy.rainWetnessTarget(
                     this.minecraft.level.getRainLevel(partialTick));
@@ -352,7 +457,16 @@ abstract class GameRendererMetalFxMixin {
             LightmapRenderState lightmap = this.gameRenderState.lightmapRenderState;
             Vector3fc skyLightTint = lightmap.skyLightColor;
             Vector3fc ambientLight = lightmap.ambientColor;
+            float sunAngle = sky.sunAngle;
             MoonPhase phase = sky.moonPhase;
+            if (submergedOverworld) {
+                // The sky draw state can be absent underwater. Read the same live
+                // attributes as SkyRenderer so shadows and shafts still have a sun.
+                var attributes = this.minecraft.gameRenderer.mainCamera().attributeProbe();
+                sunAngle = attributes.getValue(EnvironmentAttributes.SUN_ANGLE, partialTick)
+                        * ((float) Math.PI / 180.0f);
+                phase = attributes.getValue(EnvironmentAttributes.MOON_PHASE, partialTick);
+            }
             float phaseBrightness = phase == null
                     ? 1.0f
                     : switch (phase) {
@@ -363,8 +477,7 @@ abstract class GameRendererMetalFxMixin {
                         case NEW_MOON -> 0.08f;
                     };
             float waterSurfaceY = 64.0f;
-            com.metallum.client.lighting.LightningEnvironmentPolicy.FlashContribution flash =
-                    com.metallum.client.lighting.LightningEnvironmentPolicy.FlashContribution.NONE;
+            LightningEnvironmentPolicy.FlashContribution flash = LightningEnvironmentPolicy.FlashContribution.NONE;
             if (!directSource && camera.pos != null && this.minecraft.level != null) {
                 waterSurfaceY = WaterCausticsPolicy.resolveWaterSurfaceY(
                         this.minecraft.level,
@@ -372,17 +485,21 @@ abstract class GameRendererMetalFxMixin {
                         camera.pos.y,
                         camera.pos.z
                 );
-                flash = com.metallum.client.lighting.LightningEnvironmentPolicy.evaluate(
+                flash = LightningEnvironmentPolicy.evaluate(
                         camera.pos.x,
                         camera.pos.y,
                         camera.pos.z,
                         partialTick,
                         medium
                 );
+                if (!this.minecraft.options.hideLightningFlash().get()) {
+                    this.metallum$cloudLightningFlash = flash.flashStrength();
+                }
             }
+            var resolvedFrame = VisualStyleRuntime.activeResolvedFrame();
             return EnvironmentDescriptor.celestial(
                     medium,
-                    sky.sunAngle,
+                    sunAngle,
                     skyLightTint.x(),
                     skyLightTint.y(),
                     skyLightTint.z(),
@@ -393,29 +510,72 @@ abstract class GameRendererMetalFxMixin {
                     rain,
                     thunder,
                     phaseBrightness,
-                    VisualStyleRuntime.activeProfile().celestialLighting(),
+                    resolvedFrame.profile().celestialLighting(),
                     waterSurfaceY,
-                    flash
+                    flash,
+                    phase != null ? phase.index() : 0
             );
         }
+        var resolvedFrame = VisualStyleRuntime.activeResolvedFrame();
         if (skybox == DimensionType.Skybox.END) {
+            float r = 0.11f + ambient * 0.35f;
+            float g = 0.075f + ambient * 0.25f;
+            float b = 0.16f + ambient * 0.45f;
+            if (resolvedFrame.ambientColorWeight() > 1.0e-4f && resolvedFrame.ambientColorOverride() != null) {
+                var ov = resolvedFrame.ambientColorOverride();
+                float w = resolvedFrame.ambientColorWeight();
+                r = r + (ov.red() * (ambient + 0.12f) - r) * w;
+                g = g + (ov.green() * (ambient + 0.12f) - g) * w;
+                b = b + (ov.blue() * (ambient + 0.12f) - b) * w;
+            }
+            if (resolvedFrame.ambientIntensityWeight() > 1.0e-4f) {
+                float scale = 1.0f + (resolvedFrame.ambientIntensityOverride() - 1.0f) * resolvedFrame.ambientIntensityWeight();
+                r *= scale;
+                g *= scale;
+                b *= scale;
+            }
             return EnvironmentDescriptor.ambientOnly(
                     EnvironmentDescriptor.Profile.END,
                     medium,
-                    0.11f + ambient * 0.35f,
-                    0.075f + ambient * 0.25f,
-                    0.16f + ambient * 0.45f
+                    Math.max(0.0f, r),
+                    Math.max(0.0f, g),
+                    Math.max(0.0f, b)
             );
         }
         // Do not read the remaining SkyRenderState fields here. Minecraft only resets skybox,
         // so those values may still describe the previous Overworld frame.
         float neutral = Math.max(ambient, 0.055f);
+        float nr = neutral * 1.04f;
+        float ng = neutral;
+        float nb = neutral * 0.94f;
+        // Leave GI injection and custom ambient overrides independent of the air fill.
+        if (!directSource && medium == EnvironmentDescriptor.Medium.AIR
+                && this.minecraft.level.dimension() == net.minecraft.world.level.Level.NETHER
+                && !resolvedFrame.profile().atmosphere().isVanillaIdentity()) {
+            float fill = resolvedFrame.netherWeight();
+            nr += 0.135f * fill;
+            ng += 0.110f * fill;
+            nb += 0.125f * fill;
+        }
+        if (resolvedFrame.ambientColorWeight() > 1.0e-4f && resolvedFrame.ambientColorOverride() != null) {
+            var ov = resolvedFrame.ambientColorOverride();
+            float w = resolvedFrame.ambientColorWeight();
+            nr = nr + (ov.red() * neutral - nr) * w;
+            ng = ng + (ov.green() * neutral - ng) * w;
+            nb = nb + (ov.blue() * neutral - nb) * w;
+        }
+        if (resolvedFrame.ambientIntensityWeight() > 1.0e-4f) {
+            float scale = 1.0f + (resolvedFrame.ambientIntensityOverride() - 1.0f) * resolvedFrame.ambientIntensityWeight();
+            nr *= scale;
+            ng *= scale;
+            nb *= scale;
+        }
         return EnvironmentDescriptor.ambientOnly(
                 EnvironmentDescriptor.Profile.AMBIENT_ONLY,
                 medium,
-                neutral * 1.04f,
-                neutral,
-                neutral * 0.94f
+                Math.max(0.0f, nr),
+                Math.max(0.0f, ng),
+                Math.max(0.0f, nb)
         );
     }
 
@@ -436,7 +596,12 @@ abstract class GameRendererMetalFxMixin {
         if (device != null) {
             device.encodeTemporalDiagnostics(depthTexture);
         }
-        encoder.clearDepthTexture(depthTexture, clearDepth);
+        if (device != null) device.createCommandEncoder().tagSignedMetalLabPreHandDepthClear(true);
+        try {
+            encoder.clearDepthTexture(depthTexture, clearDepth);
+        } finally {
+            if (device != null) device.createCommandEncoder().tagSignedMetalLabPreHandDepthClear(false);
+        }
     }
 
     @Redirect(
@@ -448,7 +613,8 @@ abstract class GameRendererMetalFxMixin {
             )
     )
     private int metallum$compareDisplayWidth(final RenderTarget target) {
-        return target instanceof MainTarget && MetalFxUpscaling.isActive()
+        return target instanceof MainTarget && (MetalFxUpscaling.isActive()
+                || MetalFxUpscaling.outputResolution() != MetalFxRenderSettings.OutputResolution.NATIVE)
                 ? MetalFxUpscaling.configuredDisplayWidth(target.width)
                 : target.width;
     }
@@ -462,7 +628,8 @@ abstract class GameRendererMetalFxMixin {
             )
     )
     private int metallum$compareDisplayHeight(final RenderTarget target) {
-        return target instanceof MainTarget && MetalFxUpscaling.isActive()
+        return target instanceof MainTarget && (MetalFxUpscaling.isActive()
+                || MetalFxUpscaling.outputResolution() != MetalFxRenderSettings.OutputResolution.NATIVE)
                 ? MetalFxUpscaling.configuredDisplayHeight(target.height)
                 : target.height;
     }

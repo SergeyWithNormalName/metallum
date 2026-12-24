@@ -155,16 +155,23 @@ final class MetallumPrecisionDeadlineTimer: @unchecked Sendable {
  * dimensions, scaler presets, HDR values, texture formats or image contents.
  */
 final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
+    enum PlanValidation: Equatable {
+        case current
+        case staleDisplayPlan
+        case displaySyncUnavailable
+        case schedulerDisabled
+    }
+
     enum Mode: String, Sendable {
         case unmanaged
         case fixedRefresh
         case adaptiveRefresh
     }
 
-    enum PresentationKind: Equatable, Sendable {
-        case realOnly
-        case generated
-        case interpolatedReal
+    enum PresentationKind: UInt8, Sendable {
+        case realOnly = 0
+        case generated = 1
+        case interpolatedReal = 2
     }
 
     enum InterpolationRejection: String, Sendable {
@@ -175,6 +182,7 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         case realCadenceTooFast
         case realCadenceTooSlow
         case fixedCadenceMismatch
+        case awaitingSteadyThirty
     }
 
     struct Plan: Sendable {
@@ -183,14 +191,47 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         /** On-glass cadence target used by telemetry and pair scheduling. */
         let presentationIntervalSeconds: Double
         let targetFramesPerSecond: Double
-        /** CAMetalLayer safety floor; midpoint pacing is owned separately. */
+        /** Lower bound on how long the previous drawable remains visible. */
         let minimumPresentationDurationSeconds: Double
         let useTimedPresentation: Bool
+        let usesDisplayAlignedPairCadence: Bool
+
+        var requiresProductionMidpointGate: Bool {
+            useTimedPresentation && !usesDisplayAlignedPairCadence
+        }
     }
 
     struct InterpolationDecision: Sendable {
         let plan: Plan?
         let rejection: InterpolationRejection?
+        let schedulesGeneratedFrame: Bool
+        /** Sequential source history may be encoded while presentation stays real-only. */
+        let historyEligible: Bool
+        /** Rolling arithmetic source window used to admit history cadence. */
+        let sourceHistoryWindowSampleCount: Int
+        let sourceHistoryWindowMeanIntervalSeconds: Double
+        let adaptiveSchedulingActive: Bool
+        let sourceHistoryCadenceArmed: Bool
+
+        init(
+            plan: Plan?,
+            rejection: InterpolationRejection?,
+            schedulesGeneratedFrame: Bool? = nil,
+            historyEligible: Bool = false,
+            sourceHistoryWindowSampleCount: Int = 0,
+            sourceHistoryWindowMeanIntervalSeconds: Double = 0,
+            adaptiveSchedulingActive: Bool = false,
+            sourceHistoryCadenceArmed: Bool = false
+        ) {
+            self.plan = plan
+            self.rejection = rejection
+            self.schedulesGeneratedFrame = schedulesGeneratedFrame ?? (plan != nil)
+            self.historyEligible = historyEligible
+            self.sourceHistoryWindowSampleCount = sourceHistoryWindowSampleCount
+            self.sourceHistoryWindowMeanIntervalSeconds = sourceHistoryWindowMeanIntervalSeconds
+            self.adaptiveSchedulingActive = adaptiveSchedulingActive
+            self.sourceHistoryCadenceArmed = sourceHistoryCadenceArmed
+        }
     }
 
     /**
@@ -199,6 +240,7 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
      * command-buffer completion and CPU submission time never enter this ABI.
      */
     struct OnGlassPresentationFeedback: Sendable {
+        let presentedTimeSeconds: Double
         let currentGeneration: Bool
         let validTimestamp: Bool
         let trackedPresentation: Bool
@@ -208,6 +250,12 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         let severeLate: Bool
         let outOfOrder: Bool
         let retargetBoundary: Bool
+    }
+
+    struct PanelEndpoint: Sendable {
+        let nanoseconds: UInt64
+        let kind: UInt8
+        let displayGeneration: UInt64
     }
 
     struct Snapshot: Sendable {
@@ -227,12 +275,22 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         let targetMisses: UInt64
         let retargetBoundaries: UInt64
         let rateTransitions: UInt64
+        /** Callback interval totals are cumulative only within this reset epoch. */
+        let presentedIntervalEpoch: UInt64
+        let presentedIntervalSampleCount: UInt64
+        let presentedIntervalSumSeconds: Double
+        let lastPresentedTimeSeconds: Double
         let meanPresentedIntervalSeconds: Double
         let presentationIntervals: [UInt64]
+        let recentPresentationKinds: [UInt8]
+        let panelEndpointSamples: UInt64
+        let panelEndpointDiscards: UInt64
+        let lastPanelEndpointDiscardTime: UInt64
+        let panelEndpoints: [PanelEndpoint]
 
         var report: [String: Any] {
             let bucketCount = Set(presentationIntervals.map { ($0 + 125_000) / 250_000 }).count
-            return [
+            var payload: [String: Any] = [
                 "enabled": enabled,
                 "mode": mode.rawValue,
                 "display_generation": displayGeneration,
@@ -260,9 +318,28 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
                 "target_misses": targetMisses,
                 "retarget_boundaries": retargetBoundaries,
                 "rate_transitions": rateTransitions,
+                // Actual drawable presentedTime samples, independent of the
+                // legacy GPU report's CPU submission `present_interval_ms`.
+                "on_panel_interval_epoch": presentedIntervalEpoch,
+                "on_panel_interval_samples": presentedIntervalSampleCount,
+                "on_panel_interval_sum_seconds": presentedIntervalSumSeconds,
+                "on_panel_last_presented_time_seconds": lastPresentedTimeSeconds,
                 "mean_present_interval_ms": meanPresentedIntervalSeconds * 1_000.0,
                 "presentation_interval_histogram_buckets": bucketCount
             ]
+            if MetallumExtendedProMotionScheduler.exportsPanelIntervals {
+                // Ends at on_panel_interval_samples in the current epoch, allowing
+                // offline consumers to use only intervals covered by two reports.
+                payload["on_panel_recent_intervals_ns"] = presentationIntervals
+                payload["on_panel_recent_interval_end_kinds"] = recentPresentationKinds
+                payload["on_panel_endpoint_samples"] = panelEndpointSamples
+                payload["on_panel_endpoint_discards"] = panelEndpointDiscards
+                payload["on_panel_last_discard_mono_ns"] = lastPanelEndpointDiscardTime
+                payload["on_panel_recent_endpoints"] = panelEndpoints.map {
+                    [$0.nanoseconds, UInt64($0.kind), $0.displayGeneration]
+                }
+            }
+            return payload
         }
     }
 
@@ -279,6 +356,10 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         private var admissionWindowCount = 0
         private var admissionWindowCursor = 0
         private var admissionWindowSum = 0.0
+
+        var admissionWindowSampleCount: Int {
+            admissionWindowCount
+        }
 
         mutating func reset() {
             sampleCount = 0
@@ -326,6 +407,41 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
                 ? admissionWindowSum / Double(admissionWindowCount) : 0
         }
 
+        var hasStableThirtyFps: Bool {
+            // The slow Spatial tier uses a whole sustained window. A mean
+            // near 30 alone could instead be alternating short/long sources.
+            guard admissionWindowCount == Self.admissionWindowSize,
+                  (1.0 / 30.6...1.0 / 29.4).contains(admissionMean) else { return false }
+            var isolatedWakeError = false
+            for interval in admissionWindow {
+                let error = abs(interval - MetallumExtendedProMotionScheduler.steadyThirtySourceInterval)
+                guard error > 0.004 else { continue }
+                // One late or early software-limiter wake can occupy the
+                // rolling window for half a second. Keep the exact cadence
+                // through it only if the other 15 samples fit tightly.
+                guard !isolatedWakeError, error <= 0.008 else { return false }
+                isolatedWakeError = true
+            }
+            return true
+        }
+
+        var canHoldReducedSteadyThirty: Bool {
+            // A confirmed stream may cross the strict admission mean locally,
+            // but four medium wake errors are still the most we may retain.
+            guard admissionWindowCount == Self.admissionWindowSize,
+                  (1.0 / 31.5...1.0 / 28.5).contains(admissionMean) else { return false }
+            var mediumWakeErrors = 0
+            for interval in admissionWindow {
+                let error = abs(interval - MetallumExtendedProMotionScheduler.steadyThirtySourceInterval)
+                guard error <= 0.008 else { return false }
+                if error > 0.004 {
+                    mediumWakeErrors += 1
+                    guard mediumWakeErrors <= 4 else { return false }
+                }
+            }
+            return true
+        }
+
         var sustainableInterval: Double {
             guard sampleCount > 0 else { return 0 }
             // Keep a small jitter reserve without turning a single spike into
@@ -334,23 +450,33 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         }
     }
 
-    private static let intervalRingSize = 128
+    private static let phaseProbePairedRealMinimum =
+        ProcessInfo.processInfo.environment["METALLUM_FI_LOWRES_TEMPORAL_PROBE"] == "1"
+        && ProcessInfo.processInfo.environment["METALLUM_FI_REAL_PHASE_PROBE"] == "minimum_duration"
+
+    private static let exportsPanelIntervals =
+        ProcessInfo.processInfo.environment["METALLUM_BENCHMARK_PANEL_INTERVALS"] == "1"
+    private static let intervalRingSize = exportsPanelIntervals ? 1024 : 128
+    private static let endpointRingSize = exportsPanelIntervals ? 4096 : 0
     private static let interpolationWarmupSamples = 8
     private static let fasterTargetConfirmationSamples = 8
     private static let interpolationAdmissionConfirmationSamples = 8
+    private static let displayAlignedPairRelativeTolerance = 0.005
     static let minimumInterpolationSourceInterval = 1.0 / 240.0
     /**
      * History continuity and sustainable cadence are different contracts.
      * The scheduler accepts individual CPU hand-off samples as far as 20 FPS;
      * the coordinator separately decides whether such a gap preserves image
-     * history. A rolling arithmetic mean decides whether the admitted stream
-     * still satisfies the nominal 30 -> 60 policy.
+     * history. The sustained stream normally uses the 35-FPS floor. Spatial
+     * input can also qualify for the separate steady 30-to-60 tier.
      */
-    static let nominalMaximumInterpolationSourceInterval = 1.0 / 30.0
-    private static let interpolationSourceJitterAllowance = 0.02
+    static let nominalMaximumInterpolationSourceInterval = 1.0 / 35.0
+    // Do not blur the inclusive 35-FPS floor with a percentage allowance.
+    // Per-sample outliers remain separately bounded by the 20-FPS sample guard.
     static let maximumSustainableInterpolationSourceInterval =
-        nominalMaximumInterpolationSourceInterval * (1.0 + interpolationSourceJitterAllowance)
+        nominalMaximumInterpolationSourceInterval + 0.000_001
     static let maximumInterpolationSourceSampleInterval = 1.0 / 20.0
+    static let steadyThirtySourceInterval = 1.0 / 30.0
 
     private let lock = NSLock()
     private let enabled: Bool
@@ -365,8 +491,12 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
     private var fasterRealOnlyConfirmations = 0
     private var fasterInterpolationConfirmations = 0
     private var interpolationCadenceArmed = false
+    private var strictReducedThirtyAcquired = false
     private var interpolationCadenceGoodWindows = 0
     private var interpolationCadenceSlowWindows = 0
+    /** Fractional optional-generation quota when source cadence exceeds half the panel rate. */
+    private var interpolationGenerationAccumulator = 0.0
+    private var lastUncappedSamplePacing = false
     private var currentMode: Mode = .unmanaged
     private var currentTargetFramesPerSecond = 0.0
     private var timedPresentationRequests: UInt64 = 0
@@ -383,14 +513,63 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
     private var retargetBoundaries: UInt64 = 0
     private var rateTransitions: UInt64 = 0
     private var lastPresentedTime = 0.0
+    private var lastActualRealPhase = 0.0
+    private var lastRequestedRealPhase = 0.0
+
+    struct PairPhase {
+        let generated: Double
+        let real: Double
+    }
+
+    static func forecastPairPhase(
+        anchor: Double, lastRequest: Double, now: Double, step: Double
+    ) -> PairPhase? {
+        guard anchor > 0, now >= anchor, now - anchor <= 0.080 else { return nil }
+        let earliest = max(now + 1.0 / 120.0, lastRequest + step, anchor + step)
+        let ordinal = ceil((earliest - anchor) / step - 0.000_001)
+        let generated = anchor + ordinal * step
+        let real = generated + step
+        guard real - now <= 0.047 else { return nil }
+        return PairPhase(generated: generated, real: real)
+    }
+
+    func forecastPairPhase(_ plan: Plan) -> PairPhase? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isPlanCurrentLocked(plan), plan.usesDisplayAlignedPairCadence,
+              plan.mode == .adaptiveRefresh, display.isBuiltin, display.fullscreen,
+              display.maximumFramesPerSecond == 120,
+              abs(plan.targetFramesPerSecond - 60) < 0.1 else { return nil }
+        return Self.forecastPairPhase(
+            anchor: lastActualRealPhase, lastRequest: lastRequestedRealPhase,
+            now: CACurrentMediaTime(), step: plan.presentationIntervalSeconds
+        )
+    }
+    private var presentedIntervalEpoch: UInt64 = 0
     private var presentedIntervalSum = 0.0
     private var presentedIntervalCount: UInt64 = 0
     private var intervalRing = [UInt64](repeating: 0, count: intervalRingSize)
+    private var intervalEndKindRing = [UInt8](repeating: 0, count: exportsPanelIntervals ? intervalRingSize : 0)
+    // Physical endpoints survive cadence resets; neither this ring nor its counter
+    // participates in scheduling. Storage exists only for benchmark measurement.
+    private var endpointRing = [PanelEndpoint](repeating: PanelEndpoint(nanoseconds: 0, kind: 0, displayGeneration: 0), count: endpointRingSize)
+    private var endpointRingCount = 0
+    private var endpointRingCursor = 0
+    private var endpointSamples: UInt64 = 0
+    private var lastEndpointNanoseconds: UInt64 = 0
+    private var endpointDiscards: UInt64 = 0
+    private var lastEndpointDiscardTime: UInt64 = 0
     private var intervalRingCount = 0
     private var intervalRingCursor = 0
     private var lastPresentationTrackedTarget = false
     private var lastPresentationTargetInterval = 0.0
     private var lastPresentationKind: PresentationKind?
+    private var reportedFirstGeneratedProfilePresentation = false
+    private var reportedFirstInterpolatedRealProfilePresentation = false
+    private var reportedFirstComparableProfileInterval = false
+
+    private static let frameRateProfileDiagnosticsEnabled =
+        ProcessInfo.processInfo.environment["METALLUM_BENCHMARK_PROFILE_SMOKE"] == "1"
 
     init(enabled: Bool = ProcessInfo.processInfo.environment[
         "METALLUM_PROMOTION_SCHEDULER"
@@ -399,6 +578,9 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
     }
 
     func updateDisplay(_ next: MetallumDisplayTimingSnapshot) {
+        let presenter = MetallumCompletedDrawablePresenter.shared
+        presenter.beginEpochWrite()
+        defer { presenter.endEpochWrite() }
         lock.lock()
         defer { lock.unlock() }
         let contractChanged = !display.hasSameSchedulingContract(as: next)
@@ -410,6 +592,9 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
     }
 
     func updateDisplaySyncEnabled(_ enabled: Bool) {
+        let presenter = MetallumCompletedDrawablePresenter.shared
+        presenter.beginEpochWrite()
+        defer { presenter.endEpochWrite() }
         lock.lock()
         defer { lock.unlock() }
         if displaySyncEnabled != enabled {
@@ -425,6 +610,9 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
      * stable-source warm-up required by MetalFX.
      */
     func resetFrameInterpolationCadence(preservingAcceptedPlans: Bool = false) {
+        let presenter = MetallumCompletedDrawablePresenter.shared
+        presenter.beginEpochWrite()
+        defer { presenter.endEpochWrite() }
         lock.lock()
         // A source discontinuity belongs to the new/future history chain.  It
         // must not cancel an older G_N/R_N pair that was valid when accepted
@@ -441,6 +629,9 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         renderDeltaSeconds: Double,
         displaySyncEnabled requestedDisplaySync: Bool
     ) -> Plan {
+        let presenter = MetallumCompletedDrawablePresenter.shared
+        presenter.beginEpochWrite()
+        defer { presenter.endEpochWrite() }
         lock.lock()
         defer { lock.unlock() }
         synchronizeDisplaySyncLocked(requestedDisplaySync)
@@ -465,31 +656,54 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             presentationIntervalSeconds: interval,
             targetFramesPerSecond: 1.0 / interval,
             minimumPresentationDurationSeconds: 0,
-            useTimedPresentation: false
+            useTimedPresentation: false,
+            usesDisplayAlignedPairCadence: false
         )
     }
 
     func frameInterpolationPlan(
         realDeltaSeconds: Double,
-        displaySyncEnabled requestedDisplaySync: Bool
+        displaySyncEnabled requestedDisplaySync: Bool,
+        allowsSteadyThirtyFps: Bool = false,
+        fixedPanelSourceRate: Int = 0,
+        allowsReducedTemporalCadenceHold: Bool = false,
+        requestedTargetFps: Int = 0,
+        uncappedSamplePacing: Bool = false
     ) -> InterpolationDecision {
+        let presenter = MetallumCompletedDrawablePresenter.shared
+        presenter.beginEpochWrite()
+        defer { presenter.endEpochWrite() }
         lock.lock()
         defer { lock.unlock() }
         synchronizeDisplaySyncLocked(requestedDisplaySync)
         guard enabled else {
             return InterpolationDecision(plan: nil, rejection: .disabled)
         }
-        guard display.isValid, display.maximumFramesPerSecond >= 60 else {
+        let admitsFixedSixty = display.maximumFramesPerSecond == 60
+            && (uncappedSamplePacing || allowsSteadyThirtyFps && requestedTargetFps == 60)
+        guard display.isValid, display.maximumFramesPerSecond >= 70 || admitsFixedSixty else {
             return InterpolationDecision(plan: nil, rejection: .displayUnavailable)
         }
         guard requestedDisplaySync else {
             return InterpolationDecision(plan: nil, rejection: .displaySyncDisabled)
         }
+        if uncappedSamplePacing {
+            if !lastUncappedSamplePacing {
+                interpolationGenerationAccumulator = 0
+            }
+            lastUncappedSamplePacing = true
+            return sampleInterpolationPlan(realDeltaSeconds: realDeltaSeconds)
+        }
+        if lastUncappedSamplePacing {
+            interpolationGenerationAccumulator = 0
+        }
+        lastUncappedSamplePacing = false
         guard realDeltaSeconds.isFinite,
               realDeltaSeconds >= Self.minimumInterpolationSourceInterval else {
             return InterpolationDecision(plan: nil, rejection: .realCadenceTooFast)
         }
-        guard realDeltaSeconds <= Self.maximumInterpolationSourceSampleInterval else {
+        let maximumSampleInterval = Self.maximumInterpolationSourceSampleInterval
+        guard realDeltaSeconds <= maximumSampleInterval else {
             return InterpolationDecision(plan: nil, rejection: .realCadenceTooSlow)
         }
         let fastest = fastestIntervalLocked()
@@ -498,20 +712,46 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             // This is the CPU hand-off interval between sequential sources.
             // Sustained cadence is decided by the unbiased window below;
             // one late software-limiter wake is not a history discontinuity.
-            range: Self.minimumInterpolationSourceInterval...Self.maximumInterpolationSourceSampleInterval
+            range: Self.minimumInterpolationSourceInterval...maximumSampleInterval
         ) else {
             return InterpolationDecision(plan: nil, rejection: .realCadenceTooSlow)
         }
-        let sustainableCadence = interpolationCadence.admissionMean
+        let supportsReducedHold = allowsReducedTemporalCadenceHold && allowsSteadyThirtyFps
+            && display.adaptiveSchedulingActive && display.isBuiltin && display.maximumFramesPerSecond == 120
+        let strictlySteadyThirty = allowsSteadyThirtyFps && interpolationCadence.hasStableThirtyFps
+        let holdsConfirmedThirty = supportsReducedHold && strictReducedThirtyAcquired
+            && interpolationCadence.canHoldReducedSteadyThirty
+        let steadyThirty = strictlySteadyThirty || holdsConfirmedThirty
+        let sustainableCadence = steadyThirty || interpolationCadence.admissionMean
             <= Self.maximumSustainableInterpolationSourceInterval
         updateInterpolationAdmissionLocked(sustainable: sustainableCadence)
+        strictReducedThirtyAcquired = supportsReducedHold && steadyThirty
+            && interpolationCadenceArmed
+        if strictReducedThirtyAcquired,
+           abs(realDeltaSeconds - Self.steadyThirtySourceInterval) > 0.004 {
+            // Skip only the noisy presentation member. Its adjacent source
+            // identity and inputs can still advance MetalFX's bounded history.
+            return interpolationDecision(plan: nil, rejection: .warmingUp, historyEligible: true)
+        }
+        if allowsSteadyThirtyFps,
+           (1.0 / 32.0...1.0 / 27.0).contains(interpolationCadence.admissionMean),
+           !steadyThirty || !interpolationCadenceArmed {
+            // Real presentation continues while this source window settles.
+            // Do not temporarily retarget the explicit 60 Hz stream.
+            return interpolationDecision(plan: nil, rejection: .awaitingSteadyThirty)
+        }
         guard interpolationCadence.sampleCount >= Self.interpolationWarmupSamples else {
-            return InterpolationDecision(plan: nil, rejection: .warmingUp)
+            return interpolationDecision(
+                plan: nil,
+                rejection: .warmingUp,
+                historyEligible: sustainableCadence
+            )
         }
         guard interpolationCadenceArmed else {
-            return InterpolationDecision(
+            return interpolationDecision(
                 plan: nil,
-                rejection: sustainableCadence ? .warmingUp : .realCadenceTooSlow
+                rejection: sustainableCadence ? .warmingUp : .realCadenceTooSlow,
+                historyEligible: sustainableCadence
             )
         }
 
@@ -519,22 +759,29 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         // to an individual command buffer's GPU duration would silently cap or
         // discard real frames when queues overlap, which is outside scheduler
         // ownership and would increase input latency.
-        let sustainableRealInterval = interpolationCadence.sustainableInterval
-        // 2x synthesis cannot sustain a real stream materially faster than
-        // half the panel maximum, but a single 15 ms sample at 60 FPS should
-        // not force a presenter switch/re-prime.
-        guard sustainableRealInterval >= fastest * 2.0 * 0.95 else {
-            return InterpolationDecision(plan: nil, rejection: .realCadenceTooFast)
+        let measuredRealInterval = interpolationCadence.admissionMean
+        // Preserve the true two-times source target. Adaptive displays realize
+        // noninteger ratios through legal neighboring refresh intervals and
+        // presentedTime feedback; rounding the target to one panel step would
+        // silently turn 45 -> 90 into 80 or 60 Hz.
+        // Clamp the requested pair cadence to the panel maximum. If the source
+        // stream is faster than half that rate, schedule generated frames only
+        // for the fractional quota left by real inputs; never overproduce
+        // generated+real pairs beyond the display's legal cadence.
+        let pairInterval = steadyThirty ? Self.steadyThirtySourceInterval * 0.5 : measuredRealInterval * 0.5
+        // The explicit shared FPS limit is an upper bound. On a fixed panel,
+        // quantization may lower delivered cadence further, but may never
+        // raise it above the user's target.
+        let requestedTargetInterval = requestedTargetFps > 0 ? 1.0 / Double(requestedTargetFps) : 0.0
+        var minimumTargetInterval = requestedTargetInterval
+        if requestedTargetInterval > 0, !display.adaptiveSchedulingActive {
+            minimumTargetInterval = ceil(requestedTargetInterval / fastest - 0.000_001) * fastest
         }
-        var candidate = max(sustainableRealInterval * 0.5, fastest)
-        // MetalFX input must remain at least 30 real FPS, so the synthesized
-        // presentation stream never intentionally falls below 60 FPS.
-        candidate = min(candidate, 1.0 / 60.0)
-        candidate = quantizedIntervalLocked(
-            candidate,
-            allowFixedMultiples: true,
-            useNearestAdaptiveStep: true
-        )
+        var candidate = max(pairInterval, max(fastest, minimumTargetInterval))
+        if !display.adaptiveSchedulingActive {
+            candidate = quantizedIntervalLocked(candidate, allowFixedMultiples: true)
+            candidate = max(candidate, minimumTargetInterval)
+        }
 
         if !display.adaptiveSchedulingActive {
             // A fixed display can only show evenly spaced factor cadences.  Do
@@ -542,15 +789,25 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             let expectedRealInterval = candidate * 2.0
             // Fixed-mode admission is a source-rate question. Reusing the
             // deliberately late-biased target estimator here rejects an
-            // otherwise healthy 30-FPS software limiter on a fixed 120-Hz
+            // otherwise healthy representable source cadence on a fixed-rate
             // display even though its arithmetic mean matches 2x cadence.
             let relativeError = abs(interpolationCadence.admissionMean - expectedRealInterval)
                 / expectedRealInterval
-            guard relativeError <= 0.05 else {
-                return InterpolationDecision(plan: nil, rejection: .fixedCadenceMismatch)
+            guard relativeError <= (steadyThirty ? 0.02 : 0.01) else {
+                // There is no display slot for a generated frame at this
+                // cadence. Keep tracking real sources without encoding FI
+                // history until the cadence can actually be presented.
+                return interpolationDecision(
+                    plan: nil,
+                    rejection: .fixedCadenceMismatch
+                )
             }
         } else if candidate > display.maximumRefreshInterval + 0.000_001 {
-            return InterpolationDecision(plan: nil, rejection: .realCadenceTooSlow)
+            return interpolationDecision(
+                plan: nil,
+                rejection: .realCadenceTooSlow,
+                historyEligible: sustainableCadence
+            )
         }
 
         interpolationSelectedInterval = stabilizedIntervalLocked(
@@ -558,27 +815,166 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             candidate: candidate,
             fasterConfirmations: &fasterInterpolationConfirmations
         )
-        let interval = max(interpolationSelectedInterval, fastest)
+        let interval = max(interpolationSelectedInterval, max(fastest, minimumTargetInterval))
         let mode: Mode = display.adaptiveSchedulingActive ? .adaptiveRefresh : .fixedRefresh
+        // An exact panel divisor can be enforced by CAMetalLayer relative to
+        // the previous drawable's real presentation. A source-ready timer
+        // cannot track that phase and only holds the composite GPU buffer.
+        // Fractional adaptive rates retain their existing midpoint gate.
+        let displayInterval = (interval / fastest).rounded() * fastest
+        let fixedLimiterMatchesPanel = mode == .fixedRefresh && fixedPanelSourceRate >= 35
+            && abs(0.5 / Double(fixedPanelSourceRate) - displayInterval) <= displayInterval * 0.01
+        let alignsToDisplay = (steadyThirty || fixedLimiterMatchesPanel)
+            && abs(interval - displayInterval) <= displayInterval * Self.displayAlignedPairRelativeTolerance
+        var minimumDuration = alignsToDisplay ? displayInterval : fastest
+        if steadyThirty, alignsToDisplay, display.adaptiveSchedulingActive,
+           display.isBuiltin, display.maximumFramesPerSecond == 120 {
+            // Give the scheduler half a hardware step of headroom before the
+            // 60 Hz scan without admitting the preceding 12.5 ms opportunity.
+            minimumDuration = max(fastest, displayInterval - display.displayUpdateGranularity * 0.5)
+        }
+        // The opt-in fixed path changes transport after admission. Preserve
+        // the existing target and fractional G quota computed from sources.
+        let targetInterval = (steadyThirty) && alignsToDisplay ? displayInterval : interval
+        publishTargetLocked(mode: mode, interval: targetInterval)
+        let generatedPerRealFrame = min(max(measuredRealInterval / targetInterval - 1.0, 0.0), 1.0)
+        interpolationGenerationAccumulator += generatedPerRealFrame
+        let schedulesGeneratedFrame = interpolationGenerationAccumulator >= 1.0
+        if schedulesGeneratedFrame {
+            interpolationGenerationAccumulator -= 1.0
+        }
+        return interpolationDecision(
+            plan: Plan(
+                displayGeneration: displayGeneration,
+                mode: mode,
+                presentationIntervalSeconds: targetInterval,
+                targetFramesPerSecond: 1.0 / targetInterval,
+                minimumPresentationDurationSeconds: minimumDuration,
+                useTimedPresentation: true,
+                usesDisplayAlignedPairCadence: alignsToDisplay
+            ),
+            rejection: nil,
+            schedulesGeneratedFrame: schedulesGeneratedFrame,
+            historyEligible: sustainableCadence
+        )
+    }
+
+    /**
+     * Apple-sample style uncapped pacing. Each valid adjacent source pair is
+     * timed from its own measured interval; rolling target adaptation and its
+     * probation/quota policy do not steer the pair rate. The sole quota limits
+     * generated work to drawable capacity when the source is faster than the
+     * active panel cadence.
+     */
+    private func sampleInterpolationPlan(realDeltaSeconds: Double) -> InterpolationDecision {
+        guard realDeltaSeconds.isFinite,
+              realDeltaSeconds >= Self.minimumInterpolationSourceInterval else {
+            return InterpolationDecision(
+                plan: nil, rejection: .realCadenceTooFast,
+                adaptiveSchedulingActive: display.adaptiveSchedulingActive
+            )
+        }
+        guard realDeltaSeconds <= Self.maximumInterpolationSourceSampleInterval else {
+            return InterpolationDecision(
+                plan: nil, rejection: .realCadenceTooSlow,
+                adaptiveSchedulingActive: display.adaptiveSchedulingActive
+            )
+        }
+
+        let fastest = fastestIntervalLocked()
+        let sampledPairInterval = realDeltaSeconds * 0.5
+        // Preserve the measured two-times source cadence. The drawable/VSync
+        // path selects legal panel slots; changing this interval to a rounded
+        // cadence would reintroduce target hunting in the uncapped path.
+        let interval = max(sampledPairInterval, fastest)
+
+        let displayedPairInterval = max(
+            fastest,
+            (interval / fastest).rounded() * fastest
+        )
+        let steadyThirty = abs(realDeltaSeconds - Self.steadyThirtySourceInterval) <= 0.002
+        let alignsToDisplay = abs(interval - displayedPairInterval)
+                <= displayedPairInterval * Self.displayAlignedPairRelativeTolerance
+            && (steadyThirty || abs(sampledPairInterval - displayedPairInterval)
+                <= displayedPairInterval * Self.displayAlignedPairRelativeTolerance)
+        let generatedPerRealFrame = min(max(realDeltaSeconds / interval - 1.0, 0.0), 1.0)
+        interpolationGenerationAccumulator += generatedPerRealFrame
+        let schedulesGeneratedFrame = interpolationGenerationAccumulator >= 1.0 - 1e-9
+        if schedulesGeneratedFrame {
+            interpolationGenerationAccumulator = max(0.0, interpolationGenerationAccumulator - 1.0)
+        }
+        let mode: Mode = display.adaptiveSchedulingActive ? .adaptiveRefresh : .fixedRefresh
+        let targetHz = 1.0 / interval
         publishTargetLocked(mode: mode, interval: interval)
         return InterpolationDecision(
             plan: Plan(
                 displayGeneration: displayGeneration,
                 mode: mode,
                 presentationIntervalSeconds: interval,
-                targetFramesPerSecond: 1.0 / interval,
-                // Apple's PresentThread uses the panel minimum here.  The
-                // measured half-source midpoint is enforced by the dedicated
-                // pacing gate; reusing `interval` would delay the real member
-                // twice and turn 40 -> 80 back into roughly 30 -> 60.
-                minimumPresentationDurationSeconds: fastest,
-                // The FI coordinator submits generated and mandatory-real
-                // consecutively to one serial presentation queue.  This is
-                // the sole pacing source for that pair; no parallel Mach-time
-                // wait or DisplayLink callback may also delay either member.
-                useTimedPresentation: true
+                targetFramesPerSecond: targetHz,
+                minimumPresentationDurationSeconds: alignsToDisplay ? displayedPairInterval : fastest,
+                useTimedPresentation: true,
+                usesDisplayAlignedPairCadence: alignsToDisplay
             ),
-            rejection: nil
+            rejection: generatedPerRealFrame > 0 ? nil : .realCadenceTooFast,
+            schedulesGeneratedFrame: schedulesGeneratedFrame,
+            historyEligible: true,
+            sourceHistoryWindowSampleCount: 1,
+            sourceHistoryWindowMeanIntervalSeconds: realDeltaSeconds,
+            adaptiveSchedulingActive: display.adaptiveSchedulingActive,
+            sourceHistoryCadenceArmed: true
+        )
+    }
+
+    /** Camera/sample cadence for the locked 30→60 tier. The ready timestamp
+     * still governs transport gaps, ordered admission, and actual deadlines. */
+    static func productionCadenceDeltaSeconds(
+        readyDeltaSeconds: Double,
+        renderDeltaSeconds: Float,
+        cappedThirty: Bool
+    ) -> Double {
+        guard cappedThirty else { return readyDeltaSeconds }
+        let sample = Double(renderDeltaSeconds)
+        let maximumSampleInterval = maximumInterpolationSourceSampleInterval
+        guard sample.isFinite,
+              (minimumInterpolationSourceInterval...maximumSampleInterval).contains(sample)
+        else { return readyDeltaSeconds }
+        return sample
+    }
+
+    /** Checks whether the requested manual source ceiling can produce evenly paced pairs. */
+    func manualInterpolationSourceRate(outputTarget: Int, userLimit: Int, allowsSteadyThirty: Bool) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard enabled, display.isValid, display.maximumFramesPerSecond >= 70 else { return 0 }
+        let target = min(outputTarget, display.maximumFramesPerSecond) / 2
+        let sourceRate = userLimit > 0 ? min(target, userLimit) : target
+        guard sourceRate >= 35 || (sourceRate == 30 && allowsSteadyThirty) else { return 0 }
+        let outputInterval = 0.5 / Double(sourceRate)
+        if display.adaptiveSchedulingActive {
+            return outputInterval <= display.maximumRefreshInterval + 0.000_001 ? sourceRate : 0
+        }
+        let panelInterval = quantizedIntervalLocked(outputInterval, allowFixedMultiples: true)
+        let tolerance = sourceRate == 30 ? 0.02 : 0.01
+        return abs(outputInterval - panelInterval) <= panelInterval * tolerance ? sourceRate : 0
+    }
+
+    /** Caller holds `lock`; copy the current admission window into the decision value. */
+    private func interpolationDecision(
+        plan: Plan?,
+        rejection: InterpolationRejection?,
+        schedulesGeneratedFrame: Bool? = nil,
+        historyEligible: Bool = false
+    ) -> InterpolationDecision {
+        InterpolationDecision(
+            plan: plan,
+            rejection: rejection,
+            schedulesGeneratedFrame: schedulesGeneratedFrame,
+            historyEligible: historyEligible,
+            sourceHistoryWindowSampleCount: interpolationCadence.admissionWindowSampleCount,
+            sourceHistoryWindowMeanIntervalSeconds: interpolationCadence.admissionMean,
+            adaptiveSchedulingActive: display.adaptiveSchedulingActive,
+            sourceHistoryCadenceArmed: interpolationCadenceArmed
         )
     }
 
@@ -589,13 +985,18 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
      * begins only after a generated/real pair has been admitted.
      */
     func frameInterpolationBaseRealPlan(
-        displaySyncEnabled requestedDisplaySync: Bool
+        displaySyncEnabled requestedDisplaySync: Bool,
+        allowFixedSixtyHz: Bool = false
     ) -> Plan? {
+        let presenter = MetallumCompletedDrawablePresenter.shared
+        presenter.beginEpochWrite()
+        defer { presenter.endEpochWrite() }
         lock.lock()
         defer { lock.unlock() }
         synchronizeDisplaySyncLocked(requestedDisplaySync)
         guard enabled, requestedDisplaySync, display.isValid,
-              display.maximumFramesPerSecond >= 60 else { return nil }
+              display.maximumFramesPerSecond >= 70
+                || allowFixedSixtyHz && display.maximumFramesPerSecond == 60 else { return nil }
         // This interval describes the expected cadence of the one real member
         // while FI is recovering (60 real on a 120-Hz panel). It remains
         // telemetry only because useTimedPresentation is false below.
@@ -611,14 +1012,42 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             presentationIntervalSeconds: interval,
             targetFramesPerSecond: 1.0 / interval,
             minimumPresentationDurationSeconds: 0,
-            useTimedPresentation: false
+            useTimedPresentation: false,
+            usesDisplayAlignedPairCadence: false
         )
     }
 
-    func isCurrent(_ plan: Plan) -> Bool {
+    func validationStatus(for plan: Plan) -> PlanValidation {
         lock.lock()
         defer { lock.unlock() }
-        return enabled && displaySyncEnabled && plan.displayGeneration == displayGeneration
+        guard enabled else { return .schedulerDisabled }
+        guard displaySyncEnabled else { return .displaySyncUnavailable }
+        guard plan.displayGeneration == displayGeneration else { return .staleDisplayPlan }
+        return .current
+    }
+
+    func isCurrent(_ plan: Plan) -> Bool {
+        validationStatus(for: plan) == .current
+    }
+
+    /** A proven 60-to-120 pair relies on Metal's existing one-tick minimum. */
+    func canPresentAdaptivePanelFloorPairWithoutMidpoint(
+        _ plan: Plan,
+        sourceIntervalSeconds: Double,
+        onGlassActive: Bool
+    ) -> Bool {
+        guard onGlassActive, plan.mode == .adaptiveRefresh,
+              plan.requiresProductionMidpointGate else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard isPlanCurrentLocked(plan), display.adaptiveSchedulingActive,
+              display.isBuiltin, display.maximumFramesPerSecond == 120 else { return false }
+        let panelInterval = fastestIntervalLocked()
+        let tolerance = panelInterval * Self.displayAlignedPairRelativeTolerance
+        return abs(panelInterval - 1.0 / 120.0) <= tolerance
+            && abs(plan.presentationIntervalSeconds - panelInterval) <= tolerance
+            && abs(plan.minimumPresentationDurationSeconds - panelInterval) <= tolerance
+            && abs(sourceIntervalSeconds * 0.5 - panelInterval) <= tolerance
     }
 
     /**
@@ -639,9 +1068,13 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         return max(display.displayUpdateGranularity, 0) * 0.25
     }
 
-    func recordRenderCompletion(_ commandBuffer: MTLCommandBuffer) {
+    func recordRenderCompletion(
+        _ commandBuffer: MTLCommandBuffer,
+        gpuDurationOverrideSeconds: Double? = nil
+    ) {
         guard commandBuffer.status == .completed, commandBuffer.error == nil else { return }
-        let duration = commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
+        let duration = gpuDurationOverrideSeconds
+            ?? (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime)
         guard duration.isFinite, duration > 0 else { return }
         lock.lock()
         _ = renderGpuCadence.observe(duration, range: (1.0 / 10_000.0)...0.250)
@@ -653,7 +1086,9 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         drawable: CAMetalDrawable,
         kind: PresentationKind,
         plan: Plan,
-        onPresented: ((OnGlassPresentationFeedback) -> Void)? = nil
+        phase: PairPhase? = nil,
+        onPresented: ((OnGlassPresentationFeedback) -> Void)? = nil,
+        enqueueCompletedDrawable: (() -> Void)? = nil
     ) {
         drawable.addPresentedHandler { [weak self] presented in
             // Pool ownership and cadence accounting are separate contracts.
@@ -675,13 +1110,36 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             }
         }
 
+        if kind == .realOnly, !plan.useTimedPresentation, let enqueueCompletedDrawable {
+            enqueueCompletedDrawable()
+            return
+        }
+
         lock.lock()
         if plan.useTimedPresentation && isPlanCurrentLocked(plan) {
             timedPresentationRequests &+= 1
+            if let phase, kind != .realOnly {
+                let target = kind == .generated ? phase.generated : phase.real
+                if kind == .generated {
+                    lastRequestedRealPhase = phase.real
+                }
+                lock.unlock()
+                if target > CACurrentMediaTime() {
+                    commandBuffer.present(drawable, atTime: target)
+                } else {
+                    commandBuffer.present(drawable)
+                }
+                return
+            }
+            let pairedRealOffset = Self.phaseProbePairedRealMinimum
+                && kind == .interpolatedReal && plan.usesDisplayAlignedPairCadence
+                && display.isBuiltin && display.maximumFramesPerSecond == 120
+                && abs(plan.targetFramesPerSecond - 60.0) < 0.1
+                ? max(display.displayUpdateGranularity, 0) : 0
             lock.unlock()
             commandBuffer.present(
                 drawable,
-                afterMinimumDuration: plan.minimumPresentationDurationSeconds
+                afterMinimumDuration: plan.minimumPresentationDurationSeconds + pairedRealOffset
             )
         } else {
             plainPresentationRequests &+= 1
@@ -690,15 +1148,33 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         }
     }
 
+    func countCompletedDrawableRequest() {
+        lock.lock()
+        timedPresentationRequests &+= 1
+        lock.unlock()
+    }
+
     func snapshot() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
         var intervals: [UInt64] = []
+        var recentKinds: [UInt8] = []
+        var endpoints: [PanelEndpoint] = []
+        if Self.exportsPanelIntervals {
+            endpoints.reserveCapacity(endpointRingCount)
+            let start = endpointRingCount == Self.endpointRingSize ? endpointRingCursor : 0
+            for offset in 0..<endpointRingCount {
+                endpoints.append(endpointRing[(start + offset) % Self.endpointRingSize])
+            }
+        }
         intervals.reserveCapacity(intervalRingCount)
+        if Self.exportsPanelIntervals { recentKinds.reserveCapacity(intervalRingCount) }
         if intervalRingCount > 0 {
             let start = intervalRingCount == Self.intervalRingSize ? intervalRingCursor : 0
             for offset in 0..<intervalRingCount {
-                intervals.append(intervalRing[(start + offset) % Self.intervalRingSize])
+                let index = (start + offset) % Self.intervalRingSize
+                intervals.append(intervalRing[index])
+                if Self.exportsPanelIntervals { recentKinds.append(intervalEndKindRing[index]) }
             }
         }
         return Snapshot(
@@ -718,23 +1194,34 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             targetMisses: targetMisses,
             retargetBoundaries: retargetBoundaries,
             rateTransitions: rateTransitions,
+            presentedIntervalEpoch: presentedIntervalEpoch,
+            presentedIntervalSampleCount: presentedIntervalCount,
+            presentedIntervalSumSeconds: presentedIntervalSum,
+            lastPresentedTimeSeconds: lastPresentedTime,
             meanPresentedIntervalSeconds: presentedIntervalCount > 0
                 ? presentedIntervalSum / Double(presentedIntervalCount) : 0,
-            presentationIntervals: intervals
+            presentationIntervals: intervals,
+            recentPresentationKinds: recentKinds,
+            panelEndpointSamples: endpointSamples,
+            panelEndpointDiscards: endpointDiscards,
+            lastPanelEndpointDiscardTime: lastEndpointDiscardTime,
+            panelEndpoints: endpoints
         )
     }
 
     /** Deterministic native-harness hook for the callback-order counter. */
+    @discardableResult
     func recordPresentationForTests(
         kind: PresentationKind,
         presentedTime: Double,
         targetInterval: Double,
-        tracksTarget: Bool = true
-    ) {
+        tracksTarget: Bool = true,
+        planGeneration: UInt64? = nil
+    ) -> OnGlassPresentationFeedback {
         lock.lock()
-        let generation = displayGeneration
+        let generation = planGeneration ?? displayGeneration
         lock.unlock()
-        _ = recordPresented(
+        return recordPresented(
             kind: kind,
             presentedTime: presentedTime,
             targetInterval: targetInterval,
@@ -758,7 +1245,8 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             presentationIntervalSeconds: 0,
             targetFramesPerSecond: 0,
             minimumPresentationDurationSeconds: 0,
-            useTimedPresentation: false
+            useTimedPresentation: false,
+            usesDisplayAlignedPairCadence: false
         )
     }
 
@@ -790,9 +1278,12 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             guard allowFixedMultiples else { return fastest }
             // Windowed ProMotion still reports the panel's variable interval
             // range, but macOS only enables Adaptive-Sync for fullscreen
-            // content.  Treat it exactly like any other fixed refresh mode so
-            // an 80 FPS FI stream is never advertised on a fixed 120 Hz scan.
-            return max(fastest, ceil(interval / fastest) * fastest)
+            // content. Snap to the nearest fixed-refresh multiple; the source
+            // cadence check below rejects ratios outside its 1% tolerance.
+            // Rounding up here incorrectly turns a near-60 source with ordinary
+            // limiter jitter into a 60 Hz target on a fixed 120 Hz display.
+            let nearestMultiple = max(1, floor(interval / fastest + 0.5))
+            return nearestMultiple * fastest
         }
         let granularity = display.displayUpdateGranularity
         guard granularity.isFinite, granularity > 0 else { return interval }
@@ -850,7 +1341,7 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
     }
 
     /**
-     * A small cadence latch prevents a rolling window on the 30-FPS boundary
+     * A small cadence latch prevents a rolling window at the 35-FPS floor
      * from enabling/disabling FI every other source. Initial warm-up supplies
      * the same eight good windows; a sustained slowdown or recovery must then
      * remain visible for eight consecutive window updates.
@@ -883,6 +1374,12 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         }
     }
 
+    private func recordPanelEndpointDiscardLocked() {
+        guard Self.exportsPanelIntervals else { return }
+        endpointDiscards &+= 1
+        lastEndpointDiscardTime = MetallumMonotonicClock.nowNanoseconds()
+    }
+
     private func recordPresented(
         kind: PresentationKind,
         presentedTime: Double,
@@ -896,6 +1393,13 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         var recordOutOfOrder = false
         var recordTargetMiss = false
         var recordRetargetBoundary = false
+        var reportFirstGeneratedProfilePresentation = false
+        var reportFirstInterpolatedRealProfilePresentation = false
+        var reportFirstComparableProfileInterval = false
+        var profileAdaptiveSchedulingActive = false
+        var profileSourceHistoryWindowSampleCount = 0
+        var profileSourceHistoryMeanIntervalSeconds = 0.0
+        var profilePreviousPresentedTimeSeconds = 0.0
         var comparableFiInterval = false
         var unexpectedFiTransition = false
         var severeLate = false
@@ -910,9 +1414,11 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         lock.lock()
         guard presentedTime.isFinite, presentedTime > 0 else {
             skippedPresentations &+= 1
+            recordPanelEndpointDiscardLocked()
             let currentGeneration = planGeneration == displayGeneration
             lock.unlock()
             return OnGlassPresentationFeedback(
+                presentedTimeSeconds: presentedTime,
                 currentGeneration: currentGeneration,
                 validTimestamp: false,
                 trackedPresentation: tracksTarget,
@@ -942,6 +1448,7 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         // generation's cadence window.
         guard planGeneration == displayGeneration else {
             stalePresentationCallbacks &+= 1
+            recordPanelEndpointDiscardLocked()
             lock.unlock()
             if recordGenerated {
                 MetallumFrameInterpolationTelemetry.shared.recordGeneratedPresentation()
@@ -951,6 +1458,7 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
                 MetallumFrameInterpolationTelemetry.shared.recordRealOnlyPresentation()
             }
             return OnGlassPresentationFeedback(
+                presentedTimeSeconds: presentedTime,
                 currentGeneration: false,
                 validTimestamp: true,
                 trackedPresentation: tracksTarget,
@@ -963,12 +1471,52 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             )
         }
 
+        // The exported sequence is independently monotonic even across soft cadence
+        // resets, and never admits stale display generations or invalid timestamps.
+        if Self.exportsPanelIntervals {
+            let scaledNanoseconds = (presentedTime * 1_000_000_000.0).rounded(.down)
+            if scaledNanoseconds.isFinite, scaledNanoseconds < Double(UInt64.max),
+               scaledNanoseconds >= 1 {
+                let nanos = UInt64(scaledNanoseconds)
+                if nanos > lastEndpointNanoseconds {
+                    endpointRing[endpointRingCursor] = PanelEndpoint(
+                        nanoseconds: nanos, kind: kind.rawValue, displayGeneration: planGeneration)
+                    endpointRingCursor = (endpointRingCursor + 1) % Self.endpointRingSize
+                    endpointRingCount = min(endpointRingCount + 1, Self.endpointRingSize)
+                    endpointSamples &+= 1
+                    lastEndpointNanoseconds = nanos
+                } else {
+                    recordPanelEndpointDiscardLocked()
+                }
+            } else {
+                recordPanelEndpointDiscardLocked()
+            }
+        }
+
+        if Self.frameRateProfileDiagnosticsEnabled {
+            profileAdaptiveSchedulingActive = display.adaptiveSchedulingActive
+            profileSourceHistoryWindowSampleCount = interpolationCadence.admissionWindowSampleCount
+            profileSourceHistoryMeanIntervalSeconds = interpolationCadence.admissionMean
+            if recordGenerated, !reportedFirstGeneratedProfilePresentation {
+                reportedFirstGeneratedProfilePresentation = true
+                reportFirstGeneratedProfilePresentation = true
+            } else if recordInterpolatedReal,
+                      !reportedFirstInterpolatedRealProfilePresentation {
+                reportedFirstInterpolatedRealProfilePresentation = true
+                reportFirstInterpolatedRealProfilePresentation = true
+            }
+        }
+
         if lastPresentedTime > 0 {
             let sameTarget = tracksTarget
                 && lastPresentationTrackedTarget
                 && targetInterval > 0
                 && lastPresentationTargetInterval > 0
-                && abs(targetInterval - lastPresentationTargetInterval) <= 0.000_001
+                // Source cadence estimates move slightly from frame to frame.
+                // Treat targets within 3% as one cadence contract so the FI
+                // alternation window is not reset by normal limiter jitter.
+                && abs(targetInterval - lastPresentationTargetInterval)
+                    <= max(0.000_001, max(targetInterval, lastPresentationTargetInterval) * 0.03)
             let alternatingFiKinds = (lastPresentationKind == .generated
                     && kind == .interpolatedReal)
                 || (lastPresentationKind == .interpolatedReal && kind == .generated)
@@ -990,6 +1538,7 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
                 presentedIntervalCount &+= 1
                 let nanoseconds = UInt64(min(interval * 1_000_000_000.0, Double(UInt64.max)))
                 intervalRing[intervalRingCursor] = nanoseconds
+                if Self.exportsPanelIntervals { intervalEndKindRing[intervalRingCursor] = kind.rawValue }
                 intervalRingCursor = (intervalRingCursor + 1) % Self.intervalRingSize
                 intervalRingCount = min(intervalRingCount + 1, Self.intervalRingSize)
                 // A ProMotion panel can realize an intermediate average rate
@@ -1043,11 +1592,47 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
                 }
             }
         }
-        lastPresentedTime = max(lastPresentedTime, presentedTime)
-        lastPresentationTrackedTarget = tracksTarget
-        lastPresentationTargetInterval = tracksTarget ? targetInterval : 0
-        lastPresentationKind = kind
+        if Self.frameRateProfileDiagnosticsEnabled,
+           comparableFiInterval,
+           !reportedFirstComparableProfileInterval {
+            reportedFirstComparableProfileInterval = true
+            reportFirstComparableProfileInterval = true
+            profilePreviousPresentedTimeSeconds = lastPresentedTime
+        }
+        if presentedTime > lastPresentedTime {
+            // Timestamp, frame kind and target describe one physical
+            // predecessor. A late callback for an earlier frame still counts
+            // as an order fault but cannot relabel that predecessor.
+            lastPresentedTime = presentedTime
+            if kind != .generated {
+                lastActualRealPhase = presentedTime
+            }
+            lastPresentationTrackedTarget = tracksTarget
+            lastPresentationTargetInterval = tracksTarget ? targetInterval : 0
+            lastPresentationKind = kind
+        }
         lock.unlock()
+
+        if reportFirstGeneratedProfilePresentation {
+            MetallumFrameInterpolationTelemetry.shared.recordBoundedDiagnostic(
+                "profile-first-generated-presentation",
+                message: "[metallum] FRAME_RATE_PROFILE_FIRST_ON_GLASS kind=generated presented_time_seconds=\(presentedTime) monotonic_nanos=\(MetallumMonotonicClock.nowNanoseconds()) adaptive_scheduling_active=\(profileAdaptiveSchedulingActive) source_history_window_samples=\(profileSourceHistoryWindowSampleCount) source_history_mean_ms=\(profileSourceHistoryMeanIntervalSeconds * 1_000.0)",
+                limit: 1
+            )
+        } else if reportFirstInterpolatedRealProfilePresentation {
+            MetallumFrameInterpolationTelemetry.shared.recordBoundedDiagnostic(
+                "profile-first-interpolated-real-presentation",
+                message: "[metallum] FRAME_RATE_PROFILE_FIRST_ON_GLASS kind=interpolated_real presented_time_seconds=\(presentedTime) monotonic_nanos=\(MetallumMonotonicClock.nowNanoseconds()) adaptive_scheduling_active=\(profileAdaptiveSchedulingActive) source_history_window_samples=\(profileSourceHistoryWindowSampleCount) source_history_mean_ms=\(profileSourceHistoryMeanIntervalSeconds * 1_000.0)",
+                limit: 1
+            )
+        }
+        if reportFirstComparableProfileInterval {
+            MetallumFrameInterpolationTelemetry.shared.recordBoundedDiagnostic(
+                "profile-first-comparable-fi-pair",
+                message: "[metallum] FRAME_RATE_PROFILE_FIRST_COMPARABLE_FI_PAIR previous_presented_time_seconds=\(profilePreviousPresentedTimeSeconds) current_presented_time_seconds=\(presentedTime) interval_ms=\((presentedTime - profilePreviousPresentedTimeSeconds) * 1_000.0) pair_ordered=\(presentedTime >= profilePreviousPresentedTimeSeconds) target_interval_ms=\(targetInterval * 1_000.0) adaptive_scheduling_active=\(profileAdaptiveSchedulingActive) source_history_window_samples=\(profileSourceHistoryWindowSampleCount) source_history_mean_ms=\(profileSourceHistoryMeanIntervalSeconds * 1_000.0)",
+                limit: 1
+            )
+        }
 
         // Existing FI counters now describe frames that actually reached the
         // display, not merely command buffers that completed on the GPU.
@@ -1078,6 +1663,7 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
             )
         }
         return OnGlassPresentationFeedback(
+            presentedTimeSeconds: presentedTime,
             currentGeneration: true,
             validTimestamp: true,
             trackedPresentation: tracksTarget,
@@ -1098,15 +1684,23 @@ final class MetallumExtendedProMotionScheduler: @unchecked Sendable {
         interpolationSelectedInterval = 0
         fasterRealOnlyConfirmations = 0
         fasterInterpolationConfirmations = 0
+        strictReducedThirtyAcquired = false
         interpolationCadenceArmed = false
         interpolationCadenceGoodWindows = 0
         interpolationCadenceSlowWindows = 0
+        interpolationGenerationAccumulator = 0
+        lastUncappedSamplePacing = false
         currentMode = .unmanaged
         currentTargetFramesPerSecond = 0
         lastPresentedTime = 0
+        lastActualRealPhase = 0
+        lastRequestedRealPhase = 0
         // Interval statistics describe one display/sync contract.  Keeping
         // samples from the previous screen or fullscreen state would make the
         // histogram report a transition as persistent pacing jitter.
+        // Accepted FI plans can survive a cadence reset without changing
+        // displayGeneration. Report deltas must also match this reset epoch.
+        presentedIntervalEpoch &+= 1
         presentedIntervalSum = 0
         presentedIntervalCount = 0
         intervalRingCount = 0
@@ -1245,6 +1839,16 @@ final class MetallumExtendedProMotionSchedulerRegistry: @unchecked Sendable {
     }
 }
 
+@_cdecl("metallum_frame_interpolation_manual_source_rate_v1")
+public func metallum_frame_interpolation_manual_source_rate_v1(
+    _ layer: CAMetalLayer?, _ outputTarget: Int32, _ userLimit: Int32, _ allowsSteadyThirty: Int32
+) -> Int32 {
+    guard let layer else { return 0 }
+    return Int32(MetallumExtendedProMotionSchedulerRegistry.shared.scheduler(for: layer)
+        .manualInterpolationSourceRate(outputTarget: Int(outputTarget), userLimit: Int(userLimit),
+                                       allowsSteadyThirty: allowsSteadyThirty != 0))
+}
+
 /** Deterministic policy and precision-timer validation loaded by the native harness. */
 @_cdecl("metallum_extended_promotion_scheduler_stress_v1")
 public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
@@ -1260,6 +1864,58 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
     )
     let scheduler = MetallumExtendedProMotionScheduler(enabled: true)
     scheduler.updateDisplay(adaptive)
+    guard scheduler.manualInterpolationSourceRate(outputTarget: 90, userLimit: 260, allowsSteadyThirty: true) == 45,
+          scheduler.manualInterpolationSourceRate(outputTarget: 120, userLimit: 30, allowsSteadyThirty: true) == 30,
+          scheduler.manualInterpolationSourceRate(outputTarget: 120, userLimit: 30, allowsSteadyThirty: false) == 0,
+          scheduler.manualInterpolationSourceRate(outputTarget: 120, userLimit: 32, allowsSteadyThirty: true) == 0
+    else { return -58 }
+
+    // A 30-FPS renderer can hand sources over early/late according to how
+    // much CPU encoding each frame needed. Reproduce capped render starts
+    // from an observed Nether replay and validate the actual scheduler plan.
+    let cappedScheduler = MetallumExtendedProMotionScheduler(enabled: true)
+    cappedScheduler.updateDisplay(adaptive)
+    let handoffIntervals = [0.047_14, 0.044_43, 0.028_65, 0.044_19, 0.019_95, 0.038_01, 0.023_81]
+    var cappedDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
+        plan: nil, rejection: .warmingUp
+    )
+    for index in 0..<48 {
+        let handoff = handoffIntervals[index % handoffIntervals.count]
+        let renderDelta: Float = index.isMultiple(of: 3) ? 0.034 : 0.033
+        guard MetallumExtendedProMotionScheduler.productionCadenceDeltaSeconds(
+            readyDeltaSeconds: handoff, renderDeltaSeconds: renderDelta, cappedThirty: false
+        ) == handoff else { return -73 }
+        cappedDecision = cappedScheduler.frameInterpolationPlan(
+            realDeltaSeconds: MetallumExtendedProMotionScheduler.productionCadenceDeltaSeconds(
+                readyDeltaSeconds: handoff, renderDeltaSeconds: renderDelta, cappedThirty: true
+            ),
+            displaySyncEnabled: true,
+            allowsSteadyThirtyFps: true
+        )
+    }
+    guard let cappedPlan = cappedDecision.plan,
+          cappedDecision.historyEligible, cappedDecision.sourceHistoryCadenceArmed,
+          abs(cappedPlan.targetFramesPerSecond - 60.0) < 0.000_1 else { return -74 }
+
+    // The render timestamp is optional evidence for cadence. An invalid
+    // sample keeps the original accepted-source clock and its existing gates.
+    let acceptedDelta = 1.0 / 30.0
+    let invalidRenderSamples: [Float] = [-.infinity, -0.01, 0, 0.001, 0.051, .infinity, .nan]
+    for invalid in invalidRenderSamples {
+        guard MetallumExtendedProMotionScheduler.productionCadenceDeltaSeconds(
+            readyDeltaSeconds: acceptedDelta, renderDeltaSeconds: invalid, cappedThirty: true
+        ) == acceptedDelta else { return -75 }
+    }
+
+    let warmupScheduler = MetallumExtendedProMotionScheduler(enabled: true)
+    warmupScheduler.updateDisplay(adaptive)
+    let warmupDecision = warmupScheduler.frameInterpolationPlan(
+        realDeltaSeconds: 1.0 / 60.0,
+            displaySyncEnabled: true
+    )
+    guard warmupDecision.plan == nil,
+          warmupDecision.rejection == .warmingUp,
+          warmupDecision.historyEligible else { return -21 }
 
     var decision = MetallumExtendedProMotionScheduler.InterpolationDecision(
         plan: nil,
@@ -1278,6 +1934,112 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
             < 0.000_001,
           abs(sixtyToOneTwenty.targetFramesPerSecond - 120.0) < 0.5 else {
         return -1
+    }
+    guard decision.historyEligible else { return -20 }
+    guard scheduler.canPresentAdaptivePanelFloorPairWithoutMidpoint(
+        sixtyToOneTwenty, sourceIntervalSeconds: 1.0 / 60.0, onGlassActive: true
+    ), !scheduler.canPresentAdaptivePanelFloorPairWithoutMidpoint(
+        sixtyToOneTwenty, sourceIntervalSeconds: 1.0 / 60.0, onGlassActive: false
+    ), !scheduler.canPresentAdaptivePanelFloorPairWithoutMidpoint(
+        sixtyToOneTwenty, sourceIntervalSeconds: 1.0 / 59.0, onGlassActive: true
+    ), !scheduler.canPresentAdaptivePanelFloorPairWithoutMidpoint(
+        sixtyToOneTwenty, sourceIntervalSeconds: 1.0 / 65.0, onGlassActive: true
+    ) else { return -65 }
+
+    for (sourceFps, expectedOutputFps) in [(60.0, 120.0), (55.0, 110.0),
+                                           (45.0, 90.0), (35.0, 70.0)] {
+        let rateScheduler = MetallumExtendedProMotionScheduler(enabled: true)
+        rateScheduler.updateDisplay(adaptive)
+        var rateDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
+            plan: nil, rejection: .warmingUp
+        )
+        for _ in 0..<8 {
+            rateDecision = rateScheduler.frameInterpolationPlan(
+                realDeltaSeconds: 1.0 / sourceFps,
+                displaySyncEnabled: true
+            )
+        }
+        guard let ratePlan = rateDecision.plan,
+              ratePlan.mode == .adaptiveRefresh,
+              abs(ratePlan.targetFramesPerSecond - expectedOutputFps) < 0.5,
+              rateDecision.historyEligible else {
+            return -40
+        }
+        guard rateScheduler.canPresentAdaptivePanelFloorPairWithoutMidpoint(
+            ratePlan, sourceIntervalSeconds: 1.0 / sourceFps, onGlassActive: true
+        ) == (sourceFps == 60) else { return -66 }
+        if sourceFps == 60 {
+            rateScheduler.updateDisplaySyncEnabled(false)
+            guard !rateScheduler.canPresentAdaptivePanelFloorPairWithoutMidpoint(
+                ratePlan, sourceIntervalSeconds: 1.0 / 60.0, onGlassActive: true
+            ) else { return -67 }
+            rateScheduler.updateDisplaySyncEnabled(true)
+            guard !rateScheduler.canPresentAdaptivePanelFloorPairWithoutMidpoint(
+                ratePlan, sourceIntervalSeconds: 1.0 / 60.0, onGlassActive: true
+            ) else { return -68 }
+        }
+    }
+    // A source above half refresh must cap total real+generated output at the
+    // panel maximum by scheduling a fractional number of generated frames.
+    let panelCappedScheduler = MetallumExtendedProMotionScheduler(enabled: true)
+    panelCappedScheduler.updateDisplay(adaptive)
+    var panelCappedAccepted = 0
+    var panelCappedGenerated = 0
+    for _ in 0..<600 {
+        let panelCapped = panelCappedScheduler.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 65.0,
+            displaySyncEnabled: true
+        )
+        guard let plan = panelCapped.plan,
+              abs(plan.targetFramesPerSecond - 120.0) < 0.5 else {
+            if panelCapped.plan != nil { return -46 }
+            continue
+        }
+        panelCappedAccepted += 1
+        guard panelCapped.historyEligible else { return -49 }
+        if panelCapped.schedulesGeneratedFrame {
+            panelCappedGenerated += 1
+        }
+    }
+    guard panelCappedAccepted >= 500,
+          panelCappedGenerated > 0,
+          panelCappedGenerated < panelCappedAccepted else {
+        return -47
+    }
+    let panelCappedOutputFps = 65.0
+        * (1.0 + Double(panelCappedGenerated) / Double(panelCappedAccepted))
+    guard abs(panelCappedOutputFps - 120.0) < 0.5 else {
+        return -48
+    }
+
+    let belowFloorScheduler = MetallumExtendedProMotionScheduler(enabled: true)
+    belowFloorScheduler.updateDisplay(adaptive)
+    var belowFloorDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
+        plan: nil, rejection: .warmingUp
+    )
+    for _ in 0..<16 {
+        belowFloorDecision = belowFloorScheduler.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 34.99,
+            displaySyncEnabled: true
+        )
+    }
+    guard belowFloorDecision.plan == nil,
+          belowFloorDecision.rejection == .realCadenceTooSlow,
+          !belowFloorDecision.historyEligible else {
+        return -41
+    }
+    // Recovery above the floor re-arms only after the same stable-window
+    // evidence, and returns to the measured 2x target without changing caps.
+    var recoveryDecision = belowFloorDecision
+    for _ in 0..<16 {
+        recoveryDecision = belowFloorScheduler.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 45.0,
+            displaySyncEnabled: true
+        )
+    }
+    guard let recoveredPlan = recoveryDecision.plan,
+          abs(recoveredPlan.targetFramesPerSecond - 90.0) < 0.5 else {
+        return -42
     }
 
     let adaptiveForty = MetallumExtendedProMotionScheduler(enabled: true)
@@ -1298,9 +2060,9 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
         return -2
     }
 
-    // Real ProMotion panels advertise 1/240-second update granularity.  A
-    // small sustainable-cadence reserve above 25 ms must stay at the faster
-    // 12.5-ms step (40 -> 80), never round up to a self-throttling 16.67 ms.
+    // Real ProMotion panels advertise discrete update granularity, but the
+    // requested FI interval remains the measured source interval / 2. The
+    // display realizes this target with neighboring legal scan intervals.
     let granularAdaptive = MetallumDisplayTimingSnapshot(
         displayID: 1,
         maximumFramesPerSecond: 120,
@@ -1311,8 +2073,23 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
         fullscreen: true,
         isBuiltin: true
     )
+    let granularThirty = MetallumExtendedProMotionScheduler(enabled: true)
+    granularThirty.updateDisplay(granularAdaptive)
+    var granularThirtyPlan: MetallumExtendedProMotionScheduler.Plan?
+    for _ in 0..<48 {
+        granularThirtyPlan = granularThirty.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 30.0, displaySyncEnabled: true, allowsSteadyThirtyFps: true
+        ).plan
+    }
+    guard let granularThirtyPlan, granularThirtyPlan.usesDisplayAlignedPairCadence,
+          abs(granularThirtyPlan.presentationIntervalSeconds - 1.0 / 60.0) < 0.000_001,
+          abs(granularThirtyPlan.minimumPresentationDurationSeconds - (1.0 / 60.0 - 1.0 / 480.0))
+            < 0.000_001 else { return -68 }
+
     let granularForty = MetallumExtendedProMotionScheduler(enabled: true)
     granularForty.updateDisplay(granularAdaptive)
+    guard granularForty.manualInterpolationSourceRate(
+            outputTarget: 80, userLimit: 260, allowsSteadyThirty: true) == 40 else { return -58 }
     var granularDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
         plan: nil,
         rejection: .warmingUp
@@ -1324,7 +2101,7 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
         )
     }
     guard let granularPlan = granularDecision.plan,
-          abs(granularPlan.targetFramesPerSecond - 80.0) < 0.5,
+          abs(granularPlan.targetFramesPerSecond - (2.0 / 0.0256)) < 0.5,
           abs(granularForty.midpointSubmissionCompensationSeconds(for: granularPlan)
                 - 1.0 / 960.0) < 0.000_001 else {
         return -24
@@ -1342,7 +2119,7 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
         )
     }
     guard let granularFastPlan = granularFastDecision.plan,
-          abs(granularFastPlan.targetFramesPerSecond - 80.0) < 0.5 else {
+          abs(granularFastPlan.targetFramesPerSecond - (2.0 / 0.0248)) < 0.5 else {
         return -31
     }
 
@@ -1449,9 +2226,8 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
         return -21
     }
 
-    // Reproduce the measured limiter shape: 30% of individual samples are
-    // slower than 34 ms while the unbiased mean remains 33.441 ms. Consecutive
-    // late wakes must not erase history or interrupt the 30 -> 60 plan.
+    // Exercise source jitter around the new 35-FPS inclusive floor. A stable
+    // mean above the floor must keep its source-derived 2x target.
     let limiterJitterScheduler = MetallumExtendedProMotionScheduler(enabled: true)
     limiterJitterScheduler.updateDisplay(adaptive)
     var limiterJitterDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
@@ -1459,21 +2235,28 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
     )
     for _ in 0..<8 {
         limiterJitterDecision = limiterJitterScheduler.frameInterpolationPlan(
-            realDeltaSeconds: 0.033_44,
+            realDeltaSeconds: 1.0 / 35.0,
             displaySyncEnabled: true
         )
     }
     guard limiterJitterDecision.plan != nil else { return -32 }
     for index in 0..<300 {
-        let delta = index % 10 < 3 ? 0.035_45 : 0.032_58
+        // 20% 29.0-ms wakes and 80% 27.8-ms wakes average ~35.66 FPS.
+        // Two slow then eight fast samples preserve the 35-FPS floor and
+        // exercise the scheduler's eight-sample faster-rate confirmation.
+        let delta = index % 10 < 2 ? 0.029_0 : 0.027_8
         limiterJitterDecision = limiterJitterScheduler.frameInterpolationPlan(
             realDeltaSeconds: delta,
             displaySyncEnabled: true
         )
         guard let limiterJitterPlan = limiterJitterDecision.plan,
-              abs(limiterJitterPlan.targetFramesPerSecond - 60.0) < 0.5 else {
+              (68.0...72.0).contains(limiterJitterPlan.targetFramesPerSecond) else {
             return -32
         }
+    }
+    guard let settledLimiterJitterPlan = limiterJitterDecision.plan,
+          abs(settledLimiterJitterPlan.targetFramesPerSecond - (2.0 / 0.028_04)) < 0.5 else {
+        return -45
     }
 
     let belowMinimumRateScheduler = MetallumExtendedProMotionScheduler(enabled: true)
@@ -1499,7 +2282,7 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
     )
     for _ in 0..<8 {
         cadenceRecovery = cadenceRecoveryScheduler.frameInterpolationPlan(
-            realDeltaSeconds: 0.033_44,
+            realDeltaSeconds: 1.0 / 35.0,
             displaySyncEnabled: true
         )
     }
@@ -1516,26 +2299,30 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
     }
     for _ in 0..<32 {
         cadenceRecovery = cadenceRecoveryScheduler.frameInterpolationPlan(
-            realDeltaSeconds: 0.033_44,
+            realDeltaSeconds: 1.0 / 35.0,
             displaySyncEnabled: true
         )
     }
     guard let recoveredCadencePlan = cadenceRecovery.plan,
-          abs(recoveredCadencePlan.targetFramesPerSecond - 60.0) < 0.5 else {
-        return -36
+          abs(recoveredCadencePlan.targetFramesPerSecond - 70.0) < 0.5 else {
+        return -46
     }
 
-    let tooFastScheduler = MetallumExtendedProMotionScheduler(enabled: true)
-    tooFastScheduler.updateDisplay(adaptive)
-    var tooFast = MetallumExtendedProMotionScheduler.InterpolationDecision(
+    // Source above half refresh is accepted at the panel cap; the quota starts
+    // with real-only frames until enough generated-frame credit accumulates.
+    let cappedRefreshScheduler = MetallumExtendedProMotionScheduler(enabled: true)
+    cappedRefreshScheduler.updateDisplay(adaptive)
+    var cappedRefresh = MetallumExtendedProMotionScheduler.InterpolationDecision(
         plan: nil, rejection: .warmingUp
     )
     for _ in 0..<8 {
-        tooFast = tooFastScheduler.frameInterpolationPlan(
+        cappedRefresh = cappedRefreshScheduler.frameInterpolationPlan(
             realDeltaSeconds: 1.0 / 90.0, displaySyncEnabled: true
         )
     }
-    guard tooFast.plan == nil, tooFast.rejection == .realCadenceTooFast else {
+    guard let cappedRefreshPlan = cappedRefresh.plan,
+          abs(cappedRefreshPlan.targetFramesPerSecond - 120.0) < 0.5,
+          cappedRefresh.rejection == nil else {
         return -6
     }
     let noSync = scheduler.frameInterpolationPlan(
@@ -1579,6 +2366,53 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
     )
     let windowedScheduler = MetallumExtendedProMotionScheduler(enabled: true)
     windowedScheduler.updateDisplay(windowed)
+    let alignedPair = MetallumExtendedProMotionScheduler(enabled: true)
+    let ordinaryPair = MetallumExtendedProMotionScheduler(enabled: true)
+    alignedPair.updateDisplay(windowed)
+    ordinaryPair.updateDisplay(windowed)
+    var alignedPlans = 0
+    var rejectedPlans = 0
+    for source in 0..<240 {
+        let delta = source < 16 ? 0.0162 : source >= 200 ? 1.0 / 55.0
+            : source % 10 < 3 ? 0.0170 : 0.01653
+        let candidate = alignedPair.frameInterpolationPlan(
+            realDeltaSeconds: delta, displaySyncEnabled: true, fixedPanelSourceRate: 60
+        )
+        let ordinary = ordinaryPair.frameInterpolationPlan(
+            realDeltaSeconds: delta, displaySyncEnabled: true
+        )
+        guard candidate.rejection == ordinary.rejection,
+              candidate.historyEligible == ordinary.historyEligible,
+              candidate.schedulesGeneratedFrame == ordinary.schedulesGeneratedFrame,
+              candidate.plan?.presentationIntervalSeconds == ordinary.plan?.presentationIntervalSeconds else {
+            return -60
+        }
+        if let plan = candidate.plan {
+            guard plan.mode == .fixedRefresh, plan.usesDisplayAlignedPairCadence,
+                  !plan.requiresProductionMidpointGate,
+                  ordinary.plan?.requiresProductionMidpointGate == true,
+                  abs(plan.minimumPresentationDurationSeconds - 1.0 / 120.0) < 0.000_001 else {
+                return -61
+            }
+            alignedPlans += 1
+        } else if candidate.rejection == .fixedCadenceMismatch {
+            rejectedPlans += 1
+        }
+    }
+    guard alignedPlans > 120, rejectedPlans > 20 else { return -62 }
+    let incompatibleLimiter = MetallumExtendedProMotionScheduler(enabled: true)
+    incompatibleLimiter.updateDisplay(windowed)
+    var incompatibleDecision: MetallumExtendedProMotionScheduler.InterpolationDecision?
+    for _ in 0..<16 {
+        incompatibleDecision = incompatibleLimiter.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 60.0, displaySyncEnabled: true, fixedPanelSourceRate: 45
+        )
+    }
+    guard let incompatiblePlan = incompatibleDecision?.plan,
+          incompatiblePlan.requiresProductionMidpointGate,
+          !incompatibleLimiter.canPresentAdaptivePanelFloorPairWithoutMidpoint(
+              incompatiblePlan, sourceIntervalSeconds: 1.0 / 60.0, onGlassActive: true
+          ) else { return -63 }
     let windowedRealOnly = windowedScheduler.realOnlyPlan(
         renderDeltaSeconds: 1.0 / 60.0,
         displaySyncEnabled: true
@@ -1595,13 +2429,13 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
     )
     for index in 0..<300 {
         fixedLimiterJitter = fixedLimiterJitterScheduler.frameInterpolationPlan(
-            realDeltaSeconds: index % 10 < 3 ? 0.035_45 : 0.032_58,
+            realDeltaSeconds: index % 10 < 3 ? 0.017_0 : 0.016_53,
             displaySyncEnabled: true
         )
         if index >= 15 {
             guard let plan = fixedLimiterJitter.plan,
                   plan.mode == .fixedRefresh,
-                  abs(plan.targetFramesPerSecond - 60.0) < 0.5 else {
+                  abs(plan.targetFramesPerSecond - 120.0) < 0.5 else {
                 return -36
             }
         }
@@ -1617,34 +2451,163 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
         )
     }
     guard invalidWindowedFi.plan == nil,
-          invalidWindowedFi.rejection == .fixedCadenceMismatch else {
+          invalidWindowedFi.rejection == .fixedCadenceMismatch,
+          !invalidWindowedFi.historyEligible else {
         return -10
     }
+    let steadyThirtyScheduler = MetallumExtendedProMotionScheduler(enabled: true)
+    steadyThirtyScheduler.updateDisplay(windowed)
+    var thirtyDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
+        plan: nil,
+        rejection: .warmingUp
+    )
+    for index in 0..<32 {
+        thirtyDecision = steadyThirtyScheduler.frameInterpolationPlan(
+            realDeltaSeconds: index.isMultiple(of: 2) ? 0.032_5 : 0.034_1,
+            displaySyncEnabled: true,
+            allowsSteadyThirtyFps: true
+        )
+        if index < 15, thirtyDecision.plan != nil { return -48 }
+    }
+    guard let thirtyPlan = thirtyDecision.plan,
+          thirtyDecision.historyEligible,
+          !thirtyPlan.requiresProductionMidpointGate,
+          abs(thirtyPlan.minimumPresentationDurationSeconds - 1.0 / 60.0)
+            < 0.000_001 else {
+        return -49
+    }
+    thirtyDecision = steadyThirtyScheduler.frameInterpolationPlan(
+        realDeltaSeconds: 0.039_5,
+        displaySyncEnabled: true,
+        allowsSteadyThirtyFps: true
+    )
+    guard thirtyDecision.plan?.usesDisplayAlignedPairCadence == true,
+          thirtyDecision.historyEligible else { return -51 }
+    thirtyDecision = steadyThirtyScheduler.frameInterpolationPlan(
+        realDeltaSeconds: 0.027_5,
+        displaySyncEnabled: true,
+        allowsSteadyThirtyFps: true
+    )
+    guard thirtyDecision.plan == nil,
+          thirtyDecision.rejection == .awaitingSteadyThirty,
+          !thirtyDecision.historyEligible else { return -52 }
+    for index in 0..<32 {
+        // The average is still 30, but half the inputs would miss their slot.
+        thirtyDecision = steadyThirtyScheduler.frameInterpolationPlan(
+            realDeltaSeconds: (1.0 / 30.0) + (index.isMultiple(of: 2) ? 0.010 : -0.010),
+            displaySyncEnabled: true,
+            allowsSteadyThirtyFps: true
+        )
+    }
+    guard thirtyDecision.plan == nil,
+          thirtyDecision.rejection == .awaitingSteadyThirty,
+          !thirtyDecision.historyEligible else {
+        return -50
+    }
+    for _ in 0..<24 {
+        thirtyDecision = steadyThirtyScheduler.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 30.0,
+            displaySyncEnabled: true,
+            allowsSteadyThirtyFps: true
+        )
+    }
+    guard thirtyDecision.plan?.usesDisplayAlignedPairCadence == true,
+          thirtyDecision.historyEligible else { return -53 }
+    // A sustained mismatch has no display slot for a generated frame. It
+    // must not keep feeding the GPU, and compatible cadence can recover on
+    // the same display when the source stream changes.
+    for _ in 0..<24 {
+        invalidWindowedFi = windowedScheduler.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 40.0,
+            displaySyncEnabled: true
+        )
+        guard invalidWindowedFi.plan == nil,
+              invalidWindowedFi.rejection == .fixedCadenceMismatch,
+              !invalidWindowedFi.historyEligible else { return -10 }
+    }
+    for _ in 0..<24 {
+        invalidWindowedFi = windowedScheduler.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 60.0,
+            displaySyncEnabled: true
+        )
+    }
+    guard let recoveredWindowedPlan = invalidWindowedFi.plan,
+          recoveredWindowedPlan.mode == .fixedRefresh,
+          invalidWindowedFi.historyEligible else { return -10 }
+    windowedScheduler.updateDisplay(granularAdaptive)
+    guard windowedScheduler.validationStatus(for: recoveredWindowedPlan) == .staleDisplayPlan else { return -10 }
+    for _ in 0..<8 {
+        invalidWindowedFi = windowedScheduler.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 56.75,
+            displaySyncEnabled: true
+        )
+    }
+    guard invalidWindowedFi.plan?.mode == .adaptiveRefresh,
+          invalidWindowedFi.adaptiveSchedulingActive,
+          invalidWindowedFi.historyEligible else { return -10 }
 
-    scheduler.updateDisplay(MetallumDisplayTimingSnapshot(
+    let fixedRefresh120 = MetallumDisplayTimingSnapshot(
         displayID: 2,
-        maximumFramesPerSecond: 60,
-        minimumRefreshInterval: 1.0 / 60.0,
-        maximumRefreshInterval: 1.0 / 60.0,
-        displayUpdateGranularity: 1.0 / 60.0,
+        maximumFramesPerSecond: 120,
+        minimumRefreshInterval: 1.0 / 120.0,
+        maximumRefreshInterval: 1.0 / 120.0,
+        displayUpdateGranularity: 1.0 / 120.0,
         lastDisplayUpdateTimestamp: 2,
         fullscreen: true,
         isBuiltin: true
-    ))
+    )
+    scheduler.updateDisplay(fixedRefresh120)
     var fixedDecision = scheduler.frameInterpolationPlan(
-        realDeltaSeconds: 1.0 / 30.0,
+        realDeltaSeconds: 1.0 / 60.0,
         displaySyncEnabled: true
     )
     for _ in 0..<7 {
         fixedDecision = scheduler.frameInterpolationPlan(
-            realDeltaSeconds: 1.0 / 30.0,
+            realDeltaSeconds: 1.0 / 60.0,
             displaySyncEnabled: true
         )
     }
     guard let fixedPlan = fixedDecision.plan,
           fixedPlan.mode == .fixedRefresh,
-          abs(fixedPlan.targetFramesPerSecond - 60.0) < 0.5 else {
+          abs(fixedPlan.targetFramesPerSecond - 120.0) < 0.5 else {
         return -11
+    }
+    let fixedNonRepresentable = MetallumExtendedProMotionScheduler(enabled: true)
+    fixedNonRepresentable.updateDisplay(fixedRefresh120)
+    guard fixedNonRepresentable.manualInterpolationSourceRate(
+            outputTarget: 80, userLimit: 260, allowsSteadyThirty: true) == 0,
+          fixedNonRepresentable.manualInterpolationSourceRate(
+            outputTarget: 120, userLimit: 260, allowsSteadyThirty: true) == 60,
+          fixedNonRepresentable.manualInterpolationSourceRate(
+            outputTarget: 60, userLimit: 260, allowsSteadyThirty: true) == 30
+    else { return -59 }
+    var fixedNonRepresentableDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
+        plan: nil, rejection: .warmingUp
+    )
+    for _ in 0..<16 {
+        fixedNonRepresentableDecision = fixedNonRepresentable.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 55.0,
+            displaySyncEnabled: true
+        )
+    }
+    guard fixedNonRepresentableDecision.plan == nil,
+          fixedNonRepresentableDecision.rejection == .fixedCadenceMismatch else {
+        return -43
+    }
+    let fixedCappedSource = MetallumExtendedProMotionScheduler(enabled: true)
+    fixedCappedSource.updateDisplay(fixedRefresh120)
+    var fixedCappedDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
+        plan: nil, rejection: .warmingUp
+    )
+    for _ in 0..<16 {
+        fixedCappedDecision = fixedCappedSource.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 65.0,
+            displaySyncEnabled: true
+        )
+    }
+    guard fixedCappedDecision.plan == nil,
+          fixedCappedDecision.rejection == .fixedCadenceMismatch else {
+        return -49
     }
     guard !scheduler.isCurrent(sixtyToOneTwenty) else { return -12 }
 
@@ -1675,6 +2638,12 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
             == generatedBefore + 2 else {
         return -16
     }
+    let afterOutOfOrder = callbackOrder.recordPresentationForTests(
+        kind: .generated, presentedTime: 10.0 + 2.0 / 120.0, targetInterval: 1.0 / 120.0
+    )
+    guard afterOutOfOrder.comparableFiInterval,
+          !afterOutOfOrder.unexpectedFiTransition,
+          !afterOutOfOrder.outOfOrder else { return -51 }
 
     let targetBoundary = MetallumExtendedProMotionScheduler(enabled: true)
     targetBoundary.updateDisplay(adaptive)
@@ -1717,6 +2686,31 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
     )
     guard granularTarget.snapshot().targetMisses == 1 else { return -30 }
 
+    // 90-Hz average output on a 120-Hz ProMotion panel uses legal adjacent
+    // scan intervals (one 8.33 ms step and two 12.5 ms steps per cycle).
+    // These are panel-quantized presentations, not target misses or retargets.
+    let ninetyHertzFeedback = MetallumExtendedProMotionScheduler(enabled: true)
+    ninetyHertzFeedback.updateDisplay(granularAdaptive)
+    var ninetyTime = 50.0
+    for sample in 0..<13 {
+        let kind: MetallumExtendedProMotionScheduler.PresentationKind =
+            sample.isMultiple(of: 2) ? .generated : .interpolatedReal
+        ninetyHertzFeedback.recordPresentationForTests(
+            kind: kind, presentedTime: ninetyTime, targetInterval: 1.0 / 90.0
+        )
+        if sample < 12 {
+            let cycle = sample % 3
+            ninetyTime += cycle == 0 ? 1.0 / 120.0 : 1.0 / 80.0
+        }
+    }
+    let ninetyFeedback = ninetyHertzFeedback.snapshot()
+    guard ninetyFeedback.targetMisses == 0,
+          ninetyFeedback.retargetBoundaries == 0,
+          ninetyFeedback.presentedIntervalSampleCount == 12,
+          abs(ninetyFeedback.presentedIntervalSumSeconds / 12.0 - 1.0 / 90.0) < 0.000_01 else {
+        return -44
+    }
+
     let retargeted = MetallumExtendedProMotionScheduler(enabled: true)
     retargeted.updateDisplay(granularAdaptive)
     retargeted.recordPresentationForTests(
@@ -1732,10 +2726,297 @@ public func metallum_extended_promotion_scheduler_stress_v1() -> Int32 {
     guard retargeted.snapshot().targetMisses == 0,
           retargeted.snapshot().retargetBoundaries == 1 else { return -31 }
 
+    // Scalar exports permit report-boundary means from actual presentedTime
+    // callbacks. First/duplicate/invalid/out-of-order callbacks add no interval.
+    let intervalExports = MetallumExtendedProMotionScheduler(enabled: true)
+    intervalExports.updateDisplay(adaptive)
+    let emptyIntervals = intervalExports.snapshot()
+    guard emptyIntervals.presentedIntervalSampleCount == 0,
+          emptyIntervals.presentedIntervalSumSeconds == 0,
+          emptyIntervals.lastPresentedTimeSeconds == 0 else { return -50 }
+    intervalExports.recordPresentationForTests(
+        kind: .realOnly, presentedTime: 50.0, targetInterval: 0,
+        tracksTarget: false
+    )
+    let seededIntervals = intervalExports.snapshot()
+    guard seededIntervals.presentedIntervalSampleCount == 0,
+          seededIntervals.presentedIntervalSumSeconds == 0,
+          seededIntervals.lastPresentedTimeSeconds == 50.0 else { return -51 }
+    intervalExports.recordPresentationForTests(
+        kind: .generated, presentedTime: 50.125, targetInterval: 0,
+        tracksTarget: false
+    )
+    let firstInterval = intervalExports.snapshot()
+    intervalExports.recordPresentationForTests(
+        kind: .interpolatedReal, presentedTime: 50.375, targetInterval: 0,
+        tracksTarget: false
+    )
+    let secondInterval = intervalExports.snapshot()
+    guard firstInterval.presentedIntervalSampleCount == 1,
+          firstInterval.presentedIntervalSumSeconds == 0.125,
+          secondInterval.presentedIntervalSampleCount == 2,
+          secondInterval.presentedIntervalSumSeconds == 0.375,
+          secondInterval.lastPresentedTimeSeconds == 50.375,
+          secondInterval.presentedIntervalEpoch == firstInterval.presentedIntervalEpoch,
+          secondInterval.presentedRealOnly == 1,
+          secondInterval.presentedGenerated == 1,
+          secondInterval.presentedInterpolatedReal == 1 else { return -52 }
+    let deltaCount = secondInterval.presentedIntervalSampleCount
+        - firstInterval.presentedIntervalSampleCount
+    let deltaSum = secondInterval.presentedIntervalSumSeconds
+        - firstInterval.presentedIntervalSumSeconds
+    guard deltaCount == 1, deltaSum / Double(deltaCount) == 0.250 else { return -53 }
+    for timestamp in [0.0, Double.nan, 50.375, 50.250] {
+        intervalExports.recordPresentationForTests(
+            kind: .realOnly, presentedTime: timestamp, targetInterval: 0,
+            tracksTarget: false
+        )
+    }
+    let ignoredIntervals = intervalExports.snapshot()
+    guard ignoredIntervals.presentedIntervalSampleCount == 2,
+          ignoredIntervals.presentedIntervalSumSeconds == 0.375,
+          ignoredIntervals.lastPresentedTimeSeconds == 50.375,
+          ignoredIntervals.skippedPresentations == 2,
+          ignoredIntervals.outOfOrderPresentations == 1,
+          ignoredIntervals.report["on_panel_interval_samples"] as? UInt64 == 2,
+          ignoredIntervals.report["on_panel_interval_sum_seconds"] as? Double == 0.375,
+          ignoredIntervals.report["on_panel_last_presented_time_seconds"] as? Double == 50.375,
+          ignoredIntervals.report["on_panel_interval_epoch"] as? UInt64
+            == ignoredIntervals.presentedIntervalEpoch else { return -54 }
+    let exactPanelExport = ProcessInfo.processInfo.environment["METALLUM_BENCHMARK_PANEL_INTERVALS"] == "1"
+    if exactPanelExport {
+        guard ignoredIntervals.report["on_panel_recent_intervals_ns"] as? [UInt64]
+                == [125_000_000, 250_000_000],
+              ignoredIntervals.report["on_panel_recent_interval_end_kinds"] as? [UInt8] == [1, 2],
+              ignoredIntervals.report["on_panel_endpoint_samples"] as? UInt64 == 3,
+              ignoredIntervals.report["on_panel_endpoint_discards"] as? UInt64 == 4,
+              ignoredIntervals.lastPanelEndpointDiscardTime > 0,
+              ignoredIntervals.report["on_panel_recent_endpoints"] as? [[UInt64]] == [
+                [50_000_000_000, 0, ignoredIntervals.displayGeneration],
+                [50_125_000_000, 1, ignoredIntervals.displayGeneration],
+                [50_375_000_000, 2, ignoredIntervals.displayGeneration]
+              ] else { return -64 }
+    } else {
+        guard ignoredIntervals.report["on_panel_recent_intervals_ns"] == nil,
+              ignoredIntervals.report["on_panel_recent_interval_end_kinds"] == nil,
+              ignoredIntervals.report["on_panel_endpoint_samples"] == nil,
+              ignoredIntervals.report["on_panel_recent_endpoints"] == nil
+            else { return -64 }
+    }
+    intervalExports.resetFrameInterpolationCadence(preservingAcceptedPlans: true)
+    let sameGenerationReset = intervalExports.snapshot()
+    guard sameGenerationReset.displayGeneration == ignoredIntervals.displayGeneration,
+          sameGenerationReset.presentedIntervalEpoch
+            == ignoredIntervals.presentedIntervalEpoch + 1,
+          sameGenerationReset.presentedIntervalSampleCount == 0,
+          sameGenerationReset.presentedIntervalSumSeconds == 0,
+          sameGenerationReset.lastPresentedTimeSeconds == 0,
+          sameGenerationReset.presentedGenerated == ignoredIntervals.presentedGenerated
+            else { return -55 }
+    intervalExports.recordPresentationForTests(
+        kind: .realOnly, presentedTime: 80.0, targetInterval: 0,
+        tracksTarget: false
+    )
+    let afterSoftReset = intervalExports.snapshot()
+    guard afterSoftReset.presentedIntervalSampleCount == 0 else { return -56 }
+    if exactPanelExport {
+        guard afterSoftReset.panelEndpointSamples == 4,
+              afterSoftReset.panelEndpoints.map(\.nanoseconds) == [
+                50_000_000_000, 50_125_000_000, 50_375_000_000, 80_000_000_000
+              ], afterSoftReset.panelEndpoints.last?.displayGeneration == sameGenerationReset.displayGeneration
+            else { return -65 }
+        intervalExports.recordPresentationForTests(kind: .generated, presentedTime: 79.0,
+                targetInterval: 0, tracksTarget: false)
+        intervalExports.recordPresentationForTests(kind: .generated, presentedTime: 81.0,
+                targetInterval: 0, tracksTarget: false,
+                planGeneration: sameGenerationReset.displayGeneration &+ 1)
+        guard intervalExports.snapshot().panelEndpointSamples == 4 else { return -66 }
+        let wrapScheduler = MetallumExtendedProMotionScheduler(enabled: true)
+        wrapScheduler.updateDisplay(adaptive)
+        for index in 1...4100 {
+            wrapScheduler.recordPresentationForTests(kind: .realOnly,
+                    presentedTime: Double(index), targetInterval: 0, tracksTarget: false)
+        }
+        let wrapped = wrapScheduler.snapshot()
+        guard wrapped.panelEndpointSamples == 4100, wrapped.panelEndpoints.count == 4096,
+              wrapped.panelEndpoints.first?.nanoseconds == 5_000_000_000,
+              wrapped.panelEndpoints.last?.nanoseconds == 4_100_000_000_000 else { return -67 }
+    }
+    intervalExports.updateDisplaySyncEnabled(false)
+    let displayReset = intervalExports.snapshot()
+    guard displayReset.displayGeneration == sameGenerationReset.displayGeneration + 1,
+          displayReset.presentedIntervalEpoch == sameGenerationReset.presentedIntervalEpoch + 1,
+          displayReset.presentedIntervalSampleCount == 0,
+          displayReset.presentedIntervalSumSeconds == 0,
+          displayReset.lastPresentedTimeSeconds == 0 else { return -57 }
+
+    // Explicit uncapped policy follows each source sample directly and does
+    // not wait for the legacy rolling-window admission or retarget hysteresis.
+    let uncappedSampleScheduler = MetallumExtendedProMotionScheduler(enabled: true)
+    uncappedSampleScheduler.updateDisplay(adaptive)
+    let uncappedSixty = uncappedSampleScheduler.frameInterpolationPlan(
+        realDeltaSeconds: 1.0 / 60.0,
+        displaySyncEnabled: true,
+        uncappedSamplePacing: true
+    )
+    guard let uncappedSixtyPlan = uncappedSixty.plan,
+          abs(uncappedSixtyPlan.targetFramesPerSecond - 120.0) < 0.5,
+          uncappedSixty.schedulesGeneratedFrame,
+          uncappedSixty.historyEligible,
+          uncappedSixty.sourceHistoryWindowSampleCount == 1 else { return -74 }
+    let uncappedFifty = uncappedSampleScheduler.frameInterpolationPlan(
+        realDeltaSeconds: 1.0 / 50.0,
+        displaySyncEnabled: true,
+        uncappedSamplePacing: true
+    )
+    guard let uncappedFiftyPlan = uncappedFifty.plan,
+          abs(uncappedFiftyPlan.targetFramesPerSecond - 100.0) < 0.5,
+          uncappedFifty.historyEligible else { return -75 }
+
+    let adaptiveTargetCap = MetallumExtendedProMotionScheduler(enabled: true)
+    adaptiveTargetCap.updateDisplay(adaptive)
+    var adaptiveTargetDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
+        plan: nil, rejection: .warmingUp
+    )
+    for _ in 0..<16 {
+        adaptiveTargetDecision = adaptiveTargetCap.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 50.0,
+            displaySyncEnabled: true,
+            requestedTargetFps: 100
+        )
+    }
+    guard let adaptiveTargetPlan = adaptiveTargetDecision.plan,
+          adaptiveTargetPlan.targetFramesPerSecond <= 100.5,
+          adaptiveTargetPlan.targetFramesPerSecond >= 99.5 else { return -79 }
+
+    // A fixed 60-Hz panel can show a steady 30->60 pair. With 60 real FPS
+    // there is no extra display slot.
+    let fixedSixtyDisplay = MetallumDisplayTimingSnapshot(
+        displayID: 2,
+        maximumFramesPerSecond: 60,
+        minimumRefreshInterval: 1.0 / 60.0,
+        maximumRefreshInterval: 1.0 / 60.0,
+        displayUpdateGranularity: 0,
+        lastDisplayUpdateTimestamp: 1,
+        fullscreen: true,
+        isBuiltin: true
+    )
+    let uncappedFixedSixty = MetallumExtendedProMotionScheduler(enabled: true)
+    uncappedFixedSixty.updateDisplay(fixedSixtyDisplay)
+    let thirtyToSixty = uncappedFixedSixty.frameInterpolationPlan(
+        realDeltaSeconds: 1.0 / 30.0,
+        displaySyncEnabled: true,
+        uncappedSamplePacing: true
+    )
+    guard let thirtyToSixtyPlan = thirtyToSixty.plan,
+          abs(thirtyToSixtyPlan.targetFramesPerSecond - 60.0) < 0.5,
+          thirtyToSixtyPlan.usesDisplayAlignedPairCadence,
+          thirtyToSixty.schedulesGeneratedFrame else { return -76 }
+    let sixtyRealOnly = uncappedFixedSixty.frameInterpolationPlan(
+        realDeltaSeconds: 1.0 / 60.0,
+        displaySyncEnabled: true,
+        uncappedSamplePacing: true
+    )
+    guard let sixtyRealOnlyPlan = sixtyRealOnly.plan,
+          abs(sixtyRealOnlyPlan.targetFramesPerSecond - 60.0) < 0.5,
+          sixtyRealOnly.rejection == .realCadenceTooFast,
+          !sixtyRealOnly.schedulesGeneratedFrame else { return -77 }
+    var fixedSixtyGeneratedCount = 0
+    for _ in 0..<5 {
+        let fractionalPanelPlan = uncappedFixedSixty.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 50.0,
+            displaySyncEnabled: true,
+            allowsSteadyThirtyFps: true,
+            uncappedSamplePacing: true
+        )
+        guard let fractionalPlan = fractionalPanelPlan.plan,
+              fractionalPlan.targetFramesPerSecond <= 60.5 else { return -80 }
+        if fractionalPanelPlan.schedulesGeneratedFrame {
+            fixedSixtyGeneratedCount += 1
+        }
+    }
+    guard fixedSixtyGeneratedCount == 1 else { return -81 }
+
+    // A selected target is an upper bound; a fixed 120-Hz panel must not
+    // round an unsupported 100-Hz request upward to 120.
+    let fixedOneTwenty = MetallumExtendedProMotionScheduler(enabled: true)
+    fixedOneTwenty.updateDisplay(windowed)
+    let uncappedFixedEighty = fixedOneTwenty.frameInterpolationPlan(
+        realDeltaSeconds: 1.0 / 40.0,
+        displaySyncEnabled: true,
+        uncappedSamplePacing: true
+    )
+    guard let fixedEightyPlan = uncappedFixedEighty.plan,
+          abs(fixedEightyPlan.targetFramesPerSecond - 80.0) < 0.5,
+          fixedEightyPlan.requiresProductionMidpointGate,
+          uncappedFixedEighty.schedulesGeneratedFrame else { return -82 }
+    var targetCappedDecision = MetallumExtendedProMotionScheduler.InterpolationDecision(
+        plan: nil, rejection: .warmingUp
+    )
+    for _ in 0..<16 {
+        targetCappedDecision = fixedOneTwenty.frameInterpolationPlan(
+            realDeltaSeconds: 1.0 / 50.0,
+            displaySyncEnabled: true,
+            requestedTargetFps: 100
+        )
+    }
+    guard targetCappedDecision.plan == nil,
+          targetCappedDecision.rejection == .fixedCadenceMismatch else { return -78 }
+
     let timer = MetallumPrecisionDeadlineTimer()
     let start = MetallumMonotonicClock.nowNanoseconds()
     guard timer.wait(untilNanoseconds: start + 2_000_000) else { return -11 }
     let elapsed = MetallumMonotonicClock.nowNanoseconds() - start
     guard elapsed >= 1_500_000, elapsed < 500_000_000 else { return -12 }
+    return 1
+}
+
+
+@_cdecl("metallum_reduced_steady_thirty_hysteresis_probe_stress_v1")
+public func metallum_reduced_steady_thirty_hysteresis_probe_stress_v1() -> Int32 {
+    let exactPanel = MetallumDisplayTimingSnapshot(
+        displayID: 1, maximumFramesPerSecond: 120, minimumRefreshInterval: 1.0 / 120.0,
+        maximumRefreshInterval: 1.0 / 48.0, displayUpdateGranularity: 1.0 / 240.0,
+        lastDisplayUpdateTimestamp: 1, fullscreen: true, isBuiltin: true
+    )
+    let scheduler = MetallumExtendedProMotionScheduler(enabled: true)
+    scheduler.updateDisplay(exactPanel)
+    func sample(_ seconds: Double) -> MetallumExtendedProMotionScheduler.InterpolationDecision {
+        scheduler.frameInterpolationPlan(
+            realDeltaSeconds: seconds, displaySyncEnabled: true, allowsSteadyThirtyFps: true,
+            allowsReducedTemporalCadenceHold: true
+        )
+    }
+    let base = 1.0 / 30.0
+    for _ in 0..<24 { _ = sample(base) }
+    guard sample(base).plan?.usesDisplayAlignedPairCadence == true else { return -1 }
+    let slow = sample(0.039)
+    guard slow.plan == nil, slow.historyEligible,
+          sample(base).plan?.targetFramesPerSecond == 60 else { return -2 }
+    let fast = sample(0.027)
+    guard fast.plan == nil, fast.historyEligible,
+          sample(base).plan?.targetFramesPerSecond == 60 else { return -3 }
+    let severe = sample(0.046)
+    guard severe.plan == nil, !severe.historyEligible else { return -4 }
+    scheduler.resetFrameInterpolationCadence()
+    guard sample(base).plan == nil else { return -5 }
+    return 1
+}
+
+
+@_cdecl("metallum_phase_feedback_probe_stress_v1")
+public func metallum_phase_feedback_probe_stress_v1() -> Int32 {
+    let step = 1.0 / 60.0
+    func forecast(_ anchor: Double, _ previous: Double, _ now: Double) -> MetallumExtendedProMotionScheduler.PairPhase? {
+        MetallumExtendedProMotionScheduler.forecastPairPhase(anchor: anchor, lastRequest: previous, now: now, step: step)
+    }
+    guard let first = forecast(1, 0, 1.005),
+          abs(first.generated - (1 + step)) < 1e-6,
+          abs(first.real - first.generated - step) < 1e-6,
+          let second = forecast(first.real + 0.004, first.real, first.real + 0.008),
+          abs(second.generated - (first.real + 0.004 + step)) < 1e-6,
+          forecast(1, 0, 1.081) == nil,
+          forecast(1, first.real + step, 1.008) == nil,
+          forecast(0, 0, 1) == nil else { return -1 }
     return 1
 }

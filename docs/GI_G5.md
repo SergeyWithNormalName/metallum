@@ -149,16 +149,16 @@ precondition: ((baseHi | baseLo) & 0xc0000000) == 0
 positionHi = (baseHi & 0x3fffffff) | ((code & 0x3) << 30)
 positionLo = (baseLo & 0x3fffffff) | (((code >>> 2) & 0x3) << 30)
 face               = code & 0b0111
-exactG5            = (code & 0b1000) != 0
+exactG5            = (code & 0b1000) != 0 && 1 <= face <= 6
 ```
 
-The low `face` field is `1..6` whenever a face is present. `code=0` means no
-carrier; `code=1..6` carries only the L8 dominant-face approximation with
-`exactG5=false`; and `code=9..14` carries the exact authored G5 axis face with
-G5 ownership. Codes `7`, `8` and `15` are reserved and invalid. L8 may consume
-the face bits only when its own material policy admits the receiver; G5 must
-additionally see `exactG5=true`. Neither consumer may infer a face or ownership
-bit from position, light or alpha values.
+The low `face` field is `1..6` for a terrain face. `code=0` means no carrier.
+`code=1..6` carries the L8 dominant-face approximation with `exactG5=false`.
+`code=7` marks crossed plants for upward sky shading. `code=9..14` carries the
+exact authored G5 axis face with G5 ownership. Codes `8` and `15` carry plant motion
+for upper halves and ordinary grass respectively. Neither has a valid axis face.
+L8 requires a valid face and admitted receiver material. G5 also requires
+`exactG5=true`. Both consumers read the face and ownership from the carrier.
 
 Writing the sideband must preserve `(word & 0x3fffffff)` exactly. Existing base
 Metallum and `SUN_SHADOW` position decoders already select the three 10-bit
@@ -262,7 +262,7 @@ Mechanical tests must prove at least:
   high-bit writes above, proves both lower 30-bit position payloads unchanged,
   and proves every non-position byte, including light and color/alpha,
   byte-exact;
-- encoder negative tests reject reserved codes, a foreign high-bit owner,
+- encoder negative tests reject out-of-range codes, a foreign high-bit owner,
   non-axis/quad-inconsistent faces and every source/layout version mismatch;
 - every Sodium terrain variant has vertex reads only, while fragment MSL has
   zero G5 texture reads;

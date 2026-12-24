@@ -10,3 +10,7 @@
 # Raw benchmark console evidence is byte-for-byte receipt-bound; preserve the
 # launcher-emitted spaces instead of normalizing an immutable artifact.
 benchmark/gi/evidence/gi-stage-gates-2026-08-26-v1/*.console.log whitespace=-trailing-space
+
+# Unified diff context lines use a leading space, including on blank lines.
+/gradle/minecraft-26.3.patch text eol=lf whitespace=-trailing-space,-space-before-tab
+/gradle/minecraft-26.4.patch text eol=lf whitespace=-trailing-space,-space-before-tab

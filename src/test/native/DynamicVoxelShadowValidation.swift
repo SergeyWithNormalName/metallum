@@ -445,6 +445,77 @@ private func renderSinglePage(
     return Array(UnsafeBufferPointer(start: readback.contents().bindMemory(to: UInt8.self, capacity: bytes), count: bytes))
 }
 
+// Record all three submissions before committing any. Reusing the most recent
+// shape buffer on the CPU is then guaranteed to corrupt an earlier dispatch,
+// independent of GPU speed or queue scheduling.
+private func verifyShapeLifetime(
+    _ voxel: UnsafeMutableRawPointer, _ dynamic: UnsafeMutableRawPointer,
+    _ device: MTLDevice, _ queue: MTLCommandQueue, _ encode: DynamicEncode,
+    _ upload: DynamicUploadShapes, _ pane: ShapeProxyDef, _ trapdoor: ShapeProxyDef
+) throws {
+    let bytes = 6 * 16 * 16 * 4 * 8
+    let packet = dynamicPacket()
+    var ids = [UInt16](repeating: 0, count: 16 * 16 * 16)
+    ids[1] = 1
+    let empty = [UInt16](repeating: 0, count: ids.count)
+    func publish(_ shape: ShapeProxyDef, _ level: [UInt16]) -> Int32 {
+        serializeShapeTable([shape]).withUnsafeBytes { table in
+            level.withUnsafeBytes { volume in
+                upload(dynamic, table.baseAddress, UInt64(table.count), volume.baseAddress,
+                       UInt64(volume.count), nil, 0, nil, 0)
+            }
+        }
+    }
+    var invalid = serializeShapeTable([pane])
+    put32(UInt32.max, 24, &invalid)
+    try require(invalid.withUnsafeBytes { upload(dynamic, $0.baseAddress, UInt64($0.count),
+                                                  nil, 0, nil, 0, nil, 0) } == 0,
+                "L6 accepted shape data outside the table")
+    let variants: [ShapeProxyDef?] = [pane, trapdoor, nil]
+    for sparse in [false, true] {
+        var pending: [(MTLCommandBuffer, MTLBuffer)] = []
+        for (index, variant) in variants.enumerated() {
+            let status: Int32
+            if sparse && index == 1 {
+                status = serializeShapeTable([trapdoor]).withUnsafeBytes {
+                    upload(dynamic, $0.baseAddress, UInt64($0.count), nil, 0, nil, 0, nil, 0)
+                }
+            } else if sparse && index == 2 {
+                status = empty.withUnsafeBytes {
+                    upload(dynamic, nil, 0, $0.baseAddress, UInt64($0.count), nil, 0, nil, 0)
+                }
+            } else {
+                status = publish(variant ?? pane, variant == nil ? empty : ids)
+            }
+            try require(status == 1, "L6 rejected an available shape slot")
+            guard let atlas = device.makeBuffer(length: atlasTotalBytes, options: .storageModeShared),
+                  let fence = device.makeFence(), let command = queue.makeCommandBuffer(),
+                  let seed = command.makeBlitCommandEncoder() else {
+                throw Failure.message("overlapping L6 commands unavailable")
+            }
+            seed.updateFence(fence)
+            seed.endEncoding()
+            try require(packet.withUnsafeBytes {
+                encode(dynamic, voxel, objectPointer(command), objectPointer(atlas), objectPointer(fence),
+                       $0.baseAddress, UInt64($0.count))
+            } == 1, "overlapping L6 encode rejected")
+            pending.append((command, atlas))
+        }
+        // In the sparse case each pool has two versions in use and one free.
+        try require(publish(trapdoor, ids) == (sparse ? 1 : 0), "incorrect shape slot availability")
+        for (command, _) in pending { command.commit() }
+        for (index, (command, atlas)) in pending.enumerated() {
+            command.waitUntilCompleted()
+            try require(command.status == .completed, "overlapping L6 submission failed")
+            let result = Array(UnsafeRawBufferPointer(
+                start: atlas.contents().advanced(by: atlasSuffixOffset), count: bytes
+            ))
+            try compareReference(result, 0, 16, .pane, variants[index])
+        }
+    }
+    print("PASS L6 shape table and ID lifetime across three delayed submissions, saturation and reuse")
+}
+
 @main private enum Main {
     static func main() {
         do { try run(); print("Dynamic voxel-shadow validation passed") }
@@ -586,6 +657,8 @@ private func renderSinglePage(
         let trapdoorPage = try renderSinglePage(dynamicPacket(), voxel, dynamic, device, queue, encode)
         try requireFixtureHit(trapdoorPage, "trapdoor")
         try compareReference(trapdoorPage, 0, 16, .trapdoor, trapdoorProxy)
+
+        try verifyShapeLifetime(voxel, dynamic, device, queue, encode, uploadShapes, paneProxy, trapdoorProxy)
 
         // 3. Asymmetric / stairs shape:
         let stairsProxy = ShapeProxyDef(boxes: [

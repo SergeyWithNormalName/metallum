@@ -5,28 +5,33 @@ import com.metallum.client.hdr.MetallumMaterialState;
 import com.metallum.client.metal.render.MetalHdrFrame;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.pipeline.MainTarget;
+import com.mojang.blaze3d.systems.GpuDevice;
+import com.mojang.blaze3d.textures.GpuTexture;
+import java.util.function.Supplier;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyArg;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(MainTarget.class)
 abstract class MainTargetMixin {
-    @ModifyArg(
+    @Redirect(
             method = "allocateColorAttachment(Lcom/mojang/blaze3d/pipeline/MainTarget$Dimension;)Lcom/mojang/blaze3d/textures/GpuTexture;",
             at = @At(
                     value = "INVOKE",
                     target = "Lcom/mojang/blaze3d/systems/GpuDevice;createTexture(Ljava/util/function/Supplier;ILcom/mojang/blaze3d/GpuFormat;IIII)Lcom/mojang/blaze3d/textures/GpuTexture;",
                     ordinal = 0
             ),
-            index = 2,
             require = 1
     )
-    private GpuFormat metallum$modifyMainTargetFormat(GpuFormat original) {
-        return HdrSceneState.isRequested() || MetallumMaterialState.requiresFp16Scene()
+    private GpuTexture metallum$allocateMainTargetColor(final GpuDevice device, final Supplier<String> label,
+            final int usage, final GpuFormat original, final int width, final int height,
+            final int layers, final int mips) {
+        GpuFormat format = HdrSceneState.isRequested() || MetallumMaterialState.requiresFp16Scene()
                 ? GpuFormat.RGBA16_FLOAT
                 : original;
+        return MetalHdrFrame.allocatePrimarySceneColor(device, label, usage, format, width, height, layers, mips);
     }
 
     @Inject(method = "<init>(II)V", at = @At("RETURN"))

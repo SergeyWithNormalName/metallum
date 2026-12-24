@@ -13,7 +13,7 @@ import java.nio.ByteOrder;
 import java.util.Objects;
 import java.util.function.Consumer;
 
-/** Render-thread owner of the one-shot private G4 bounce/SH field and fixed staging packets. */
+/** Render-thread owner of the one-shot private G4 face-aware SH field and fixed staging packets. */
 public final class GiTransportGpuResources implements AutoCloseable {
     public static final int STATUS_OK = 1;
     public static final int STATUS_INVALID = -1;
@@ -117,7 +117,7 @@ public final class GiTransportGpuResources implements AutoCloseable {
         }
     }
 
-    /** Test/debug-only full-volume capture. Array accessors return defensive copies. */
+    /** Test/debug-only full-volume capture. The legacy bounce slot is zero; outgoing energy is evaluated per face inline. */
     public record Capture(
             short[] bounceRgbaFloat16,
             short[] shRedRgbaFloat16,

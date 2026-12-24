@@ -1,5 +1,7 @@
 package com.metallum.client.hdr;
 
+import com.metallum.client.lighting.cloud.CloudAppearanceShader;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -68,6 +70,10 @@ public final class MetallumMaterialShaderPatcher {
     ) {
         if (source == null) {
             return Result.failure(null, "shader source is missing");
+        }
+        if (DistantHorizonsShaders.NAMESPACE.equals(namespace)) {
+            String adapted = stage == Stage.VERTEX ? source : DistantHorizonsShaders.linearFragment(path, source);
+            return adapted == null ? Result.failure(source, "unknown DH scene shader " + path) : Result.success(adapted);
         }
         if (source.contains("metallumHdrSemantic")) {
             return Result.failure(source, "METALLUM material shaders must not expose the Legacy HDR semantic MRT");
@@ -162,6 +168,12 @@ public final class MetallumMaterialShaderPatcher {
                 "sample_lightmap(Sampler2, UV2)",
                 "metallumMaterialDecodeLegacyLightmap(sample_lightmap(Sampler2, UV2))"
         );
+        if (CloudAppearanceShader.isSkyShader(path)) {
+            String styledClouds = CloudAppearanceShader.styleVisibleClouds(patched);
+            if (styledClouds != null) {
+                patched = styledClouds;
+            }
+        }
         return validateVanillaVertexTransform(path, source, patched);
     }
 
@@ -171,6 +183,13 @@ public final class MetallumMaterialShaderPatcher {
             return withHelpers;
         }
         String patched = withHelpers.source();
+
+        if (CloudAppearanceShader.isSkyShader(path)) {
+            String styledClouds = CloudAppearanceShader.styleVisibleCloudFragments(patched);
+            if (styledClouds != null) {
+                patched = styledClouds;
+            }
+        }
 
         if (ITEM_SHADER.equals(path)) {
             patched = replaceExactlyOnce(
@@ -265,7 +284,8 @@ public final class MetallumMaterialShaderPatcher {
                 + "    vec3 metallumUnlitBase = max(metallumAlbedo.rgb * metallumTintColor.rgb, vec3(0.0));";
         patched = replaceExactlyOnce(patched, sampleAnchor, sampleReplacement);
         String fogAnchor = "    fragColor = _linearFog(color, v_FragDistance, u_FogColor, u_EnvironmentFog, u_RenderFog, fadeFactor);";
-        String fogReplacement = "    uint metallumEmissionCode = (metallumMaterial >> 3u) & 15u;\n"
+        String fogReplacement = "    uint metallumEmissionCode = (metallumMaterial & 0x87u) == 0x86u"
+                + " ? 0u : (metallumMaterial >> 3u) & 15u;\n"
                 + "    if (metallumEmissionCode != 0u) {\n"
                 + "        // With zero emission this high bit is L8's compact metal/water tag.\n"
                 + "        bool metallumExactEmission = metallumEmissionCode != 0u\n"
@@ -282,6 +302,12 @@ public final class MetallumMaterialShaderPatcher {
                 + "        }\n"
                 + "        vec3 metallumAuthoredRadiance = metallumUnlitBase\n"
                 + "                * (metallumBaseEmission + metallumHdrExcess * metallumExtinction);\n"
+                + "        if (metallumMaterial == 0x3fu || metallumMaterial == 0x37u) {\n"
+                + "            float heat = smoothstep(0.12, 0.86, dot(metallumUnlitBase, vec3(0.2126, 0.7152, 0.0722)));\n"
+                + "            float peak = metallumMaterial == 0x37u ? 2.65 : 3.85;\n"
+                + "            float fade = 1.0 - smoothstep(16.0, 112.0, metallumDistance);\n"
+                + "            metallumAuthoredRadiance = metallumUnlitBase * mix(1.0, peak, (0.12 + 0.88 * heat) * fade);\n"
+                + "        }\n"
                 + "        // Block-state emission is an authored surface floor, not an\n"
                 + "        // additive copy of the complete albedo. Its brightness scales\n"
                 + "        // from black: level-one gameplay emitters such as portal frames\n"

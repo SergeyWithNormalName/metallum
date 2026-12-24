@@ -12,9 +12,9 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.Objects;
 
-/** Fixed-width v3 packet; this remains the only Java/native frame-state ABI. */
+/** Fixed-width v4 packet; this remains the only Java/native frame-state ABI. */
 public final class FrameStateAbi {
-    public static final int CURRENT_VERSION = 3;
+    public static final int CURRENT_VERSION = 4;
     public static final int PACKET_BYTES = 848;
 
     private static final long ABI_VERSION = 0L;
@@ -178,7 +178,7 @@ public final class FrameStateAbi {
         int preset = getInt(packet, LIGHTING_PRESET);
         if (renderContract < 0 || renderContract > 1 || lighting < 0 || lighting > 1
                 || output < 0 || output > 1
-                || executor < 0 || executor > 1 || preset < 0 || preset > 2) {
+                || executor < 0 || executor > 1 || preset < 0 || preset > 3) {
             throw new IllegalArgumentException("FrameState ABI enum value is invalid");
         }
         if (getInt(packet, RESERVED_FLAGS) != 0 || getFloat(packet, RESERVED_FLOAT) != 0.0f) {
@@ -372,10 +372,12 @@ public final class FrameStateAbi {
     }
 
     private static int presetCode(final LightingPreset preset) {
+        // Preserve the old wire values; High was previously aliased to Balanced.
         return switch (preset) {
             case PERFORMANCE -> 0;
             case BALANCED -> 1;
             case ULTRA -> 2;
+            case HIGH -> 3;
         };
     }
 

@@ -5,6 +5,7 @@ import com.metallum.client.metal.render.mtl.MTLPixelFormat;
 import com.metallum.client.metal.render.mtl.MTLStorageMode;
 import com.metallum.client.metal.render.mtl.MTLTextureUsage;
 import com.mojang.blaze3d.GpuFormat;
+import com.mojang.blaze3d.GpuOutOfMemoryException;
 import com.mojang.blaze3d.textures.GpuTexture;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
@@ -24,6 +25,7 @@ final class MetalGpuTexture extends GpuTexture {
     @Nullable
     private Double materializedDepthClear;
     private boolean sceneColorClearRole;
+    private final boolean signedMetalLabSceneWrite;
     private boolean displaySdrColorRole;
     private int views = 1;
     @Nullable
@@ -53,8 +55,41 @@ final class MetalGpuTexture extends GpuTexture {
             final int mipLevels,
             final boolean trackedHazards
     ) {
+        this(device, usage, label, format, width, height, depthOrLayers, mipLevels, trackedHazards, false);
+    }
+
+    /** Explicit source-only lab scene allocation; ordinary textures keep their existing usage. */
+    MetalGpuTexture(
+            final MetalDevice device, @GpuTexture.Usage final int usage, final String label,
+            final GpuFormat format, final int width, final int height,
+            final int depthOrLayers, final int mipLevels, final boolean trackedHazards,
+            final boolean signedMetalLabSceneWrite
+    ) {
+        this(device, usage, label, format, width, height, depthOrLayers, mipLevels,
+                trackedHazards, signedMetalLabSceneWrite, false);
+    }
+
+    /** Explicit shader-write allocation for the bounded local God-Ray reduction target. */
+    MetalGpuTexture(
+            final MetalDevice device, @GpuTexture.Usage final int usage, final String label,
+            final GpuFormat format, final int width, final int height,
+            final int depthOrLayers, final int mipLevels, final boolean trackedHazards,
+            final boolean signedMetalLabSceneWrite, final boolean shaderWrite
+    ) {
         super(usage, label, format, width, height, depthOrLayers, mipLevels);
+        if (signedMetalLabSceneWrite && (!com.metallum.client.metal.render.bridge.SignedMetalLabNative.requested()
+                || !trackedHazards || format != GpuFormat.RGBA16_FLOAT
+                || (usage & GpuTexture.USAGE_RENDER_ATTACHMENT) == 0 || depthOrLayers != 1 || mipLevels != 1)) {
+            throw new IllegalArgumentException("signed metal lab scene texture contract");
+        }
+        if (shaderWrite && (!trackedHazards || signedMetalLabSceneWrite
+                || format != GpuFormat.RGBA32_UINT
+                || (usage & GpuTexture.USAGE_TEXTURE_BINDING) == 0
+                || depthOrLayers != 1 || mipLevels != 1)) {
+            throw new IllegalArgumentException("shader-writable local God-Ray reduction texture contract");
+        }
         this.device = device;
+        this.signedMetalLabSceneWrite = signedMetalLabSceneWrite;
         this.mtlPixelFormat = MTLPixelFormat.from(format);
 
         MemorySegment createdTexture = MetalNativeBridge.metallum_create_texture_2d(
@@ -65,16 +100,27 @@ final class MetalGpuTexture extends GpuTexture {
                 depthOrLayers,
                 mipLevels,
                 (usage & GpuTexture.USAGE_CUBEMAP_COMPATIBLE) != 0 ? 1L : 0L,
-                toMtlTextureUsage(usage),
+                toMtlTextureUsage(usage) | (signedMetalLabSceneWrite || shaderWrite
+                        ? MTLTextureUsage.ShaderWrite.value : 0L),
                 MTLStorageMode.Private,
                 trackedHazards,
                 label
         );
         if (MetalNativeBridge.isNullHandle(createdTexture)) {
+            if (signedMetalLabSceneWrite) {
+                // MainTarget's original allocator catches this exact type and tries its next
+                // dimensions with paired depth/views. There is no second color allocation here.
+                throw new GpuOutOfMemoryException("Metal failed to allocate primary signed-delta scene '" + label
+                        + "' (" + width + "x" + height + ")");
+            }
             throw new IllegalStateException("Metal failed to allocate texture '" + label + "' (" + width + "x" + height + ")");
         }
         this.nativeHandle = createdTexture;
     }
+
+    boolean belongsTo(MetalDevice device) { return this.device == device; }
+
+    boolean hasSignedMetalLabSceneWrite() { return this.signedMetalLabSceneWrite; }
 
     int pixelSize() {
         return this.getFormat().blockSize();

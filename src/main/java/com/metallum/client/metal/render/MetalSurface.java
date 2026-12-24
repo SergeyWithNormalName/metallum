@@ -30,6 +30,8 @@ final class MetalSurface implements GpuSurfaceBackend {
     private final MemorySegment metalLayer;
     private GpuSurface.Configuration configuration;
     private MetalCommandEncoder pendingPresentEncoder;
+    private MTLCommandBuffer.PresentResult pendingPresentResult;
+    private boolean pendingInterpolationPrepared;
     private EdrCapabilities edrCapabilities = EdrCapabilities.SDR;
     private HdrOutputMode outputMode = HdrOutputMode.SDR;
     private long lastEdrRefreshNanos = Long.MIN_VALUE;
@@ -52,6 +54,7 @@ final class MetalSurface implements GpuSurfaceBackend {
             throw new SurfaceException("Metal surface configuration must be positive, got " + config.width() + "x" + config.height());
         }
 
+        GpuSurface.Configuration previous = this.configuration;
         this.configuration = config;
         this.forcedOutputModeUntilReconfigure = null;
         this.refreshEdrCapabilities(true);
@@ -61,8 +64,10 @@ final class MetalSurface implements GpuSurfaceBackend {
         if (desiredMode != this.outputMode) {
             this.device.waitForPreviouslySubmittedGpuWork();
         }
-        if (!this.configureNative(desiredMode)) {
-            if (desiredMode != HdrOutputMode.SDR && this.configureNative(HdrOutputMode.SDR)) {
+        int width = config.width();
+        int height = config.height();
+        if (!this.configureNative(desiredMode, width, height)) {
+            if (desiredMode != HdrOutputMode.SDR && this.configureNative(HdrOutputMode.SDR, width, height)) {
                 desiredMode = HdrOutputMode.SDR;
                 this.forcedOutputModeUntilReconfigure = HdrOutputMode.SDR;
                 Metallum.LOGGER.warn("Metal rejected the requested HDR layer configuration; using SDR");
@@ -71,6 +76,9 @@ final class MetalSurface implements GpuSurfaceBackend {
             }
         }
         this.setOutputMode(desiredMode);
+        if (previous != null && previous.presentMode() != config.presentMode()) {
+            this.device.onPresentationModeChanged();
+        }
     }
 
     @Override
@@ -79,7 +87,8 @@ final class MetalSurface implements GpuSurfaceBackend {
     }
 
     @Override
-    public void acquireNextTexture() {
+    public void acquireNextTexture() throws SurfaceException {
+        // Drawable acquisition is deferred until presentation.
     }
 
     @Override
@@ -130,11 +139,22 @@ final class MetalSurface implements GpuSurfaceBackend {
             this.presentFailureLogged = false;
         }
         this.pendingPresentEncoder = metalEncoder;
+        this.pendingPresentResult = result;
+        this.pendingInterpolationPrepared = metalEncoder.hasPreparedSourcePresentation();
     }
 
     @Override
     public void present() {
         pendingPresentEncoder.submit();
+        // Minecraft 26.2 submits the shared encoder immediately before Surface.present().
+        // Preserve that commit's publish status across this usually-empty second submit.
+        this.device.recordSourcePresentationDisposition(SourcePresentationDisposition.classify(
+                this.pendingPresentResult,
+                this.pendingInterpolationPrepared,
+                this.pendingPresentEncoder.lastInterpolationPublishStatus()
+        ), this.pendingPresentEncoder.lastInterpolationPreparationStatus());
+        this.pendingPresentResult = null;
+        this.pendingInterpolationPrepared = false;
     }
 
     @Override
@@ -193,11 +213,15 @@ final class MetalSurface implements GpuSurfaceBackend {
     }
 
     private boolean configureNative(final HdrOutputMode mode) {
+        return this.configureNative(mode, this.configuration.width(), this.configuration.height());
+    }
+
+    private boolean configureNative(final HdrOutputMode mode, final int width, final int height) {
         float contentHeadroom = this.requestedContentsHeadroom(mode);
         boolean configured = MetalNativeBridge.metallum_configure_layer(
                 this.metalLayer,
-                this.configuration.width(),
-                this.configuration.height(),
+                width,
+                height,
                 this.configuration.presentMode() == GpuSurface.PresentMode.MAILBOX ? 1 : 0,
                 mode.nativeValue(),
                 contentHeadroom

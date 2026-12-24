@@ -50,6 +50,12 @@ public final class GiSemanticTransportFieldView implements GiSemanticFieldIdenti
         return this.assembler.directBrickContentStamp(brickId);
     }
 
+    /** Geometry/occlusion mutation generation for early G6 invalidation before G3 source readiness. */
+    @Override
+    public long geometryMutationGeneration(final int cascade) {
+        return this.assembler.geometryMutationGeneration(cascade);
+    }
+
     /** Copies one exact, deterministic near-cascade image without cloning the G2 backing arrays. */
     public CopyResult copyNearCascade(final MemorySegment destination) {
         return copyCascade(0, destination);

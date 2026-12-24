@@ -3,6 +3,8 @@ package com.metallum.client.metal.render;
 import com.metallum.client.metal.render.bridge.MetalNativeBridge;
 import com.metallum.client.metal.render.mtl.MTLCommandBuffer;
 import com.metallum.client.renderer.LocalVoxelShadowAtlasLayout;
+import com.metallum.client.voxel.VoxelShadowCacheMirror;
+import com.metallum.client.voxel.VoxelShapeRegistry;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
@@ -145,29 +147,44 @@ final class DynamicVoxelShadowGpuResources implements AutoCloseable {
     }
 
     private int lastShapeCount = -1;
-    private long lastMirrorRevision = -1L;
-    private MemorySegment shapeTableSegment;
+    private VoxelShadowCacheMirror.ShapeProxies uploadedShapes;
+    private VoxelOccupancyGpuResources uploadedShapeLevels;
+    // The arena outlives individual uploads. Geometric growth bounds the sum of
+    // retained segments even when the registry grows by one shape at a time.
+    static final class ShapeTableStaging {
+        private MemorySegment storage;
+
+        MemorySegment stage(final Arena arena, final byte[] payload) {
+            int size = payload.length;
+            if (size < 24 || size % Long.BYTES != 0 || size > VoxelShapeRegistry.MAX_GPU_PAYLOAD_BYTES) {
+                throw new IllegalArgumentException("Invalid dynamic shadow shape table size");
+            }
+            if (storage == null || storage.byteSize() < size) {
+                int capacity = Math.max(1024, Integer.highestOneBit(size - 1) << 1);
+                storage = arena.allocate(Math.min(capacity, VoxelShapeRegistry.MAX_GPU_PAYLOAD_BYTES), Long.BYTES);
+            }
+            MemorySegment data = storage.asSlice(0L, size);
+            data.copyFrom(MemorySegment.ofArray(payload));
+            return data;
+        }
+    }
+
+    private final ShapeTableStaging shapeTable = new ShapeTableStaging();
     private final MemorySegment[] levelShapeSegments = new MemorySegment[3];
 
     void syncShapes(
             final VoxelOccupancyGpuResources voxels,
-            final com.metallum.client.voxel.VoxelShadowCacheMirror.Snapshot mirrorSnapshot
+            final VoxelShadowCacheMirror.Snapshot mirrorSnapshot
     ) {
         ensureOpen();
-        boolean needsUpload = false;
-        int currentShapeCount = com.metallum.client.voxel.VoxelShapeRegistry.count();
-        if (this.lastShapeCount != currentShapeCount || this.shapeTableSegment == null) {
-            byte[] payload = com.metallum.client.voxel.VoxelShapeRegistry.serializeGpuPayload();
-            if (this.shapeTableSegment == null || this.shapeTableSegment.byteSize() < payload.length) {
-                this.shapeTableSegment = this.arena.allocate(Math.max(1024L, payload.length), Long.BYTES);
-            }
-            MemorySegment.copy(MemorySegment.ofArray(payload), 0L, this.shapeTableSegment, 0L, payload.length);
-            this.lastShapeCount = currentShapeCount;
-            needsUpload = true;
-        }
+        int currentShapeCount = VoxelShapeRegistry.count();
+        boolean tableChanged = this.lastShapeCount != currentShapeCount;
+        MemorySegment tableUpload = tableChanged
+                ? this.shapeTable.stage(this.arena, VoxelShapeRegistry.serializeGpuPayload()) : null;
 
-        long currentRevision = mirrorSnapshot == null ? 0L : mirrorSnapshot.revision();
-        if (this.lastMirrorRevision != currentRevision || this.levelShapeSegments[0] == null) {
+        var currentShapes = mirrorSnapshot == null ? null : mirrorSnapshot.shapeProxies();
+        boolean shapesChanged = this.uploadedShapes != currentShapes || this.uploadedShapeLevels != voxels;
+        if (shapesChanged) {
             var levels = voxels.levels();
             for (int levelIndex = 0; levelIndex < Math.min(3, levels.size()); levelIndex++) {
                 var level = levels.get(levelIndex);
@@ -180,46 +197,36 @@ final class DynamicVoxelShadowGpuResources implements AutoCloseable {
                 }
                 MemorySegment levelSeg = this.levelShapeSegments[levelIndex];
                 levelSeg.fill((byte) 0);
-                if (mirrorSnapshot != null) {
+                if (currentShapes != null) {
                     int baseEdge = 32 / level.subdivision();
-                    for (var entry : mirrorSnapshot.bricks().entrySet()) {
+                    for (var entry : currentShapes.bricks().entrySet()) {
                         var key = entry.getKey();
                         if (key.level() != levelIndex) {
                             continue;
                         }
-                        var brick = entry.getValue();
-                        short[] proxyIds = brick.shapeProxyIds();
-                        int brickBaseX = key.destinationX() * baseEdge;
-                        int brickBaseY = key.destinationY() * baseEdge;
-                        int brickBaseZ = key.destinationZ() * baseEdge;
-                        for (int localIndex = 0; localIndex < proxyIds.length; localIndex++) {
-                            short proxyId = proxyIds[localIndex];
-                            if (proxyId == 0) {
-                                continue;
-                            }
-                            int localX = localIndex % baseEdge;
-                            int localY = (localIndex / baseEdge) % baseEdge;
-                            int localZ = localIndex / (baseEdge * baseEdge);
-                            int dest = ((brickBaseZ + localZ) * baseDimension
-                                    + (brickBaseY + localY)) * baseDimension + (brickBaseX + localX);
-                            levelSeg.set(ValueLayout.JAVA_SHORT.withOrder(ByteOrder.LITTLE_ENDIAN),
-                                    (long) dest * Short.BYTES, proxyId);
-                        }
+                        DynamicShapeProxyPacking.copyBrick(
+                                entry.getValue().shapeProxyIdsView(), levelSeg, baseDimension, baseEdge,
+                                key.destinationX(), key.destinationY(), key.destinationZ()
+                        );
                     }
                 }
             }
-            this.lastMirrorRevision = currentRevision;
-            needsUpload = true;
         }
 
-        if (needsUpload) {
-            MetalNativeBridge.metallum_dynamic_shadow_upload_shapes_v1(
+        if (tableChanged || shapesChanged) {
+            int status = MetalNativeBridge.metallum_dynamic_shadow_upload_shapes_v1(
                     this.context,
-                    this.shapeTableSegment,
-                    this.levelShapeSegments[0],
-                    this.levelShapeSegments[1],
-                    this.levelShapeSegments[2]
+                    tableUpload,
+                    shapesChanged ? this.levelShapeSegments[0] : null,
+                    shapesChanged ? this.levelShapeSegments[1] : null,
+                    shapesChanged ? this.levelShapeSegments[2] : null
             );
+            if (status != STATUS_OK) {
+                throw new IllegalStateException("Dynamic voxel-shadow shape upload failed");
+            }
+            this.lastShapeCount = currentShapeCount;
+            this.uploadedShapes = currentShapes;
+            this.uploadedShapeLevels = voxels;
         }
     }
 
@@ -235,7 +242,7 @@ final class DynamicVoxelShadowGpuResources implements AutoCloseable {
     FrameUpload prepare(
             final long lightingGeneration,
             final VoxelOccupancyGpuResources voxels,
-            final com.metallum.client.voxel.VoxelShadowCacheMirror.Snapshot mirrorSnapshot,
+            final VoxelShadowCacheMirror.Snapshot mirrorSnapshot,
             final long frameId,
             final List<Request> requests
     ) {

@@ -1,5 +1,6 @@
 package com.metallum.mixin.gi;
 
+import com.metallum.Metallum;
 import com.metallum.client.gi.semantic.GiSemanticController;
 import com.metallum.client.gi.capture.GiSemanticSpriteColorAtlas;
 import com.metallum.client.gi.capture.GiSemanticPaletteFactory;
@@ -20,7 +21,8 @@ abstract class GiSemanticAtlasMixin {
             try {
                 GiSemanticSpriteColorAtlas.publish(preparations);
                 GiSemanticController.global().advanceMaterialAtlasEpoch(GiSemanticPaletteFactory.seeds());
-            } catch (Throwable ignored) {
+            } catch (Throwable failure) {
+                Metallum.LOGGER.warn("GI material palette could not be built after block atlas upload", failure);
                 // A failed palette build still retires stale tasks and admits no new G2 work.
                 try {
                     GiSemanticController.global().advanceMaterialAtlasEpoch();

@@ -74,6 +74,9 @@ public final class SceneLinearPreflightGate {
      * if a lazily compiled scene pipeline fails after resource reload.
      */
     public static synchronized void rejectSceneVariant(final String reason) {
+        if (com.metallum.client.renderer.OptionalShaderWarmup.deferRejection(reason)) {
+            return;
+        }
         String checkedReason = Objects.requireNonNullElse(reason, "scene-linear shader variant failed");
         Candidate pending = candidate;
         if (pending != null) {

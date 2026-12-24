@@ -1,6 +1,8 @@
 package com.metallum.client.metal.render;
 
 import com.metallum.client.renderer.LocalVoxelShadowAtlasLayout;
+import it.unimi.dsi.fastutil.longs.Long2ObjectAVLTreeMap;
+import it.unimi.dsi.fastutil.longs.LongComparator;
 
 import java.util.Comparator;
 import java.util.List;
@@ -78,7 +80,7 @@ final class LocalVoxelShadowAtlasResidency {
         }
     }
 
-    private static final Comparator<Long> UNSIGNED_LONG_ORDER = Long::compareUnsigned;
+    private static final LongComparator UNSIGNED_LONG_ORDER = Long::compareUnsigned;
     private static final Comparator<RetiredPage> RETIRE_ORDER = (left, right) -> {
         int submitOrder = Long.compare(left.reusableAfterSubmitIndex(), right.reusableAfterSubmitIndex());
         return submitOrder != 0 ? submitOrder : Long.compare(left.page().offsetBytes(), right.page().offsetBytes());
@@ -86,7 +88,7 @@ final class LocalVoxelShadowAtlasResidency {
 
     private final long atlasBytes;
     private final int maximumActivePages;
-    private final TreeMap<Long, Page> activeByStableId = new TreeMap<>(UNSIGNED_LONG_ORDER);
+    private final Long2ObjectAVLTreeMap<Page> activeByStableId = new Long2ObjectAVLTreeMap<>(UNSIGNED_LONG_ORDER);
     private final TreeMap<Long, Long> freeRanges = new TreeMap<>();
     private final TreeMap<Long, ReplacementReservation> reservations = new TreeMap<>();
     private final PriorityQueue<RetiredPage> retiredPages = new PriorityQueue<>(RETIRE_ORDER);
@@ -277,7 +279,7 @@ final class LocalVoxelShadowAtlasResidency {
             throw new IllegalArgumentException("Invalid resident atlas expiry fence");
         }
         int retired = 0;
-        var iterator = this.activeByStableId.entrySet().iterator();
+        var iterator = this.activeByStableId.long2ObjectEntrySet().iterator();
         while (iterator.hasNext()) {
             Map.Entry<Long, Page> entry = iterator.next();
             if (currentSubmitIndex <= entry.getValue().leaseUntilSubmitIndex()) {

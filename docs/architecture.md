@@ -1,49 +1,37 @@
 # Metallum architecture
 
-## Entry and ownership
+`PreferredGraphicsApiMixin` registers the Metal backend. `MetalBackend` attaches a
+`CAMetalLayer` to the GLFW/Cocoa window. `MetalDevice` owns renderer-generation
+admission and the frame lifecycle. Sodium workers produce mesh, lighting and
+reflection data for publication on the render thread.
 
-`PreferredGraphicsApiMixin` puts `MetalBackend` ahead of the normal graphics
-backend. `MetalBackend` creates the `CAMetalLayer` for the GLFW/Cocoa window;
-`MetalDevice` then owns renderer generations, feature admission and the Java
-side of the frame lifecycle.
+## Java, Swift and Metal
 
-All Metal device, queue, drawable, pipeline, command-buffer and presentation
-operations are render-thread confined. Sodium workers may build chunk data and
-publish bounded work, but must not commit GPU work or create Metal resources.
+See the [native code map](NATIVE_MAP.md) for file ownership and the
+interpolation lifecycle. Locate a binding with `scripts/agent.py native <symbol>`.
 
-## Java, Swift and Metal boundary
+`MetalNativeBridge` loads the packaged `libmetallum.dylib` and binds Swift
+`@_cdecl` exports through Project Panama. Review Java layout, Swift reader and
+MSL consumer together when changing any fixed-width packet. `FrameStateAbi`
+and `FrameGraphAbi` have versioned contracts. Update validation for sizes,
+offsets and compatible feature masks alongside ABI changes.
 
-`MetalNativeBridge` loads the packaged `libmetallum.dylib` and calls the
-`@_cdecl` Swift exports in `MetallumNative.swift` through Project Panama. ABI
-packets are fixed-width `MemorySegment` data, not Java object graphs.
+The bridge selects either a critical Panama downcall or the default linker
+policy. Keep blocking work and JVM callbacks out of critical downcalls. Metal
+resource creation and renderer command submission stay on the render thread.
+Frame Interpolation has a dedicated native presentation worker for admitted
+generated/real pairs.
 
-When a packet changes, update the Java layout, Swift reader/struct and MSL
-consumer together. `FrameGraphAbi` and `FrameStateAbi` are versioned validation
-boundaries; their tests are the minimum proof that an ABI edit is safe.
+## Frame lifecycle
 
-The bridge uses two explicit downcall policies: one requests
-`Linker.Option.critical(false)` and the other uses the default linker policy.
-Neither is a license to put blocking work, JVM callbacks or unvalidated pointers
-in a hot path.
+1. Minecraft renders world color and depth at the active render extent. The
+   renderer generation selects the lighting geometry, shadow and material paths.
+2. Admitted effects consume the matching frame's color, depth or published work
+   before the game clears or reuses their source targets.
+3. At presentation, the native path resolves the selected upscaler and composes
+   world output with the separate display-sized SDR UI when available.
+4. Submission completion gates GPU resource retirement. Presentation callbacks
+   supply actual display timing independently of that completion.
 
-## Frame outline
-
-1. Minecraft/Sodium renders the world at the active render extent.
-2. The native graph performs the required HDR, lighting, voxel, temporal or
-   scaling work for the immutable renderer generation.
-3. World output is composed with a separate display-sized SDR UI target.
-4. The render thread commits and presents. Resource retirement waits for the
-   in-flight submission fence rather than Java reachability.
-
-Spatial and Temporal MetalFX are mutually exclusive. Dynamic Temporal chooses
-either Native 100% or Temporal 50%; it is not a continuous Spatial fallback.
-See [TEMPORAL_UPSCALING_DRS.md](TEMPORAL_UPSCALING_DRS.md) for its exact policy.
-
-## Invariants
-
-- No GPU-to-CPU readback in the frame loop.
-- No per-frame direct arena, `MTLBuffer` or pipeline allocation in a hot path.
-- A renderer-generation transition is atomic between frames; an admitted
-  feature may fail closed, but must not leave stale resources live.
-- A performance result is valid only when telemetry proves the intended
-  renderer path was active. See [BENCHMARKING.md](BENCHMARKING.md).
+See [Native Metal renderer](metal-renderer.md), [Memory and resource
+lifetime](memory.md), and [Terrain shader ABI](terrain-shader-abi.md).

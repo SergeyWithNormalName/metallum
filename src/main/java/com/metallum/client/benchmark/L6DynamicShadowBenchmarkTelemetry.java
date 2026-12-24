@@ -15,8 +15,8 @@ public final class L6DynamicShadowBenchmarkTelemetry {
     private L6DynamicShadowBenchmarkTelemetry() {
     }
 
-    public static void begin() {
-        GLOBAL.begin();
+    public static void begin(final int expectedFrames) {
+        GLOBAL.begin(expectedFrames);
     }
 
     public static Snapshot end() {
@@ -32,6 +32,7 @@ public final class L6DynamicShadowBenchmarkTelemetry {
     }
 
     public static void recordFrame(
+            final int measuredFrame,
             final int candidates,
             final int selected,
             final int dropped,
@@ -45,6 +46,7 @@ public final class L6DynamicShadowBenchmarkTelemetry {
             final long pageBytes
     ) {
         GLOBAL.recordFrame(
+                measuredFrame,
                 candidates,
                 selected,
                 dropped,
@@ -89,6 +91,7 @@ public final class L6DynamicShadowBenchmarkTelemetry {
 
     static final class Recorder {
         private boolean active;
+        private int expectedFrames;
         private int frames;
         private int heldAdmittedFrames;
         private int heldReadyFrames;
@@ -109,8 +112,12 @@ public final class L6DynamicShadowBenchmarkTelemetry {
         private long pageBytesMin;
         private long pageBytesMax;
 
-        void begin() {
+        void begin(final int expectedFrames) {
+            if (expectedFrames <= 0) {
+                throw new IllegalArgumentException("expectedFrames must be positive");
+            }
             reset(true);
+            this.expectedFrames = expectedFrames;
         }
 
         Snapshot end() {
@@ -145,6 +152,7 @@ public final class L6DynamicShadowBenchmarkTelemetry {
         }
 
         void recordFrame(
+                final int measuredFrame,
                 final int candidates,
                 final int selected,
                 final int dropped,
@@ -157,8 +165,12 @@ public final class L6DynamicShadowBenchmarkTelemetry {
                 final int asyncFailures,
                 final long pageBytes
         ) {
-            if (!this.active) {
+            if (!this.active || measuredFrame < 1 || measuredFrame > this.expectedFrames) {
                 return;
+            }
+            if (measuredFrame != this.frames + 1) {
+                throw new IllegalStateException("L6 telemetry source-frame ownership is not contiguous: expected "
+                        + (this.frames + 1) + " but received " + measuredFrame);
             }
             requireNonNegative(candidates, "candidates");
             requireNonNegative(selected, "selected");
@@ -254,6 +266,7 @@ public final class L6DynamicShadowBenchmarkTelemetry {
 
         private void reset(final boolean active) {
             this.active = active;
+            this.expectedFrames = 0;
             this.frames = 0;
             this.heldAdmittedFrames = 0;
             this.heldReadyFrames = 0;

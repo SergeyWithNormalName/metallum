@@ -4,12 +4,56 @@ import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.textures.GpuTexture;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.pipeline.TextureTarget;
+import com.mojang.blaze3d.systems.GpuDevice;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.metallum.client.metal.render.bridge.SignedMetalLabNative;
+import java.util.function.Supplier;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 
 @Environment(EnvType.CLIENT)
 public final class MetalHdrFrame {
+    private record PrimaryAllocation(int usage, GpuFormat format, int width, int height,
+                                     int layers, int mips) {}
+    private static final ThreadLocal<PrimaryAllocation> PRIMARY_ALLOCATION = new ThreadLocal<>();
+
     private MetalHdrFrame() {
+    }
+
+    /** Only the two MainTarget color allocator sites call this. Keep GpuDevice validation,
+     * original usage/extent and existing color/depth/view/OOM pairing; allocate no replacement.
+     * The backend consumes the ticket before resolving a label, so a label callback cannot
+     * accidentally pass allocation authority to another texture. This does not install blur.
+     */
+    public static GpuTexture allocatePrimarySceneColor(final GpuDevice device, final Supplier<String> label,
+            final int usage, final GpuFormat format, final int width, final int height,
+            final int layers, final int mips) {
+        RenderSystem.assertOnRenderThread();
+        if (!SignedMetalLabNative.requested()) {
+            return device.createTexture(label, usage, format, width, height, layers, mips);
+        }
+        PrimaryAllocation previous = PRIMARY_ALLOCATION.get();
+        PRIMARY_ALLOCATION.set(new PrimaryAllocation(usage, format, width, height, layers, mips));
+        try {
+            GpuTexture texture = device.createTexture(label, usage, format, width, height, layers, mips);
+            if (SignedMetalLabGameProbe.enabled()) com.metallum.Metallum.LOGGER.info(
+                    "SIGNED_METAL_GAME_PROBE PRIMARY_ALLOCATION_RESULT usage={} format={} extent={}x{} layers={} mips={} scene_write={} qualified=false",
+                    usage, format, width, height, layers, mips,
+                    texture instanceof MetalGpuTexture metal && metal.hasSignedMetalLabSceneWrite());
+            return texture;
+        } finally {
+            if (previous == null) PRIMARY_ALLOCATION.remove();
+            else PRIMARY_ALLOCATION.set(previous);
+        }
+    }
+
+    static boolean consumeSignedMetalLabPrimaryAllocation(final int usage, final GpuFormat format,
+            final int width, final int height, final int layers, final int mips) {
+        PrimaryAllocation ticket = PRIMARY_ALLOCATION.get();
+        if (ticket == null) return false;
+        PRIMARY_ALLOCATION.remove();
+        return ticket.usage == usage && ticket.format == format && ticket.width == width
+                && ticket.height == height && ticket.layers == layers && ticket.mips == mips;
     }
 
     /** Mirrors GameRenderer's world-render predicate so title/loading frames stay output-only. */
@@ -72,6 +116,12 @@ public final class MetalHdrFrame {
         }
     }
 
+    public static void captureFrameInterpolationHandDepth(final GpuTextureView view) {
+        if (view != null && !view.isClosed() && view.texture() instanceof MetalGpuTexture depth) {
+            depth.device().captureFrameInterpolationHandDepth(depth);
+        }
+    }
+
     public static void captureScene(
             final GpuTextureView colorView,
             final GpuTextureView depthView,
@@ -93,6 +143,43 @@ public final class MetalHdrFrame {
             // first empty/loading frame that has not bound a pipeline yet.
             markSceneColor(color);
             color.device().captureHdrScene(color, depth, worldSceneRendered);
+        }
+    }
+
+    /**
+     * Captures pre-hand depth for God Rays and applies heat haze to the world color.
+     * It does not publish the shared HDR/Temporal scene depth; that remains the
+     * ordinary post-hand capture performed by {@link #captureScene}.
+     */
+    public static boolean captureGodRayWorldScene(
+            final GpuTextureView colorView,
+            final GpuTextureView depthView,
+            final boolean worldSceneRendered
+    ) {
+        if (!worldSceneRendered
+                || colorView == null
+                || colorView.isClosed()
+                || depthView == null
+                || depthView.isClosed()) {
+            return false;
+        }
+        if (colorView.texture() instanceof MetalGpuTexture color
+                && depthView.texture() instanceof MetalGpuTexture depth
+                && color.device() == depth.device()) {
+            markSceneColor(color);
+            boolean rays = color.device().captureGodRayWorldScene(color, depth);
+            color.device().renderHeatHaze(color, depth);
+            return rays;
+        }
+        return false;
+    }
+
+    /** The opaque pass must be closed before sampling its depth. */
+    public static void renderCelestialBeforeGlass(GpuTextureView colorView, GpuTextureView depthView) {
+        if (colorView != null && !colorView.isClosed() && depthView != null && !depthView.isClosed()
+                && colorView.texture() instanceof MetalGpuTexture color
+                && depthView.texture() instanceof MetalGpuTexture depth && color.device() == depth.device()) {
+            color.device().renderCelestialBeforeGlass(color, depth);
         }
     }
 

@@ -15,7 +15,7 @@ import time
 import subprocess
 from pathlib import Path
 
-ROOT = Path("/Users/sergejgenerozov/Documents/Эксперимент с модом/metallum")
+ROOT = Path(__file__).resolve().parents[1]
 LOG_DIR = ROOT / "run/logs/metallum-benchmarks"
 
 def safe_float(val):

@@ -2,6 +2,9 @@ package com.metallum.client.renderer.style;
 
 import net.minecraft.client.renderer.fog.FogData;
 import org.joml.Vector4f;
+import org.spongepowered.asm.mixin.injection.Inject;
+
+import java.util.Arrays;
 
 /**
  * Production test suite for Style-Aware Aerial Perspective, Open-Sky Awareness,
@@ -14,6 +17,9 @@ public final class AtmosphereStyleTests {
     }
 
     public static void main(final String[] args) {
+        testDistantFogRange();
+        testStyleMist();
+        testCaveHorizon();
         testVanillaIdentity();
         testFiniteAndValid();
         testStyleOrdering();
@@ -27,7 +33,131 @@ public final class AtmosphereStyleTests {
         testZeroSideEffectFailOpen();
         testOpenSkyExposureAndCaveIsolation();
         testAltitudeResponse();
+        testNetherFog();
+        testFogIsStyledBeforeSodiumCulling();
         System.out.println("All ATMOSPHERE-1 & ATMOSPHERE-1.1 atmosphere style tests passed");
+    }
+
+    private static void testCaveHorizon() {
+        class Frame extends FogData implements CaveHorizon.State {
+            private boolean closed;
+            public boolean metallum$isEnclosed() { return closed; }
+            public void metallum$setEnclosed(boolean value) { closed = value; }
+        }
+        for (int chunks : new int[]{2, 8, 18, 32}) {
+            Frame cave = new Frame();
+            cave.color = new Vector4f(0.8f, 0.7f, 0.6f, 0.9f);
+            cave.renderDistanceStart = 4.206942E14f;
+            cave.renderDistanceEnd = 4.206942E19f;
+            cave.environmentalEnd = 24;
+            CaveHorizon.applyVisibility(cave, chunks, true);
+            require(CaveHorizon.enclosed(cave) && cave.color.z < 0.02f && cave.color.w == 0.9f,
+                    "Cave must have a dark background without changing coverage");
+            require(cave.renderDistanceEnd == chunks * 16 && cave.renderDistanceStart > chunks * 11
+                    && cave.renderDistanceStart < cave.renderDistanceEnd && cave.environmentalEnd == 24,
+                    "Cave fade must terminate at the chunk limit and preserve environment fog");
+            Frame surface = new Frame();
+            surface.color = new Vector4f(0.8f, 0.7f, 0.6f, 1);
+            surface.renderDistanceEnd = 4.206942E19f;
+            CaveHorizon.applyVisibility(surface, chunks, false);
+            require(!CaveHorizon.enclosed(surface) && CaveHorizon.enclosed(cave)
+                    && surface.renderDistanceEnd == 4.206942E19f && surface.color.z == 0.6f,
+                    "Sky and LOD visibility belong to each extracted frame independently");
+            CaveHorizon.applyVisibility(cave, chunks, false);
+            require(!CaveHorizon.enclosed(cave), "Reused frame retained cave visibility");
+        }
+    }
+
+    private static void testStyleMist() {
+        var profile = VisualStyleProfiles.profile(VisualStyle.TWILIGHT);
+        for (int chunks : new int[]{6, 24}) {
+            FogData initial = createSampleFogData(0.74f, 0.81f, 0.93f,
+                    4.206942E14f, 4.206942E19f, 4.206942E14f, 4.206942E19f);
+            FogData day = copyFogData(initial);
+            AtmosphereStylePolicy.evaluateAdjustments(day, chunks, 0, 0, 0, profile);
+            require(day.environmentalStart > 0 && day.environmentalStart < 12
+                    && Math.abs(day.environmentalEnd - 92.0f / profile.atmosphere().mistDensity()) < EPSILON,
+                    "DH mist must protect the foreground and keep its optical range across chunk distances");
+            require(day.color.x > 0.8f && Math.abs(day.color.x - day.color.z) < 0.04f,
+                    "Pearl Mist should have a luminous, nearly neutral horizon");
+            FogData dusk = copyFogData(initial);
+            AtmosphereStylePolicy.evaluateAdjustments(dusk, chunks, 0, 0, (float) Math.PI / 2, profile);
+            require(dusk.environmentalEnd > day.environmentalEnd, "Mist should recede at dusk");
+            FogData cave = copyFogData(initial);
+            AtmosphereStylePolicy.evaluateAdjustments(cave, chunks, 0, 0, 0, profile, 0, 1);
+            requireFogDataEqual(initial, cave, "Mist leaked into enclosed terrain");
+            FogData limited = createSampleFogData(0.4f, 0.5f, 0.6f, 1, 14, 64, 96);
+            AtmosphereStylePolicy.evaluateAdjustments(limited, chunks, 0, 0, 0, profile);
+            require(limited.environmentalStart == 1 && limited.environmentalEnd == 14,
+                    "Style mist must never extend a shorter environmental limit");
+        }
+    }
+
+    private static void testDistantFogRange() {
+        FogData f = new FogData();
+        f.renderDistanceStart = 4.206942E14f;
+        f.renderDistanceEnd = 128;
+        f.environmentalStart = 0.0f;
+        f.environmentalEnd = 32;
+        AtmosphereStylePolicy.restoreDistantFogRange(f);
+        require(f.renderDistanceEnd == 128, "restricted fog must stay intact");
+        f.environmentalStart = 4.206942E14f;
+        f.environmentalEnd = 4.206942E19f;
+        AtmosphereStylePolicy.restoreDistantFogRange(f);
+        require(f.renderDistanceEnd == f.environmentalEnd, "DH fog sentinel created an edge at 128 blocks");
+        require(f.environmentalStart == 4.206942E14f, "DH environment fog changed");
+        f.renderDistanceStart = 96;
+        f.renderDistanceEnd = 128;
+        AtmosphereStylePolicy.restoreDistantFogRange(f);
+        require(f.renderDistanceEnd == 128, "ordinary render distance changed");
+    }
+
+    private static void testFogIsStyledBeforeSodiumCulling() {
+        int style = fogReturnOrder("com.metallum.mixin.render.FogRendererMixin");
+        int culling = fogReturnOrder("net.caffeinemc.mods.sodium.mixin.core.render.world.FogRendererMixin");
+        require(style < culling, "Sodium must see the final fog distance before culling chunks");
+    }
+
+    // Inspect the actual pinned Sodium version so a change in its injection
+    // order cannot silently bring back load-order-dependent view distances.
+    private static int fogReturnOrder(String name) {
+        try {
+            Class<?> mixin = Class.forName(name, false, AtmosphereStyleTests.class.getClassLoader());
+            for (var method : mixin.getDeclaredMethods()) {
+                Inject hook = method.getAnnotation(Inject.class);
+                if (hook != null && Arrays.stream(hook.method()).anyMatch(m -> m.startsWith("setupFog"))
+                        && Arrays.stream(hook.at()).anyMatch(at -> at.value().equals("RETURN"))) {
+                    return hook.order();
+                }
+            }
+        } catch (ClassNotFoundException e) {
+            throw new AssertionError("Missing fog mixin " + name, e);
+        }
+        throw new AssertionError("Missing setupFog return hook in " + name);
+    }
+
+    private static void testNetherFog() {
+        for (int chunks : new int[]{2, 4, 8, 16, 32}) {
+            float range = chunks * 16.0f;
+            FogData wastes = createSampleFogData(0.2f, 0.03f, 0.03f, 0, 35, range - 16, range);
+            FogData valley = createSampleFogData(0.106f, 0.278f, 0.27f, 0, 35, range - 16, range);
+            FogData forest = createSampleFogData(0.102f, 0.02f, 0.102f, 0, 35, range - 16, range);
+            for (FogData fog : new FogData[]{wastes, valley, forest}) {
+                AtmosphereStylePolicy.adjustNetherFog(fog, chunks);
+                require(fog.environmentalStart > 0 && fog.environmentalStart < fog.environmentalEnd
+                                && fog.environmentalEnd <= range && fog.renderDistanceEnd == range,
+                        "Nether haze exceeded the actual visibility range");
+            }
+            require(wastes.color.x > wastes.color.y && wastes.color.y > wastes.color.z,
+                    "Lava shore lost warm haze");
+            require(valley.color.y > valley.color.x && valley.color.z > valley.color.x
+                            && forest.color.y > forest.color.x && forest.color.z > forest.color.x,
+                    "Lost the blue/green fog in the valley or warped forest");
+            if (chunks >= 16) {
+                require(valley.environmentalEnd > 128 && valley.environmentalEnd < wastes.environmentalEnd,
+                        "Valley should retain visible haze beyond nearby terrain");
+            }
+        }
     }
 
     private static FogData createSampleFogData(

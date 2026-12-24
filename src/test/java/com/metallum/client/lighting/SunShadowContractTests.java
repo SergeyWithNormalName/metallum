@@ -34,10 +34,13 @@ public final class SunShadowContractTests {
         testCameraRelativePlanningAndOutputIndependence();
         testSunRotationAndLightBasisContinuity();
         testTranslationPhaseLockedAndRotationStableCascades();
+        testSprintAndLowSun();
         testCachedStaticDynamicSunShadows();
+        testVoxelPacketTerrainReuse();
         testCachedFootprintPaddingGuard();
         testRotatedCascadeCoverageAndCasterExtrusion();
         testCascadeBlendCoverageAndScaleAwareBias();
+        testLowShadowContacts();
         testOuterCascadeFadeAndClosedCaveFallback();
         testSodiumCascadeUniformLifecycle();
         testBindingAbi();
@@ -154,11 +157,24 @@ public final class SunShadowContractTests {
                 0.0f, 0.0f, 1.0f,
                 false, true
         ));
-        expectIllegalArgument(() -> new EnvironmentDescriptor(
+        // Stage 3B allows tilted 3D sun paths (toLightZ != 0) as long as direction stays normalized
+        EnvironmentDescriptor tiltedUnit = new EnvironmentDescriptor(
                 EnvironmentDescriptor.VERSION,
                 EnvironmentDescriptor.Profile.CELESTIAL,
                 EnvironmentDescriptor.Medium.AIR,
                 0.0f, 0.0f, 1.0f,
+                1.0f, 1.0f, 1.0f,
+                1.0f, 1.0f, 1.0f,
+                0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f,
+                false, true
+        );
+        require(tiltedUnit.toLightZ() == 1.0f, "Stage 3B must allow normalized 3D celestial light Z");
+        expectIllegalArgument(() -> new EnvironmentDescriptor(
+                EnvironmentDescriptor.VERSION,
+                EnvironmentDescriptor.Profile.CELESTIAL,
+                EnvironmentDescriptor.Medium.AIR,
+                0.0f, 1.0f, 1.0f,
                 1.0f, 1.0f, 1.0f,
                 1.0f, 1.0f, 1.0f,
                 0.0f, 0.0f, 0.0f,
@@ -169,15 +185,19 @@ public final class SunShadowContractTests {
 
     private static void testPresetLayoutsAndMemoryCaps() {
         LightingPreset[] presets = LightingPreset.values();
-        int[] expectedCascades = {2, 3, 3};
-        int[] expectedResolution = {768, 1024, 1536};
-        long[] memoryCaps = {192L << 20, 256L << 20, 384L << 20};
+        int[] expectedCascades = {2, 3, 3, 3};
+        int[] expectedResolution = {768, 1024, 1536, 1280};
+        long[] memoryCaps = {192L << 20, 256L << 20, 384L << 20, 320L << 20};
         for (int index = 0; index < presets.length; index++) {
             SunShadowLayout.Budget budget = SunShadowLayout.forPreset(presets[index]);
             long expectedStaticTextureBytes = (long) expectedCascades[index]
                     * expectedResolution[index] * expectedResolution[index]
                     * (SunShadowLayout.SHADOW_COLOR_BYTES_PER_PIXEL
                     + SunShadowLayout.SHADOW_DEPTH_BYTES_PER_PIXEL);
+            float expectedDistance = presets[index] == LightingPreset.PERFORMANCE ? 80.0f
+                    : presets[index] == LightingPreset.BALANCED ? 160.0f : 192.0f;
+            require(budget.maximumDistance() == expectedDistance,
+                    "preset sun-shadow cutoff diverged from budget");
             require(budget.cascadeCount() == expectedCascades[index]
                             && budget.resolution() == expectedResolution[index],
                     "preset changed its declared cascade topology");
@@ -188,7 +208,8 @@ public final class SunShadowContractTests {
                             && budget.shadowTextureBytes() == expectedStaticTextureBytes * 2L
                             && budget.totalBytes() < memoryCaps[index],
                     "shadow layout byte accounting or cap changed");
-            require(budget.pcfRadiusTexels() >= 1.0f
+            float minPcf = presets[index] == LightingPreset.PERFORMANCE ? 0.0f : 1.0f;
+            require(budget.pcfRadiusTexels() >= minPcf
                             && budget.receiverDepthBias() > 0.0f
                             && budget.receiverNormalBias() > 0.0f
                             && budget.receiverNormalBiasTexels() >= 0.25f,
@@ -207,8 +228,51 @@ public final class SunShadowContractTests {
                 previous = splits[cascade];
             }
             require(splits[budget.cascadeCount() - 1] == budget.maximumDistance(),
-                    "last cascade does not end at the preset shadow distance");
+                    "last cascade does not retain the preset sun-shadow reach");
+            float cameraFar = budget.maximumDistance() * 0.5f;
+            float[] nearCameraFar = SunShadowLayout.cascadeSplits(budget, 0.05f, cameraFar);
+            require(nearCameraFar[budget.cascadeCount() - 1] == cameraFar,
+                    "Common sun reach exceeded the actual camera far plane");
+            float[] rebuilt = SunShadowLayout.cascadeSplits(budget, 0.05f, 1_024.0f);
+            require(java.util.Arrays.equals(splits, rebuilt),
+                    "Planning a shorter camera mutated the prior cascade splits");
         }
+        SunShadowLayout.Budget high = SunShadowLayout.forPreset(LightingPreset.HIGH);
+        SunShadowLayout.Budget medium = SunShadowLayout.forPreset(LightingPreset.BALANCED);
+        float[] mediumSplits = SunShadowLayout.cascadeSplits(medium, 0.05f, 1_024.0f);
+        float[] highSplits = SunShadowLayout.cascadeSplits(high, 0.05f, 1_024.0f);
+        require(medium.maximumDistance() == 160.0f && high.maximumDistance() == 192.0f,
+                "High must extend the Medium solar shadow reach");
+        require(Math.abs(highSplits[0] - mediumSplits[0]) < 0.05f
+                        && highSplits[1] > mediumSplits[1]
+                        && highSplits[2] == 192.0f,
+                "High's longer reach must propagate through ordered cascade splits");
+        SunShadowLayout.Budget ultra = SunShadowLayout.forPreset(LightingPreset.ULTRA);
+        require(java.util.Arrays.equals(highSplits, SunShadowLayout.cascadeSplits(ultra, 0.05f, 1_024.0f))
+                        && ultra.resolution() > high.resolution(),
+                "Ultra must improve texel density without shortening High's shadow range");
+        long unchangedHighTextureBudget = SunShadowLayout.PARAMS_BYTES
+                * (long) SunShadowLayout.PARAMS_RING_SLOTS
+                + 2L * 3L * 1280L * 1280L
+                * (SunShadowLayout.SHADOW_COLOR_BYTES_PER_PIXEL
+                + SunShadowLayout.SHADOW_DEPTH_BYTES_PER_PIXEL);
+        require(high.resolution() == 1280 && high.cascadeCount() == 3
+                        && high.totalBytes() == unchangedHighTextureBudget,
+                "The High reach candidate must not change cascade texture allocation");
+        require(high.splitLambda() == 0.71f,
+                "High must use the near-boundary-preserving split lambda");
+        SunShadowLayout.Budget high160Baseline = new SunShadowLayout.Budget(
+                high.cascadeCount(), high.resolution(), 160.0f, 0.65f,
+                high.blendFraction(), high.farFadeFraction(), high.pcfRadiusTexels(), high.receiverDepthBias(),
+                high.receiverNormalBias(), high.receiverNormalBiasTexels(), high.rasterDepthBias(),
+                high.rasterSlopeBias(), high.paramsRingBytes(), high.staticTextureBytes(),
+                high.workingTextureBytes(), high.shadowTextureBytes(), high.totalBytes());
+        float[] high160Splits = SunShadowLayout.cascadeSplits(high160Baseline, 0.05f, 1_024.0f);
+        require(Math.abs(highSplits[0] - high160Splits[0]) < 0.05f
+                        && highSplits[1] > high160Splits[1]
+                        && highSplits[1] < high160Splits[1] * 1.04f
+                        && highSplits[2] == 192.0f,
+                "High lambda 0.71 must retain the first boundary and keep the second within 4%");
     }
 
     private static void testCameraRelativePlanningAndOutputIndependence() {
@@ -231,6 +295,13 @@ public final class SunShadowContractTests {
         for (int cascade = 0; cascade < first.cascadeCount(); cascade++) {
             Matrix4f matrix = first.shadowFromView(cascade);
             Matrix4f moved = subTexelMove.shadowFromView(cascade);
+            var packet = java.nio.ByteBuffer.allocate(96).order(java.nio.ByteOrder.nativeOrder());
+            first.writeShadowFromWorldRelative(cascade, packet, 16);
+            float[] relative = first.shadowFromWorldRelative(cascade).get(new float[16]);
+            for (int i = 0; i < relative.length; i++) {
+                require(packet.getFloat(16 + 4 * i) == relative[i],
+                        "camera-relative DH receiver packet diverged from the current shadow cascade");
+            }
             require(matrix.isFinite() && moved.isFinite(),
                     "large camera coordinates produced a non-finite cascade matrix");
             float[] left = new float[16];
@@ -356,9 +427,9 @@ public final class SunShadowContractTests {
                     if (previous[cascade] != null) {
                         float deltaX = position.x() - previous[cascade].x();
                         float deltaY = position.y() - previous[cascade].y();
-                        require(close(deltaX, (float) Math.rint(deltaX), 0.002f)
-                                        && close(deltaY, (float) Math.rint(deltaY), 0.002f),
-                                "camera motion changed the fractional shadow-texel phase");
+                        require(close(deltaX, (float) (2 * Math.rint(deltaX / 2)), 0.002f)
+                                        && close(deltaY, (float) (2 * Math.rint(deltaY / 2)), 0.002f),
+                                "camera motion changed the 2x2 foliage caster phase");
                         if (Math.rint(deltaX) != 0.0 || Math.rint(deltaY) != 0.0) {
                             integerShifts[cascade]++;
                         }
@@ -612,25 +683,51 @@ public final class SunShadowContractTests {
         }
     }
 
+    private static void testLowShadowContacts() {
+        var budget = SunShadowLayout.forPreset(LightingPreset.PERFORMANCE);
+        var camera = frame(DisplayOutputMode.SDR, 0.0, 0.0f, 0.0f);
+        for (float angle : new float[]{0.0f, 0.8f, 1.3f}) {
+            var plan = SunShadowFrame.plan(shadowEnvironment(angle), budget, camera);
+            float split = plan.cascadeSplit(0);
+            float start = plan.cascadeNearDepth(1);
+            require(start >= 14.0f && split - start >= 9.0f,
+                    "Low must retain nearby grass shadows and blend over several steps");
+            for (int i = 0; i < plan.cascadeCount(); i++) {
+                // Convert normalized depth back to blocks using the actual
+                // orthographic projection, including caster extrusion.
+                var m = plan.shadowFromWorldRelative(i);
+                double depthPerBlock = Math.sqrt(m.m02() * m.m02() + m.m12() * m.m12() + m.m22() * m.m22());
+                double contactOffset = budget.receiverDepthBias() / depthPerBlock
+                        + plan.cascadeReceiverNormalBias(i);
+                require(contactOffset < plan.cascadeWorldUnitsPerTexel(i) && contactOffset < 0.32,
+                        "Low receiver offsets swallow short blockers in cascade " + i);
+            }
+        }
+    }
+
     private static void testOuterCascadeFadeAndClosedCaveFallback() {
-        SunShadowLayout.Budget budget = SunShadowLayout.forPreset(LightingPreset.BALANCED);
-        float[] splits = SunShadowLayout.cascadeSplits(budget, 0.05f, 1_024.0f);
-        int last = budget.cascadeCount() - 1;
-        float previous = splits[last - 1];
-        float split = splits[last];
-        float width = (split - previous) * budget.blendFraction();
-        float shadowed = 0.2f;
-        float start = outerVisibility(shadowed, split - width, previous, split,
-                budget.blendFraction());
-        float middle = outerVisibility(shadowed, split - width * 0.5f, previous, split,
-                budget.blendFraction());
-        float edge = outerVisibility(shadowed, split, previous, split,
-                budget.blendFraction());
-        require(close(start, shadowed) && middle > shadowed && middle < 1.0f
-                        && close(edge, 1.0f),
-                "outer cascade does not fade continuously to its bounded fallback");
-        require(close(0.0f * 1.0f * edge, 0.0f),
-                "closed-cave sky visibility did not suppress directional sunlight");
+        for (LightingPreset preset : LightingPreset.values()) {
+            SunShadowLayout.Budget budget = SunShadowLayout.forPreset(preset);
+            float[] splits = SunShadowLayout.cascadeSplits(budget, 0.05f, 1_024.0f);
+            int last = budget.cascadeCount() - 1;
+            float previous = splits[last - 1];
+            float split = splits[last];
+            float fraction = budget.transitionFraction(last);
+            float width = (split - previous) * fraction;
+            if (preset == LightingPreset.PERFORMANCE || preset == LightingPreset.BALANCED) {
+                require(fraction > budget.blendFraction() && width >= 20.0f,
+                        "Low and Medium must have a gradual terminal fade within their existing coverage");
+            }
+            float shadowed = 0.2f;
+            float start = outerVisibility(shadowed, split - width, previous, split, fraction);
+            float middle = outerVisibility(shadowed, split - width * 0.5f, previous, split, fraction);
+            float edge = outerVisibility(shadowed, split, previous, split, fraction);
+            require(close(start, shadowed) && middle > shadowed && middle < 1.0f
+                            && close(edge, 1.0f),
+                    "outer cascade does not fade continuously to its bounded fallback");
+            require(close(0.0f * 1.0f * edge, 0.0f),
+                    "closed-cave sky visibility did not suppress directional sunlight");
+        }
     }
 
     private static void testCascadeBlendCoverageAndScaleAwareBias() {
@@ -722,7 +819,7 @@ public final class SunShadowContractTests {
 
     private static void testBindingAbi() {
         require(EnvironmentShadowBindingAbi.VERSION == SunShadowLayout.ABI_VERSION
-                        && EnvironmentShadowBindingAbi.PARAMS_BYTES == 480
+                        && EnvironmentShadowBindingAbi.PARAMS_BYTES == 640
                         && EnvironmentShadowBindingAbi.PARAMS_SLOT == 26,
                 "environment parameter ABI changed");
         require(java.util.Arrays.equals(
@@ -733,6 +830,11 @@ public final class SunShadowContractTests {
         require(EnvironmentShadowBindingAbi.MATRIX_0_OFFSET == 0
                         && EnvironmentShadowBindingAbi.MATRIX_2_OFFSET == 128
                         && EnvironmentShadowBindingAbi.CONTRACT_OFFSET == 304
+                        && EnvironmentShadowBindingAbi.CASCADE_BLEND_OFFSET == 288
+                        && EnvironmentShadowBindingAbi.CASCADE_BLEND_UNDERWATER_WEIGHT_OFFSET == 300
+                        && EnvironmentShadowBindingAbi.CASCADE_BLEND_UNDERWATER_WEIGHT_OFFSET + Float.BYTES
+                                == EnvironmentShadowBindingAbi.CONTRACT_OFFSET
+                        && SunShadowLayout.MAX_CASCADES == 3
                         && EnvironmentShadowBindingAbi.WORLD_UP_AND_MEDIUM_OFFSET == 320
                         && EnvironmentShadowBindingAbi.CASCADE_NORMAL_BIAS_OFFSET == 336
                         && EnvironmentShadowBindingAbi.CLOUD_OFFSET_AND_GRID_SIZE_OFFSET == 384
@@ -740,8 +842,32 @@ public final class SunShadowContractTests {
                         && EnvironmentShadowBindingAbi.CLOUD_COLOR_AND_REFLECTION_STRENGTH_OFFSET == 416
                         && EnvironmentShadowBindingAbi.CLOUD_CONTRACT_OFFSET == 432
                         && EnvironmentShadowBindingAbi.SKY_REFLECTION_COLOR_AND_HORIZON_STRENGTH_OFFSET == 448
-                        && EnvironmentShadowBindingAbi.HORIZON_REFLECTION_COLOR_AND_CLOUD_FOG_END_OFFSET == 464,
+                        && EnvironmentShadowBindingAbi.HORIZON_REFLECTION_COLOR_AND_CLOUD_FOG_END_OFFSET == 464
+                        && EnvironmentShadowBindingAbi.WATER_STILL_SPRITE_UV_OFFSET == 480
+                        && EnvironmentShadowBindingAbi.WATER_FLOW_SPRITE_UV_OFFSET == 496,
                 "environment packet offsets changed");
+
+        java.nio.ByteBuffer packet = java.nio.ByteBuffer.allocate(EnvironmentShadowBindingAbi.PARAMS_BYTES)
+                .order(java.nio.ByteOrder.nativeOrder());
+        int contractSentinel = 0x13579bdf;
+        packet.putInt(EnvironmentShadowBindingAbi.CONTRACT_OFFSET, contractSentinel);
+        for (LightingPreset preset : LightingPreset.values()) {
+            var budget = SunShadowLayout.forPreset(preset);
+            EnvironmentShadowBindingAbi.writeCascadeBlend(packet, budget, 0.75f);
+            for (int cascade = 0; cascade < budget.cascadeCount(); cascade++) {
+                float expected = cascade == budget.cascadeCount() - 1
+                        ? budget.farFadeFraction() : budget.blendFraction();
+                require(close(packet.getFloat(EnvironmentShadowBindingAbi.CASCADE_BLEND_OFFSET
+                                + cascade * Float.BYTES), expected),
+                        "interior overlap or terminal fade was written to the wrong cascade lane");
+            }
+        }
+        require(close(packet.getFloat(EnvironmentShadowBindingAbi.CASCADE_BLEND_UNDERWATER_WEIGHT_OFFSET), 0.75f)
+                        && packet.getInt(EnvironmentShadowBindingAbi.CONTRACT_OFFSET) == contractSentinel,
+                "underwater context weight did not stay in the spare cascadeBlend.w lane");
+        EnvironmentShadowBindingAbi.writeCascadeBlend(packet, SunShadowLayout.forPreset(LightingPreset.BALANCED), 1.5f);
+        require(close(packet.getFloat(EnvironmentShadowBindingAbi.CASCADE_BLEND_UNDERWATER_WEIGHT_OFFSET), 1.0f),
+                "underwater context weight was not clamped to the unit interval");
     }
 
     private static void testSodiumCascadeUniformLifecycle() {
@@ -753,6 +879,77 @@ public final class SunShadowContractTests {
         require(!state.transition(42L), "second layer duplicated the cascade upload");
         require(state.transition(0L), "main terrain did not restore its projection after shadows");
         require(!state.transition(0L), "main CUTOUT duplicated the restored terrain upload");
+    }
+
+    private static void testSprintAndLowSun() {
+        SunShadowLayout.Budget budget = SunShadowLayout.forPreset(LightingPreset.BALANCED);
+        FrameState first = frame(DisplayOutputMode.SDR, 0.0, 96.0, 0.0,
+                0.0f, 0.0f, 10L, Set.of(), 2L, 3L);
+        FrameState next = frame(DisplayOutputMode.SDR, 0.0, 96.0, 0.0,
+                0.0f, 0.0f, 11L, Set.of(), 2L, 3L);
+        SunShadowStabilizer sprint = new SunShadowStabilizer(() -> 80.5);
+        sprint.prepare(first, shadowEnvironment());
+        float radius = 0.0f;
+        for (int i = 0; i <= 105; i++) {
+            Matrix4f projection = new Matrix4f().setPerspective(
+                    (float) Math.toRadians(70.0 + i * 0.1), 16.0f / 9.0f, 0.05f, 1024.0f, true);
+            float x = 1.0f / projection.m00();
+            float y = 1.0f / projection.m11();
+            if (i == 0) radius = sprint.receiverRadiusFactor(x, y);
+            require(sprint.receiverRadiusFactor(x, y) == radius && radius >= Math.sqrt(1 + x * x + y * y),
+                    "sprint rescaled or clipped the receiver sphere");
+        }
+        require(sprint.receiverRadiusFactor(2, 1.125f) > radius
+                        && sprint.receiverRadiusFactor(0.2f, 0.1125f) < radius,
+                "sprint envelope swallowed a wider view or a zoom");
+
+        for (float angle : new float[]{0.1f, 1.3f}) {
+            SunShadowCache cache = new SunShadowCache(budget.totalBytes());
+            cache.complete(cache.prepare(SunShadowFrame.plan(shadowEnvironment(angle), budget, first)));
+            require(!cache.prepare(SunShadowFrame.plan(shadowEnvironment(angle + 0.0002f), budget, next))
+                            .staticRefresh(), "sub-tick sun drift refreshed the terrain");
+            require(cache.prepare(SunShadowFrame.plan(shadowEnvironment(angle + 0.0015f), budget, next))
+                            .staticRefresh() == (angle > 1.0f), "long shadows need a tighter angular budget");
+        }
+    }
+
+    private static void testVoxelPacketTerrainReuse() {
+        var budget = SunShadowLayout.forPreset(LightingPreset.BALANCED);
+        var cache = new SunShadowCache(budget.totalBytes());
+        var environment = shadowEnvironment(0.35f);
+        var frame = SunShadowFrame.plan(environment, budget,
+                frame(DisplayOutputMode.SDR, 30_000_000.0, 96.0, -30_000_000.0,
+                        0.0f, 0.0f, 10L, Set.of(), 2L, 3L));
+        cache.complete(cache.prepare(frame));
+        var near = voxelBatch(1L, 3_750_000, 12, -3_750_000);
+        var far = voxelBatch(2L, 0, 0, 0);
+        require(!cache.invalidateVoxelBatch(withRevision(far, 1L)),
+                "distant batch should not consume a revision");
+        require(cache.invalidateVoxelBatch(withRevision(near, 1L)), "first nearby change was lost");
+        require(cache.invalidateVoxelBatch(withRevision(near, 1L)),
+                "unrendered dirty cascade was reused");
+        cache.complete(cache.prepare(frame));
+        var later = voxelBatch(3L, 3_750_000, 12, -3_750_000);
+        require(!cache.invalidateVoxelBatch(withRevision(later, 1L))
+                        && !cache.prepare(frame).staticRefresh(),
+                "later packet of the same mesh forced a duplicate static redraw");
+        require(cache.invalidateVoxelBatch(withRevision(later, 2L)), "new mesh revision was ignored");
+        cache.complete(cache.prepare(frame));
+        var unknownLevel = new VoxelBrickPatch(99, 0, 0, 0, 0, 0, 0, 1, 1L, 1L,
+                new int[VoxelBrickPatch.OCCUPANCY_WORDS], new byte[512]);
+        require(cache.invalidateVoxelBatch(new VoxelUploadBatch(4L, near.world(), 1L, 4L,
+                        java.util.List.of(unknownLevel), 0, 0L, 0, 0, 0L, 0L, 2L)),
+                "cached terrain provenance masked an unknown L5 level");
+        cache.complete(cache.prepare(frame));
+        require(cache.invalidateVoxelBatch(later), "unversioned upload must fail closed");
+        cache.complete(cache.prepare(frame));
+        cache.invalidate();
+        require(cache.prepare(frame).staticRefresh(), "explicit caster invalidation was lost");
+    }
+
+    private static VoxelUploadBatch withRevision(VoxelUploadBatch batch, long revision) {
+        return new VoxelUploadBatch(batch.batchId(), batch.world(), batch.clipmapGeneration(),
+                batch.frameId(), batch.patches(), 0, 0L, 0, 0, 0L, 0L, revision);
     }
 
     private static void testCachedStaticDynamicSunShadows() {
@@ -897,6 +1094,18 @@ public final class SunShadowContractTests {
                 "camera-only rotation unnecessarily refreshed cached terrain");
         require(!cache.prepare(inside).staticRefresh(),
                 "cached terrain refreshed before its frozen footprint border was exhausted");
+
+        // Starting slightly behind the origin consumes the last fraction of
+        // the border even though the two frozen cameras are at the same point.
+        SunShadowStabilizer phase = new SunShadowStabilizer();
+        Vector3f start = new Vector3f(lightAxisX).mul(-0.8f * frozen.cascadeWorldUnitsPerTexel(0));
+        SunShadowFrame.plan(environment, budget, frame(DisplayOutputMode.SDR,
+                30_000_000.0 + start.x, 96.0 + start.y, -30_000_000.0 + start.z,
+                0.0f, 0.0f, 99L, Set.of(), 2L, 3L), phase);
+        SunShadowFrame shifted = SunShadowFrame.plan(environment, budget, frame(DisplayOutputMode.SDR,
+                30_000_000.0, 96.0, -30_000_000.0, 0.0f, 0.0f, 100L, Set.of(), 2L, 3L), phase);
+        require(!SunShadowFrame.cachedReceiverFootprintContains(shifted, inside),
+                "cache ignored the frozen caster phase at its border");
 
         Vector3f rejectedDelta = new Vector3f(lightAxisX).mul(availableWorldPadding * 1.02f);
         SunShadowFrame outside = SunShadowFrame.plan(

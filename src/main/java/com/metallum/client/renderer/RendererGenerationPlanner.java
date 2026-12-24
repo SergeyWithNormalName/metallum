@@ -371,18 +371,19 @@ public final class RendererGenerationPlanner {
             }
             passes.add(pass("metalfx_spatial", RendererGenerationManifest.Domain.UPSCALE_ONLY));
         }
+        boolean dynamicTemporal = config.featureMask().contains(RendererFeatureMask.DYNAMIC_TEMPORAL);
         if (temporal) {
-            long renderPixels = renderExtent.pixels();
+            long inputPixels = dynamicTemporal ? displayExtent.pixels() : renderExtent.pixels();
             resources.add(resource(
                     "metalfx_temporal_motion_ring",
                     RendererGenerationManifest.Domain.UPSCALE_ONLY,
-                    multiply(renderPixels, 4L * 3L),
+                    multiply(inputPixels, 4L * 3L),
                     false
             ));
             resources.add(resource(
                     "metalfx_temporal_reactive_ring",
                     RendererGenerationManifest.Domain.UPSCALE_ONLY,
-                    multiply(renderPixels, 3L),
+                    multiply(inputPixels, 3L),
                     false
             ));
             resources.add(resource(
@@ -397,7 +398,7 @@ public final class RendererGenerationPlanner {
         if (config.featureMask().contains(RendererFeatureMask.FRAME_INTERPOLATION)) {
             if (!temporal && !spatial) {
                 throw new IllegalStateException(
-                        "Frame Interpolation requires a fixed Temporal or Spatial upstream profile"
+                        "Frame Interpolation requires Temporal or Spatial upscaling"
                 );
             }
             long displayPixels = displayExtent.pixels();
@@ -408,12 +409,19 @@ public final class RendererGenerationPlanner {
                     multiply(displayPixels, 8L * 3L), false));
             resources.add(resource("frame_interpolation_generated_color_ring", domain,
                     multiply(displayPixels, 8L * 3L), false));
-            resources.add(resource("frame_interpolation_depth_ring", domain,
-                    multiply(renderPixels, 4L * 3L), false));
-            resources.add(resource("frame_interpolation_motion_ring", domain,
-                    multiply(renderPixels, 4L * 3L), false));
+            if (!dynamicTemporal) {
+                resources.add(resource("frame_interpolation_depth_ring", domain,
+                        multiply(renderPixels, 4L * 3L), false));
+                resources.add(resource("frame_interpolation_motion_ring", domain,
+                        multiply(renderPixels, 4L * 3L), false));
+            }
             resources.add(resource("frame_interpolation_ui_ring", domain,
                     multiply(displayPixels, 4L * 3L), false));
+            // The ordered overflow slot owns only real world and UI surfaces.
+            // Spatial also resolves the internal-resolution world at presentation.
+            resources.add(resource("frame_interpolation_real_only_slot", domain,
+                    Math.addExact(multiply(displayPixels, 12L),
+                            spatial && renderPixels < displayPixels ? multiply(renderPixels, 8L) : 0L), false));
             passes.add(pass("frame_interpolation_prepare", domain));
             if (spatial) {
                 // Spatial has no FrameInterpolatableScaler. Its depth/motion inputs
@@ -469,6 +477,8 @@ public final class RendererGenerationPlanner {
             resources.add(resource("lighting_upload_ring", domain, budget.uploadRingBytes(), false));
             resources.add(resource("gpu_lights", domain,
                     AdvancedLightingLayout.nativeAllocationBytes(budget.gpuLightBytes()), false));
+            resources.add(resource("gpu_light_world_positions", domain,
+                    AdvancedLightingLayout.nativeAllocationBytes(budget.gpuLightWorldBytes()), false));
             resources.add(resource("cluster_compact_headers", domain,
                     AdvancedLightingLayout.nativeAllocationBytes(budget.clusterHeaderBytes()), false));
             resources.add(resource("cluster_membership_scratch", domain,
@@ -508,7 +518,7 @@ public final class RendererGenerationPlanner {
             VoxelClipmapLayout.Budget voxelBudget = VoxelClipmapLayout.forPreset(
                     switch (config.lightingPreset()) {
                         case PERFORMANCE -> VoxelClipmapLayout.Preset.PERFORMANCE;
-                        case BALANCED -> VoxelClipmapLayout.Preset.BALANCED;
+                        case BALANCED, HIGH -> VoxelClipmapLayout.Preset.BALANCED;
                         case ULTRA -> VoxelClipmapLayout.Preset.ULTRA;
                     }
             );

@@ -26,6 +26,18 @@ public final class GiDynamicSourceInjectionTests {
     }
 
     public static void main(final String[] args) throws Exception {
+        if (args.length == 1 && args[0].equals("--default-static-local-policy")) {
+            check(System.getProperty("metallum.gi.local_emitters_only") == null
+                            && System.getProperty("metallum.gi.dynamic_emitters") == null,
+                    "default source policy must be checked in a fresh JVM without overrides");
+            check(GiEnvironmentSource.localEmittersOnlyRequested()
+                            && !GiDynamicSourceCollector.dynamicEmittersRequested(),
+                    "default GI still admits celestial/sky or held/entity sources");
+            emptyPublicationPreservesPlacedSourceAndStableIdentity();
+            System.out.println("GI static-local default policy passed (CPU only)");
+            return;
+        }
+        emptyPublicationPreservesPlacedSourceAndStableIdentity();
         mergeIsBoundedOrderedAndDeduplicated();
         registryWorldSidecarIsExactAndAllocationFree();
         movingSourceInvalidatesOnlyItsOldNewWorldSpaceUnion();
@@ -34,6 +46,28 @@ public final class GiDynamicSourceInjectionTests {
         levelExtractionReusesCameraIndependentEntityTruthAndFailsClosed();
         frozenLevelExtractionLifecycleIsObservationDriven();
         System.out.println("G6 dynamic-source injection tests passed");
+    }
+
+    private static void emptyPublicationPreservesPlacedSourceAndStableIdentity() {
+        LightWorldToken world = new LightWorldToken(1L, OVERWORLD);
+        GiDynamicSourceCollector collector = new GiDynamicSourceCollector(4, 3L);
+        collector.beginTick(world, 1L);
+        GiDynamicSourceSnapshot empty = collector.finishTick();
+        check(empty.epoch().world().equals(world) && empty.sources().isEmpty(),
+                "disabled dynamic GI must publish a world-matched empty snapshot, not null");
+        for (long tick = 2L; tick <= 12L; tick++) {
+            collector.beginTick(world, tick);
+            check(collector.finishTick() == empty,
+                    "empty held/entity observations rotated immutable GI source identity");
+        }
+        AdvancedLight placed = new AdvancedLight(42L, world.generation(), LightSourceKind.BLOCK,
+                4.0, 4.0, 4.0, 5.0F, 1.0F, 0.5F, 0.25F, 1.0F, 100);
+        AdvancedLight[] packet = new AdvancedLight[GiDirectSourceLayout.MAX_STATIC_SOURCES_PER_BRICK];
+        packet[0] = placed;
+        int count = GiDirectSourceGpuResources.mergeDynamicSourcesForBrick(
+                empty, 0.0, 0.0, 0.0, 16.0, 16.0, 16.0, packet, 1);
+        check(count == 1 && packet[0] == placed,
+                "empty dynamic GI removed the accepted placed emitter from the actual G3 merge");
     }
 
     private static void mergeIsBoundedOrderedAndDeduplicated() {
@@ -253,6 +287,8 @@ public final class GiDynamicSourceInjectionTests {
                         && visibilityDecision > cameraHeldDedupe,
                 "G6 no longer reuses body-space entity truth before frustum/deduplication");
         check(count(source, "giCollector.offer(light);") == 1
+                        && source.contains("if (GiDynamicSourceCollector.dynamicEmittersRequested()"
+                                + "\n                        && giCollector != null && light != null) {")
                         && source.contains(
                         "GiLiveRuntime.reportInvalid(\"dynamic entity source extraction failed\")"),
                 "G6 entity reuse is ambiguous or extraction is not fail-closed");
@@ -294,6 +330,10 @@ public final class GiDynamicSourceInjectionTests {
                         && !source.contains(
                         "GiDynamicSourceCollector.heldAtEntityWorldPosition("),
                 "G6 camera hook still allocates a second held-source model object");
+        check(source.substring(dynamicOffer, cameraHeldDedupe).contains("}\n                if (collector != null")
+                        && extraction.substring(extraction.indexOf("MinecraftLightPolicy.cameraHeldStableIdMatches(")).contains("collector.offer(light);")
+                        && !cameraHeld.contains("dynamicEmittersRequested"),
+                "GI source policy also gated direct entity or camera-held lighting");
     }
 
     private static void frozenLevelExtractionLifecycleIsObservationDriven() throws Exception {

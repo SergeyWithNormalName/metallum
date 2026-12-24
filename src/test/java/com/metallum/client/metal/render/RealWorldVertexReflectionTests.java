@@ -16,8 +16,9 @@ import com.metallum.client.radiance.CompactSectionPayload;
 import com.metallum.client.radiance.Float16Compressor;
 import com.metallum.client.radiance.RadianceAppearanceModel;
 import com.metallum.client.radiance.RadianceRuntimeStorage;
-import com.metallum.client.radiance.SodiumRadianceSectionExtractor;
+import com.metallum.client.radiance.RadianceSectionExtractor;
 import com.metallum.client.renderer.LightingModel;
+import com.metallum.client.renderer.PlanarReflectionLayout;
 import com.mojang.blaze3d.preprocessor.GlslPreprocessor;
 import com.mojang.blaze3d.shaders.ShaderType;
 import com.mojang.blaze3d.vulkan.glsl.GlslCompiler;
@@ -80,12 +81,109 @@ public final class RealWorldVertexReflectionTests {
         testConeTraceFrontToBackMath();
         testCloudReflectionTransformOwnership();
         testCloudReflectionWorldMotion();
+        testCloudCaptureSkyViewAdmission();
+        testGeometryBaseReverseDepth();
+        testGeometryBaseGuardBand();
         testReceiverFresnelCompositionMath();
         testMslGeneratedShaderContractProof();
         testGiG5GeneratedMslContractProof();
         testGiOffGeneratedMslContractProof();
 
         System.out.println("RealWorldVertexReflectionTests passed successfully!");
+    }
+
+    private static void testGeometryBaseReverseDepth() {
+        double waterY = PlanarReflectionRenderer.stillWaterPlaneY(62);
+        require(Math.abs(waterY - 62.8878889) < 1e-6,
+                "the canonical plane must match the emitted still fluid top");
+        double cameraY = waterY + 3.0;
+        Matrix4f projection = new Matrix4f().setPerspective(
+                (float) Math.toRadians(70.0), 1.6f, 160.0f, 0.05f, true
+        ).m20(0.00125f).m21(-0.0009f)
+                .mul(new Matrix4f().rotationZ(0.013f).translate(0.02f, 0.01f, 0.0f));
+        Matrix4f reflected = PlanarReflectionRenderer.computeReflectedModelView(
+                new Matrix4f(), cameraY, waterY);
+        Matrix4f oblique = PlanarReflectionRenderer.computeReverseDepthObliqueProjection(
+                projection, reflected, cameraY, waterY, 1.0f, 1.0f);
+        require(oblique != null, "the visible ocean must admit an oblique mirror projection");
+
+        Vector4f onWater = new Vector4f(0.4f, -3.0f, -10.0f, 1.0f);
+        Vector4f main = projection.transform(new Vector4f(onWater));
+        Vector4f mirrored = oblique.transform(reflected.transform(new Vector4f(onWater)));
+        require(Math.abs(main.x - mirrored.x) < 1e-5f
+                        && Math.abs(main.y - mirrored.y) < 1e-5f
+                        && Math.abs(main.w - mirrored.w) < 1e-5f
+                        && Math.abs(mirrored.z - mirrored.w) < 1e-5f,
+                "a receiver-plane point must keep its main UV and land on z=w");
+
+        Vector4f below = oblique.transform(reflected.transform(new Vector4f(0, -3.5f, -10, 1)));
+        Vector4f near = oblique.transform(reflected.transform(new Vector4f(0, -2.4f, -8, 1)));
+        Vector4f far = oblique.transform(reflected.transform(new Vector4f(0, 4.8f, -24, 1)));
+        require(below.z > below.w && near.z >= 0 && near.z <= near.w
+                        && far.z >= 0 && far.z <= far.w && near.z / near.w > far.z / far.w,
+                "the mirror must clip submerged geometry and retain reverse-depth occlusion");
+
+        Matrix4f lookingUp = PlanarReflectionRenderer.computeReflectedModelView(
+                new Matrix4f().rotationX((float) (-Math.PI / 2)), cameraY, waterY);
+        require(PlanarReflectionRenderer.computeReverseDepthObliqueProjection(
+                projection, lookingUp, cameraY, waterY, 1.0f, 1.0f) == null,
+                "looking away from every receiver-plane ray must not rasterize reflected terrain");
+    }
+
+    private static void testCloudCaptureSkyViewAdmission() {
+        Matrix4f projection = new Matrix4f().setPerspective(
+                (float) Math.toRadians(70.0), 1.6f, 160.0f, 0.05f, true);
+        require(!PlanarReflectionRenderer.fullViewAboveHorizontal(
+                        projection, new Matrix4f(), 0.08f),
+                "a level view must retain the cloud capture because its lower frustum crosses the horizon");
+        Matrix4f steepUpView = new Matrix4f()
+                .rotationZ((float) Math.toRadians(12.0))
+                .rotateX((float) Math.toRadians(-60.0));
+        require(PlanarReflectionRenderer.fullViewAboveHorizontal(projection, steepUpView, 0.08f),
+                "a steep rolled sky view must skip cloud capture only when every frustum corner clears the horizon margin");
+        Matrix4f shallowUpView = new Matrix4f().rotationX((float) Math.toRadians(-20.0));
+        require(!PlanarReflectionRenderer.fullViewAboveHorizontal(projection, shallowUpView, 0.08f),
+                "a shallow upward view must retain cloud capture while the lower frustum can see water");
+    }
+
+    private static void testGeometryBaseGuardBand() {
+        int width = 605;
+        int height = 379;
+        int padX = PlanarReflectionLayout.geometryGuardPixels(width);
+        int padY = PlanarReflectionLayout.geometryGuardPixels(height);
+        float scaleX = (float) width / (width + 2 * padX);
+        float scaleY = (float) height / (height + 2 * padY);
+        require(padX - 0.024 * width >= 3.0 && padY - 0.024 * height >= 3.0,
+                "maximum warp and the rainy filter footprint must fit past every viewport edge");
+
+        double waterY = PlanarReflectionRenderer.stillWaterPlaneY(62);
+        double cameraY = waterY + 3.0;
+        Matrix4f projection = new Matrix4f().setPerspective(
+                (float) Math.toRadians(70.0), 1.6f, 160.0f, 0.05f, true
+        ).m20(0.00125f).m21(-0.0009f)
+                .mul(new Matrix4f().rotationZ(0.013f).translate(0.02f, 0.01f, 0.0f));
+        Matrix4f view = new Matrix4f().rotationX(0.85f);
+        Matrix4f mainClip = new Matrix4f(projection).mul(view);
+        Matrix4f inverseMainClip = new Matrix4f(mainClip).invert();
+        Matrix4f reflectedView = PlanarReflectionRenderer.computeReflectedModelView(view, cameraY, waterY);
+        Matrix4f capture = PlanarReflectionRenderer.computeReverseDepthObliqueProjection(
+                projection, reflectedView, cameraY, waterY, scaleX, scaleY);
+        require(capture != null, "a pitched-down view must render its mirror");
+        Matrix4f mirrorClip = capture.mul(reflectedView);
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                Vector4f far = inverseMainClip.transform(new Vector4f(x, y, 0.0f, 1.0f));
+                far.div(far.w);
+                Vector4f onWater = far.mul(-3.0f / far.y);
+                onWater.w = 1.0f;
+                Vector4f main = mainClip.transform(new Vector4f(onWater));
+                Vector4f mirror = mirrorClip.transform(onWater);
+                require(Math.abs(mirror.x / mirror.w - main.x / main.w * scaleX) < 1e-5f
+                                && Math.abs(mirror.y / mirror.w - main.y / main.w * scaleY) < 1e-5f
+                                && Math.abs(mirror.z / mirror.w - 1.0f) < 1e-5f,
+                        "guard band must map all receiver UVs exactly while clipping at the water plane");
+            }
+        }
     }
 
     private static void testMaterialEnvironmentStageMask() {
@@ -161,10 +259,10 @@ public final class RealWorldVertexReflectionTests {
         long secKeySurface = SectionPos.asLong(0, 4, 0); // Y section 4 (Y 64..79)
         long secKeyCave = SectionPos.asLong(0, 1, 0);    // Y section 1 (Y 16..31)
 
-        CompactSectionPayload snapSurface = SodiumRadianceSectionExtractor.extract(
+        CompactSectionPayload snapSurface = RadianceSectionExtractor.extract(
                 secKeySurface, worldGen, world, world::getBlockState, world::getBrightness
         );
-        CompactSectionPayload snapCave = SodiumRadianceSectionExtractor.extract(
+        CompactSectionPayload snapCave = RadianceSectionExtractor.extract(
                 secKeyCave, worldGen, world, world::getBlockState, world::getBrightness
         );
 
@@ -199,7 +297,7 @@ public final class RealWorldVertexReflectionTests {
 
         MockWorld world = new MockWorld();
         world.setBlock(1, 1, 1, Blocks.GLOWSTONE.defaultBlockState(), 0, 15);
-        CompactSectionPayload payload = SodiumRadianceSectionExtractor.extract(
+        CompactSectionPayload payload = RadianceSectionExtractor.extract(
                 SectionPos.asLong(0, 0, 0), 100L, world, world::getBlockState, world::getBrightness
         );
 
@@ -402,6 +500,53 @@ public final class RealWorldVertexReflectionTests {
                         && PlanarReflectionConfig.captureMode(true, true, true, true)
                         == PlanarReflectionConfig.CaptureMode.CLOUDS_ONLY,
                 "G5 must suppress live FULL_PLANAR terrain without disabling voxel cloud capture");
+        require(PlanarReflectionConfig.cloudCaptureMode(
+                            PlanarReflectionConfig.CaptureMode.DISABLED,
+                            com.metallum.client.lighting.reflection.WaterReflectionMode.SCREEN_SPACE, true)
+                        == PlanarReflectionConfig.CaptureMode.CLOUDS_ONLY
+                        && PlanarReflectionConfig.cloudCaptureMode(
+                            PlanarReflectionConfig.CaptureMode.DISABLED,
+                            com.metallum.client.lighting.reflection.WaterReflectionMode.GEOMETRY, true)
+                        == PlanarReflectionConfig.CaptureMode.CLOUDS_ONLY
+                        && PlanarReflectionConfig.cloudCaptureMode(
+                            PlanarReflectionConfig.CaptureMode.DISABLED,
+                            com.metallum.client.lighting.reflection.WaterReflectionMode.GEOMETRY, false)
+                        == PlanarReflectionConfig.CaptureMode.DISABLED
+                        && PlanarReflectionConfig.cloudCaptureMode(
+                            PlanarReflectionConfig.CaptureMode.GEOMETRY_BASE,
+                            com.metallum.client.lighting.reflection.WaterReflectionMode.GEOMETRY, true)
+                        == PlanarReflectionConfig.CaptureMode.GEOMETRY_BASE
+                        && SunShadowGpuResources.cloudReflectionCaptureStrength(
+                            PlanarReflectionConfig.CaptureMode.CLOUDS_ONLY) > 0.0f
+                        && SunShadowGpuResources.cloudReflectionCaptureStrength(
+                            PlanarReflectionConfig.CaptureMode.FULL_PLANAR) == 0.0f
+                        && SunShadowGpuResources.cloudReflectionCaptureStrength(
+                            PlanarReflectionConfig.CaptureMode.GEOMETRY_BASE) == 0.0f,
+                "SSR and Geometry must request only the transparent cloud capture while preserving selected base captures");
+        require(PlanarReflectionConfig.cloudCaptureMode(
+                        PlanarReflectionConfig.CaptureMode.FULL_PLANAR,
+                        com.metallum.client.lighting.reflection.WaterReflectionMode.HYBRID, true)
+                        == PlanarReflectionConfig.CaptureMode.DISABLED
+                && PlanarReflectionConfig.cloudCaptureMode(
+                        PlanarReflectionConfig.CaptureMode.DISABLED,
+                        com.metallum.client.lighting.reflection.WaterReflectionMode.HYBRID, true)
+                        == PlanarReflectionConfig.CaptureMode.DISABLED,
+                "Hybrid must keep legacy planar and cloud captures inactive");
+        var geometryBase = PlanarReflectionConfig.CaptureMode.GEOMETRY_BASE;
+        require(PlanarReflectionConfig.captureMode(false, false, true, false, true) == geometryBase
+                        && PlanarReflectionConfig.captureMode(false, true, true, false, true)
+                        == PlanarReflectionConfig.CaptureMode.CLOUDS_ONLY
+                        && PlanarReflectionConfig.captureMode(false, false, true, true, true, false)
+                        == PlanarReflectionConfig.CaptureMode.DISABLED
+                        && PlanarReflectionConfig.captureMode(false, false, true, true, true, true)
+                        == geometryBase
+                        && PlanarReflectionConfig.captureMode(true, false, true, true, false, true)
+                        == PlanarReflectionConfig.CaptureMode.DISABLED
+                        && PlanarReflectionRenderer.rendersReflectedWorld(geometryBase)
+                        && !PlanarReflectionRenderer.rendersReflectedClouds(geometryBase, true)
+                        && PlanarReflectionRenderer.targetClearAlpha(geometryBase) == 0.0f
+                        && !PlanarReflectionRenderer.mayReuseCachedCapture(geometryBase, true, 0, 4),
+                "Geometry water must always render current-frame mirrored terrain over transparent sky");
         require(!PlanarReflectionRenderer.rendersReflectedClouds(
                         PlanarReflectionConfig.CaptureMode.FULL_PLANAR, false)
                         && PlanarReflectionRenderer.rendersReflectedClouds(
@@ -606,7 +751,8 @@ public final class RealWorldVertexReflectionTests {
         require(!onMslFragment.contains("texture3d<"), "Fragment must have ZERO texture3d parameters");
         require(!onMslFragment.contains("sampler3D"), "Fragment must have ZERO sampler3D");
         require(!onMslFragment.contains("metallumReflectionRadiance"), "Fragment must have ZERO radiance texture reads");
-        require(onMslFragment.contains("texture2d<float> metallumPlanarReflection [[texture(11)]]")
+        require(onMslFragment.contains("texture2d<float> metallumCloudReflectionCaptureV1 [[texture(23)]]")
+                        && !onMslFragment.contains("[[sampler(23)]]")
                         && onMslFragment.contains("texture2d<float> metallumCloudShadow [[texture(12)]]")
                         && onMslFragment.contains("cloudColorAndReflectionStrength")
                         && onMslFragment.contains("skyReflectionColorAndHorizonStrength"),
@@ -639,8 +785,8 @@ public final class RealWorldVertexReflectionTests {
                 "vec3 metallumEvaluateMaterialEnvironmentWithCoarseReflectionV1(",
                 cloudHelperStart);
         String cloudHelper = onGlslFragment.substring(cloudHelperStart, cloudHelperEnd);
-        require(countOccurrences(cloudHelper, "texture(") == 1
-                        && cloudHelper.contains("metallumPlanarReflection")
+        require(countOccurrences(cloudHelper, "texelFetch(metallumCloudReflectionCaptureV1") == 4
+                        && !cloudHelper.contains("metallumPlanarReflection")
                         && cloudHelper.contains("vec4 metallumWaterCloudReflectionV9(")
                         && cloudHelper.contains("vec3 viewPosition")
                         && cloudHelper.contains("worldWaterPosition")
@@ -651,7 +797,8 @@ public final class RealWorldVertexReflectionTests {
                         && cloudHelper.contains("metallumLighting.projection")
                         && cloudHelper.contains("capturedCloud.a")
                         && cloudHelper.contains("capturedCloud.rgb / capturedCloud.a")
-                        && cloudHelper.contains("capturedCloudValidity")
+                        && cloudHelper.contains("lessThanEqual(captureExtent, ivec2(1))")
+                        && !cloudHelper.contains("capturedCloudEnergy")
                         && !cloudHelper.contains("gl_FragCoord")
                         && !cloudHelper.contains("waveScreenOffset")
                         && !cloudHelper.contains("inverseRasterProjection")
@@ -668,9 +815,10 @@ public final class RealWorldVertexReflectionTests {
                 "the exact sky and matching clouds must compose into one water environment lobe");
         int cloudComposite = voxelEnvironmentHelper.indexOf(
                 "metallumWaterCloudReflectionV9(");
-        int coarseWeight = voxelEnvironmentHelper.indexOf(
-                "float coarseWeight =", cloudComposite);
-        require(cloudComposite >= 0 && coarseWeight > cloudComposite,
+        int coarseComposition = voxelEnvironmentHelper.indexOf(
+                "max(coarseReflection.rgb, vec3(0.0))",
+                cloudComposite);
+        require(cloudComposite >= 0 && coarseComposition > cloudComposite,
                 "clouds must composite into sky before coarse world geometry replaces that lobe");
         require(onGlslFragment.contains("color.rgb = metallumReflectionDiagnostic"),
                 "contribution-only mode must isolate confidence- and wave-modulated voxel radiance");
@@ -692,9 +840,9 @@ public final class RealWorldVertexReflectionTests {
                 "rough environment Fresnel must not become a perfect grazing mirror");
         require(onGlslFragment.contains("metallumEvaluateMaterialEnvironmentWithCoarseReflectionV1")
                         && onGlslFragment.contains("reflectedEnvironment = mix(")
-                        && onGlslFragment.contains(
-                        "environmentVisibility = mix(environmentVisibility, 1.0, coarseWeight)"),
-                "coarse world radiance must replace analytic environment and retain covered local hits");
+                        && onGlslFragment.contains("reflectedEnvironment * environmentVisibility,")
+                        && onGlslFragment.contains("max(coarseReflection.rgb, vec3(0.0)),"),
+                "coarse world radiance must retain local hits and blend with visibility-gated sky");
         require(onGlslFragment.contains("metallumCoarseReflectionWeightV1")
                         && onGlslFragment.contains(
                         "materialKind == METALLUM_SURFACE_WATER_V1 ? 1.20 : 1.0")
@@ -719,9 +867,9 @@ public final class RealWorldVertexReflectionTests {
                 "water body energy must follow actual coarse-reflection confidence and style strength");
         int coarseMix = onGlslFragment.indexOf("reflectedEnvironment = mix(");
         int sunGgx = onGlslFragment.indexOf("result += metallumEvaluateGgxV1(", coarseMix);
-        int localGgx = onGlslFragment.indexOf("metallumEvaluateClusteredMaterialSpecularV1(");
-        require(coarseMix >= 0 && sunGgx > coarseMix && localGgx > coarseMix,
-                "sun and local-light GGX must remain separate after coarse environment replacement");
+        int localArea = onGlslFragment.indexOf("metallumEvaluateClusteredMaterialSpecularV1(");
+        require(coarseMix >= 0 && sunGgx > coarseMix && localArea > coarseMix,
+                "sun and local area highlights must remain separate after coarse environment replacement");
         require(!onGlslFragment.contains("0.08 + 0.92 * metallumReflectionFresnel"),
                 "coarse world radiance must not return to the diffuse-environment artistic floor");
         require(onGlslFragment.contains("color.a = clamp(1.0 - (1.0 - color.a)"),

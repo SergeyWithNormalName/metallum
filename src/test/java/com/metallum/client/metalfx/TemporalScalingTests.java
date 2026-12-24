@@ -15,6 +15,7 @@ public final class TemporalScalingTests {
         testFrameInterpolationSessionOverridePrecedence();
         testEffectiveSelection();
         testDynamicNativeTemporalTransitionContract();
+        testResolutionPreferences();
         System.out.println("Native Apple MetalFX Temporal preset validation passed");
     }
 
@@ -153,20 +154,90 @@ public final class TemporalScalingTests {
     }
 
     private static void testDynamicNativeTemporalTransitionContract() {
-        require(MetalFxTemporalScaling.DYNAMIC_NATIVE_SCALE == 1.00f
-                        && MetalFxTemporalScaling.DYNAMIC_TEMPORAL_SCALE == 0.50f,
-                "Dynamic Temporal switches only between Native 100% and Temporal 50%");
-        require(MetalFxTemporalScaling.NATIVE_TO_TEMPORAL_GPU_MS == 16.50f
-                        && MetalFxTemporalScaling.TEMPORAL_TO_NATIVE_GPU_MS == 14.00f,
-                "Temporal is admitted below 60 FPS and released with 14ms headroom");
-        require(MetalFxTemporalScaling.nextConsecutiveFrameCount(44, true)
-                        == MetalFxTemporalScaling.NATIVE_TO_TEMPORAL_FRAMES,
-                "45 consecutive native samples >16.5ms enter Temporal");
-        require(MetalFxTemporalScaling.nextConsecutiveFrameCount(44, false) == 0,
-                "a native sample at or below 16.5ms resets Temporal admission");
-        require(MetalFxTemporalScaling.nextConsecutiveFrameCount(59, true)
-                        == MetalFxTemporalScaling.TEMPORAL_TO_NATIVE_FRAMES,
-                "60 consecutive Temporal samples <14.0ms return to Native");
+        require(MetalFxTemporalScaling.DYNAMIC_TEMPORAL_SCALE == 0.50f
+                        && MetalFxTemporalScaling.DYNAMIC_TEMPORAL_MAX_SCALE == 0.75f,
+                "Dynamic Temporal uses a 50–75% range");
+        require(MetalFxTemporalScaling.dynamicMinimumScale(1.0f) == 0.75f
+                        && MetalFxTemporalScaling.dynamicMinimumScale(0.4f) == 0.50f
+                        && MetalFxTemporalScaling.dynamicMinimumScale(0.6f) == 0.6f,
+                "Temporal minimum stays within the supported dynamic range");
+    }
+
+    private static void testResolutionPreferences() {
+        Properties properties = new Properties();
+        require(MetalFxRenderSettings.from(properties).outputResolution()
+                        == MetalFxRenderSettings.OutputResolution.NATIVE,
+                "Old profiles must default to native output");
+        properties.setProperty("outputResolution", "full_hd");
+        properties.setProperty("minimumScale", "p50");
+        MetalFxRenderSettings settings = MetalFxRenderSettings.from(properties);
+        double scale = settings.outputResolution().scale(3840, 2160);
+        int width = MetalFxRenderSettings.OutputResolution.scaledDimension(3840, scale);
+        int height = MetalFxRenderSettings.OutputResolution.scaledDimension(2160, scale);
+        require(width == 1920 && height == 1080, "Full HD output on a 4K 16:9 surface");
+        float floor = settings.minimumScale().resolve(0.5f, 0.5f);
+        require(MetalFxRenderSettings.OutputResolution.scaledDimension(width, floor) == 960
+                        && MetalFxRenderSettings.OutputResolution.scaledDimension(height, floor) == 540,
+                "The DRS floor is relative to the selected output, not the framebuffer");
+        require(settings.outputResolution().scale(1280, 720) == 1.0,
+                "A target above the current framebuffer must leave it at native size");
+        scale = settings.outputResolution().scale(2560, 1600);
+        require(MetalFxRenderSettings.OutputResolution.scaledDimension(2560, scale) == 1728
+                        && MetalFxRenderSettings.OutputResolution.scaledDimension(1600, scale) == 1080,
+                "Height-based caps must preserve a 16:10 framebuffer aspect ratio");
+        for (int[] viewport : new int[][]{{3024, 1964}, {3440, 1440}, {1728, 1117}, {1920, 1200}}) {
+            for (MetalFxRenderSettings.OutputResolution resolution :
+                    MetalFxRenderSettings.OutputResolution.choicesFor(viewport[0], viewport[1])) {
+                double choiceScale = resolution.scale(viewport[0], viewport[1]);
+                int targetWidth = MetalFxRenderSettings.OutputResolution.scaledDimension(viewport[0], choiceScale);
+                int targetHeight = MetalFxRenderSettings.OutputResolution.scaledDimension(viewport[1], choiceScale);
+                require(Math.abs((long) targetWidth * viewport[1] - (long) targetHeight * viewport[0])
+                                <= Math.max(viewport[0], viewport[1]),
+                        "Resolution choices must retain the active viewport aspect ratio");
+                require(resolution == MetalFxRenderSettings.OutputResolution.NATIVE
+                                || targetHeight < viewport[1],
+                        "Non-native choices equal to the viewport must be omitted");
+            }
+        }
+        require(MetalFxRenderSettings.OutputResolution.choicesFor(1280, 720).size() == 1,
+                "Small windowed viewports should expose only Native when all caps exceed the viewport");
+        require(MetalFxRenderSettings.OutputResolution.FULL_HD.label(3440, 1440).equals("2580 × 1080"),
+                "Option labels must derive width from the active ultrawide display ratio");
+        require(MetalFxRenderSettings.OutputResolution.choicesFor(2560, 1600).stream()
+                        .anyMatch(resolution -> resolution.label(2560, 1600).equals("1920 × 1200")),
+                "The resolution catalog must offer 1920 × 1200 for 16:10 framebuffers");
+        require(MetalFxRenderSettings.MinimumScale.P40.resolve(0.5f, 0.5f) == 0.5f
+                        && MetalFxRenderSettings.MinimumScale.P40.resolve(0.5f, 0.4f) == 0.4f
+                        && MetalFxRenderSettings.MinimumScale.P70.resolve(0.5f, 0.5f) == 0.7f,
+                "The user floor must respect the scaler's supported minimum");
+        for (MetalFxRenderSettings.OutputResolution resolution : MetalFxRenderSettings.OutputResolution.values()) {
+            properties.setProperty("outputResolution", resolution.name());
+            require(MetalFxRenderSettings.from(properties).outputResolution() == resolution,
+                    "Each saved output resolution must survive settings loading");
+        }
+        for (MetalFxRenderSettings.MinimumScale choice : MetalFxRenderSettings.MinimumScale.values()) {
+            require(MetalFxRenderSettings.MinimumScale.fromSliderValue(choice.sliderValue()) == choice,
+                    "Slider must preserve each existing saved minimum scale");
+        }
+        for (SpatialFrameInterpolationTarget target : SpatialFrameInterpolationTarget.values()) {
+            properties.setProperty("targetFrameRate", target.name());
+            require(MetalFxRenderSettings.from(properties).targetFps() == target.framesPerSecond(),
+                    "Legacy target frame rates must survive settings loading");
+        }
+        for (String legacyTarget : new String[]{"hz_80", "80", " hz_90 ", "90"}) {
+            properties.setProperty("targetFrameRate", legacyTarget);
+            require(MetalFxRenderSettings.from(properties).targetFps() == 60,
+                    "A legacy 80 or 90 FPS choice must migrate to 60 FPS");
+        }
+        require(!MetalFxRenderSettings.from(properties).fpsLimitEnabled(),
+                "Old settings must leave the MetalFX FPS limit disabled");
+        properties.setProperty("fpsLimitEnabled", "true");
+        for (int fps : new int[]{1, 47, 80, 90, 165, 360}) {
+            properties.setProperty("targetFps", Integer.toString(fps));
+            MetalFxRenderSettings capped = MetalFxRenderSettings.from(properties);
+            require(capped.fpsLimitEnabled() && capped.targetFps() == fps,
+                    "The saved FPS limit and exact slider value must survive settings loading");
+        }
     }
 
     private static void require(final boolean condition, final String message) {

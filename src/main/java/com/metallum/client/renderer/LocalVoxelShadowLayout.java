@@ -29,6 +29,12 @@ public final class LocalVoxelShadowLayout {
             PROXY_MASKS_OFFSET_BYTES,
             Math.multiplyExact(MAX_SHADOW_DESCRIPTORS, PROXY_MASK_STRIDE_BYTES)
     );
+    public static final int HALF_DIFFUSE_PROXY_BYTES = 256;
+    public static final int HALF_DIFFUSE_PROXY_WORDS = HALF_DIFFUSE_PROXY_BYTES / Integer.BYTES;
+    public static final int HALF_DIFFUSE_PROXY_MAGIC = 0x48444632;
+    public static final int HALF_DIFFUSE_PROXY_MAX_LIGHTS = 16;
+    public static final int HALF_DIFFUSE_PROXY_HEADER_WORDS = 5;
+    public static final int PROXY_SLOT_BYTES = Math.addExact(PROXY_PACKET_BYTES, HALF_DIFFUSE_PROXY_BYTES);
     public static final int CACHE_FACE_EDGE = 64;
     public static final int CACHE_FACE_COUNT = 6;
     public static final int CACHE_LAYER_COUNT = 4;
@@ -61,7 +67,7 @@ public final class LocalVoxelShadowLayout {
                 throw new IllegalArgumentException("L6 dynamic-shadow preset differs from its owner");
             }
             if (paramsRingBytes != (long) PARAMS_BYTES * PARAMS_RING_SLOTS
-                    || proxyRingBytes != (long) PROXY_PACKET_BYTES * PARAMS_RING_SLOTS
+                    || proxyRingBytes != (long) PROXY_SLOT_BYTES * PARAMS_RING_SLOTS
                     || shadowReferenceRingBytes
                     != LocalVoxelShadowAtlasLayout.descriptorRingBytes()
                     || visibilityCacheBytes
@@ -132,7 +138,7 @@ public final class LocalVoxelShadowLayout {
         Objects.requireNonNull(preset, "preset");
         return switch (preset) {
             case PERFORMANCE -> budget(preset, 1, 32, 8, 1, 16, 32);
-            case BALANCED -> budget(preset, 2, 96, 16, 2, 32, 96);
+            case BALANCED, HIGH -> budget(preset, 2, 96, 16, 2, 32, 96);
             case ULTRA -> budget(preset, 2, 96, 24, 4, 32, 96);
         };
     }
@@ -167,12 +173,12 @@ public final class LocalVoxelShadowLayout {
                 maxSteps,
                 maxEntityProxies,
                 (long) PARAMS_BYTES * PARAMS_RING_SLOTS,
-                (long) PROXY_PACKET_BYTES * PARAMS_RING_SLOTS,
+                (long) PROXY_SLOT_BYTES * PARAMS_RING_SLOTS,
                 LocalVoxelShadowAtlasLayout.descriptorRingBytes(),
                 LocalVoxelShadowAtlasLayout.forPreset(preset).atlasBytes(),
                 dynamicShadows,
                 (long) PARAMS_BYTES * PARAMS_RING_SLOTS
-                        + (long) PROXY_PACKET_BYTES * PARAMS_RING_SLOTS
+                        + (long) PROXY_SLOT_BYTES * PARAMS_RING_SLOTS
                         + LocalVoxelShadowAtlasLayout.descriptorRingBytes()
                         + LocalVoxelShadowAtlasLayout.forPreset(preset).atlasBytes()
                         + dynamicAtlasBytes

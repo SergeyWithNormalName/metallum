@@ -18,7 +18,7 @@ import json
 import os
 from pathlib import Path
 
-ROOT = Path("/Users/sergejgenerozov/Documents/Эксперимент с модом/metallum")
+ROOT = Path(__file__).resolve().parents[1]
 
 def hg_phase(cos_theta, g=0.65):
     denom = 1.0 + g*g - 2.0*g*cos_theta

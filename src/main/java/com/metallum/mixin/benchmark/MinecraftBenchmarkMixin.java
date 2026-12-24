@@ -1,6 +1,9 @@
 package com.metallum.mixin.benchmark;
 
 import com.metallum.client.benchmark.MetalFxBenchmarkController;
+import com.metallum.client.metal.render.MetalDevice;
+import com.metallum.client.metal.render.SourcePresentationDisposition;
+import com.metallum.client.metal.render.FrameInterpolationCommitBoundary;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import org.spongepowered.asm.mixin.Mixin;
@@ -36,6 +39,14 @@ abstract class MinecraftBenchmarkMixin {
             )
     )
     private void metallum$countBenchmarkFrame(final boolean renderLevel, final CallbackInfo ci) {
-        this.metallum$benchmark.onPresentedFrame((Minecraft) (Object) this);
+        MetalDevice device = MetalDevice.getInstance();
+        SourcePresentationDisposition disposition = device == null
+                ? SourcePresentationDisposition.NOT_ATTEMPTED
+                : device.consumeSourcePresentationDisposition();
+        FrameInterpolationCommitBoundary.Status preparationStatus = device == null
+                ? FrameInterpolationCommitBoundary.Status.BYPASS_DISABLED
+                : device.consumeSourceInterpolationPreparationStatus();
+        this.metallum$benchmark.onPresentedFrame((Minecraft) (Object) this,
+                disposition, preparationStatus);
     }
 }

@@ -6,10 +6,10 @@ import com.metallum.client.gi.receiver.GiReceiverCompatibility;
 import com.metallum.client.gi.receiver.CompactPositionCarrierSafety;
 import com.metallum.client.hdr.HdrEmissionVertex;
 import com.metallum.client.hdr.SodiumHdrShaderPatcher;
-import com.metallum.client.hdr.SodiumHdrSemantic;
+import com.metallum.client.compat.sodium.SodiumHdrSemantic;
 import com.metallum.client.lighting.reflection.VertexReflectionExperiment;
 import com.metallum.client.lighting.reflection.VoxelReflectionFace;
-import com.metallum.client.sodium.SodiumRainExposureSnapshot;
+import com.metallum.client.compat.sodium.SodiumRainExposureSnapshot;
 import net.caffeinemc.mods.sodium.api.memory.MemoryIntrinsics;
 import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
 import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.impl.CompactChunkVertex;
@@ -26,13 +26,16 @@ public final class SurfaceMaterialPolicyTests {
     public static void main(final String[] args) {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        com.metallum.client.metal.render.HeatHazeTests.checkMaterials();
         testVanillaDefaults();
         testCompactSemanticCoexistence();
+        testIceMaterials();
         testGiSharedVoxelReflectionPolicy();
         testReflectionFaceCarrier();
         testWaterSurfaceDoesNotBecomeACausticReceiver();
         testFresnelAndGgx();
         testRainExposureSnapshot();
+        testWeatherIndependentRainCarrier();
         testWetnessAndAbsorption();
         testComprehensiveBlockClassifications();
         testWetSurfaceRoughnessBounds();
@@ -52,6 +55,9 @@ public final class SurfaceMaterialPolicyTests {
         require(SurfaceMaterialPolicy.forBlock(Blocks.IRON_BLOCK.defaultBlockState())
                         == SurfaceMaterialPolicy.METAL,
                 "iron block did not resolve the metal material");
+        require(SurfaceMaterialPolicy.forBlock(Blocks.REDSTONE_BLOCK.defaultBlockState())
+                        == SurfaceMaterialPolicy.STONE,
+                "solid redstone must keep mineral optics even when its sound is metallic");
         require(SurfaceMaterialPolicy.forBlock(Blocks.COPPER_BLOCK.weathering().unaffected().defaultBlockState())
                         == SurfaceMaterialPolicy.METAL,
                 "copper block did not resolve the metal material");
@@ -70,6 +76,19 @@ public final class SurfaceMaterialPolicyTests {
         require(SurfaceMaterialPolicy.forBlock(Blocks.GLASS.defaultBlockState())
                         == SurfaceMaterialPolicy.GLASS,
                 "glass block did not resolve the transmissive CPU policy");
+        require(SodiumHdrSemantic.terrainGlassKind(Blocks.GLASS.defaultBlockState())
+                        == SodiumHdrSemantic.GLASS_KIND_CLEAR
+                        && SodiumHdrSemantic.terrainGlassKind(Blocks.GLASS_PANE.defaultBlockState())
+                        == SodiumHdrSemantic.GLASS_KIND_CLEAR
+                        && SodiumHdrSemantic.terrainGlassKind(
+                        Blocks.STAINED_GLASS.red().defaultBlockState())
+                        == SodiumHdrSemantic.GLASS_KIND_STAINED
+                        && SodiumHdrSemantic.terrainGlassKind(
+                        Blocks.STAINED_GLASS_PANE.blue().defaultBlockState())
+                        == SodiumHdrSemantic.GLASS_KIND_STAINED
+                        && SodiumHdrSemantic.terrainGlassKind(Blocks.TINTED_GLASS.defaultBlockState())
+                        == SodiumHdrSemantic.GLASS_KIND_TINTED,
+                "vanilla glass block/pane categories did not map to compact optical tags");
         require(close(SurfaceMaterialPolicy.WATER.transmission(), 0.30f)
                         && close(SurfaceMaterialPolicy.GLASS.transmission(), 0.92f)
                         && SurfaceMaterialPolicy.WATER.transmission()
@@ -153,6 +172,47 @@ public final class SurfaceMaterialPolicyTests {
                 5, SodiumHdrShaderPatcher.encodeVertexSemantic(15, true));
         require(exactEmission == 253 && ((exactEmission >> 3) & 15) == 15,
                 "L8 compact material policy changed exact HDR emission");
+
+        for (int glassKind = SodiumHdrSemantic.GLASS_KIND_CLEAR;
+             glassKind <= SodiumHdrSemantic.GLASS_KIND_TINTED; glassKind++) {
+            ChunkVertexEncoder.Vertex[] vertices = testQuad(0xff6a92c4, 0x00f000a0);
+            SodiumHdrSemantic.tagQuad(vertices, 0, false, SodiumHdrSemantic.SURFACE_CLASS_GLASS,
+                    false, 0, 0, 0, glassKind);
+            int packed = SodiumHdrSemantic.packMaterialBits(0, vertices);
+            int expected = switch (glassKind) {
+                case SodiumHdrSemantic.GLASS_KIND_CLEAR -> 0x86;
+                case SodiumHdrSemantic.GLASS_KIND_STAINED -> 0xc6;
+                case SodiumHdrSemantic.GLASS_KIND_TINTED -> 0xe6;
+                default -> throw new AssertionError("Unexpected glass kind " + glassKind);
+            };
+            require(packed == expected
+                            && SodiumHdrSemantic.glassKindFromPackedMaterial(packed) == glassKind
+                            && ((packed >>> 7) & 1) == 1,
+                    "glass subtype collided with the base/HDR material bits: " + glassKind);
+            for (ChunkVertexEncoder.Vertex vertex : vertices) {
+                require(vertex.color == 0xff6a92c4,
+                        "glass metadata modified authored texture tint/color");
+            }
+        }
+    }
+
+    private static void testIceMaterials() {
+        var ice = SurfaceMaterialPolicy.forTerrain(Blocks.ICE.defaultBlockState(), true);
+        var packedIce = SurfaceMaterialPolicy.forTerrain(Blocks.PACKED_ICE.defaultBlockState(), false);
+        require(ice.kind() == SurfaceMaterialPolicy.Kind.ICE
+                        && packedIce.kind() == SurfaceMaterialPolicy.Kind.PACKED_ICE
+                        && ice.roughness() < packedIce.roughness(),
+                "ordinary and packed ice lost their distinct optical profiles");
+        for (var material : new SurfaceMaterialPolicy.Descriptor[]{ice, packedIce}) {
+            int surfaceClass = SodiumHdrSemantic.terrainSurfaceClass(material.kind(), false, false);
+            var vertices = testQuad(0xff6a92c4, 0x00f000a0);
+            SodiumHdrSemantic.tagQuad(vertices, 0, false, surfaceClass);
+            int packed = SodiumHdrSemantic.packMaterialBits(0, vertices);
+            int expected = material == ice ? 0x8e : 0x96;
+            require(packed == expected
+                            && SodiumHdrSemantic.glassKindFromPackedMaterial(packed) == SodiumHdrSemantic.GLASS_KIND_NONE,
+                    "ice carrier collided with glass or was lost on a dry side face");
+        }
     }
 
     private static void testGiSharedVoxelReflectionPolicy() {
@@ -518,6 +578,58 @@ public final class SurfaceMaterialPolicyTests {
                         && !snapshot.canRainReach(31, 100, -13)
                         && !snapshot.canRainReach(34, 100, 0),
                 "rain exposure snapshot accepts a dry-biome, sheltered, or foreign column");
+    }
+
+
+    private static void testWeatherIndependentRainCarrier() {
+        // A clear-time mesh in a rainy biome retains the exposed semantic even at zero rain.
+        // Weather changes only its live shader wetness, not this immutable column classification.
+        int[] heights = new int[SodiumRainExposureSnapshot.AREA];
+        boolean[] rainBiome = new boolean[SodiumRainExposureSnapshot.AREA];
+        heights[0] = 251; rainBiome[0] = true;
+        heights[1] = 251; // snow column: no rain
+        heights[2] = 251; // desert column: no rain
+        SodiumRainExposureSnapshot clearBuilt = new SodiumRainExposureSnapshot(128, 112, heights, rainBiome);
+        boolean exposed = clearBuilt.canRainReach(128, 251, 112);
+        int carrier = SodiumHdrSemantic.terrainSurfaceClass(SurfaceMaterialPolicy.Kind.STONE, true, exposed);
+        require(carrier == SodiumHdrSemantic.SURFACE_CLASS_STONE,
+                "clear-built rain-biome top face lost its weather-independent stone carrier");
+        float clearFilm = SurfaceMaterialPolicy.rainWetnessTarget(0.0f);
+        float rainyFilm = SurfaceMaterialPolicy.rainWetnessTarget(1.0f);
+        require(clearFilm == 0.0f && rainyFilm > 0.0f
+                        && clearBuilt.canRainReach(128, 251, 112)
+                        && carrier == SodiumHdrSemantic.terrainSurfaceClass(
+                                SurfaceMaterialPolicy.Kind.STONE, true, exposed),
+                "weather transition required replacing the rain eligibility snapshot");
+        require(!clearBuilt.canRainReach(129, 251, 112)
+                        && !clearBuilt.canRainReach(130, 251, 112)
+                        && !clearBuilt.canRainReach(128, 250, 112)
+                        && SodiumHdrSemantic.terrainSurfaceClass(
+                                SurfaceMaterialPolicy.Kind.STONE, false, false)
+                                == SodiumHdrSemantic.SURFACE_CLASS_NONE,
+                "snow/desert/sheltered/downward face gained the wet terrain carrier");
+        require(SurfaceMaterialPolicy.rainExposure(0.0f) == 0.0f
+                        && SurfaceMaterialPolicy.rainExposure(0.55f) == 0.0f,
+                "vertical/low-upward normal gained live rain-film exposure");
+        // Bind the independent transition oracle to the actual capture route, not a test-only helper.
+        // A call to Level.precipitationAt is specifically forbidden: its MC26.2 implementation
+        // gates on isRaining before asking the biome (recorded in rain-carrier-review proof).
+        try {
+            String capture = java.nio.file.Files.readString(java.nio.file.Path.of(
+                    "src/main/java/com/metallum/client/compat/sodium/mixin/LevelSliceRainExposureMixin.java"));
+            String renderer = java.nio.file.Files.readString(java.nio.file.Path.of(
+                    "src/main/java/com/metallum/client/compat/sodium/mixin/BlockRendererHdrMixin.java"));
+            require(renderer.contains("boolean rainExposed = upwardFace && this.metallum$blockRainExposed;")
+                            && renderer.contains("canRainReach(pos.getX(), pos.getY() + 1, pos.getZ())"),
+                    "block carrier lost upward-face or surface-height guard");
+            require(capture.contains("level.getBiome(precipitationPosition).value()")
+                            && capture.contains(".getPrecipitationAt(precipitationPosition, level.getSeaLevel())")
+                            && !capture.contains("level.precipitationAt(")
+                            && capture.contains("Heightmap.Types.MOTION_BLOCKING"),
+                    "mesh-time rain eligibility depends on current weather or lost shelter height");
+        } catch (java.io.IOException error) {
+            throw new AssertionError("cannot inspect the production rain eligibility capture", error);
+        }
     }
 
     private static void testComprehensiveBlockClassifications() {

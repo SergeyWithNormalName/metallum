@@ -24,7 +24,7 @@ public final class GiTransportCpuTests {
         interactiveDebugEnvironmentIsFrozenPerDimension();
         sourceStampIsDeterministicSensitiveAndNonZero();
         epochRequiresExactSemanticAndDirectSourceIdentity();
-        oneBounceEnergyIsBoundedAndChannelPreserving();
+        surfacePatchNumericalOracles();
         frozenMatchRejectsAnyChangedInput();
         submittedCompletionStateIsExplicit();
         coordinatorIsRenderThreadConfined();
@@ -47,9 +47,13 @@ public final class GiTransportCpuTests {
         require(GiTransportLayout.ITERATION_COUNT == 1
                         && GiTransportLayout.MAXIMUM_DISTANCE == 8
                         && GiTransportLayout.SIGNED_DIRECTION_COUNT == 26
-                        && GiTransportLayout.STENCIL_OFFSET_COUNT == 208
-                        && GiTransportLayout.PRIVATE_RESOURCE_COUNT == 5
-                        && GiTransportLayout.COMPUTE_PASS_COUNT == 2,
+                        && GiTransportLayout.STENCIL_OFFSET_COUNT == 400
+                        && GiTransportLayout.NEAR_OFFSET_COUNT == 256
+                        && GiTransportLayout.FAR_OFFSET_COUNT == 144
+                        && GiTransportLayout.CONFIDENCE_OFFSET_COUNT == 208
+                        && GiTransportLayout.SH_DIRECTIONAL_RADIUS == 2.0F
+                        && GiTransportLayout.PRIVATE_RESOURCE_COUNT == 4
+                        && GiTransportLayout.COMPUTE_PASS_COUNT == 1,
                 "G4 one-Jacobi bounded-work contract changed");
         require(Math.abs(GiTransportLayout.computedFormWeightNormalization()
                         - GiTransportLayout.FORM_WEIGHT_NORMALIZATION) < 1.0e-12,
@@ -188,108 +192,156 @@ public final class GiTransportCpuTests {
                 "G4 admitted mismatched semantic/direct content epochs");
     }
 
-    private static void oneBounceEnergyIsBoundedAndChannelPreserving() {
-        double directRed = 8.0;
-        double rhoRed = 0.75;
-        double outgoingRed = rhoRed / Math.PI * directRed;
-        double[] representativeFaces = {1.0, 0.25, 0.75, 0.5, 0.125, 0.875};
-        double nearestDirectionFormSum = formFactorSum(representativeFaces);
-        require(Math.abs(nearestDirectionFormSum - Math.PI * 0.5) < 1.0e-12,
-                "G4 projected-solid-angle quadrature is not a half-cosine L1 distribution");
-
-        // A source can have many receiver candidates along one signed ray, but the nearest
-        // CONTENT cell is an intermediate supercover blocker for every farther candidate.  The
-        // transport bound therefore admits one, rather than a sum of all eight, radial samples.
-        boolean[] contentAlongRay = new boolean[GiTransportLayout.MAXIMUM_DISTANCE];
-        contentAlongRay[0] = true;
-        contentAlongRay[GiTransportLayout.MAXIMUM_DISTANCE - 1] = true;
-        int nearestVisibleDistance = nearestVisibleDistance(contentAlongRay);
-        require(nearestVisibleDistance == 1,
-                "G4 radial path contract admitted a farther CONTENT receiver behind a nearer one");
-        double nearestAxisTransfer = directionFormFactor(
-                representativeFaces, 1, 0, 0, nearestVisibleDistance);
-        require(Math.abs(nearestAxisTransfer - directionFormFactor(
-                        representativeFaces, 1, 0, 0, 1)) < 1.0e-12,
-                "G4 source-wise energy incorrectly accumulated blocked radial receivers");
-        require(nearestAxisTransfer > directionFormFactor(
-                        representativeFaces, 1, 0, 0,
-                        GiTransportLayout.MAXIMUM_DISTANCE),
-                "G4 radial attenuation is not monotonic after the nearest-hit proof");
-        double transportedDc = outgoingRed * nearestDirectionFormSum;
-        require(transportedDc <= rhoRed * directRed * 0.5 + 1.0e-12
-                        && 2.0 * transportedDc <= rhoRed * directRed + 1.0e-12,
-                "G4 projected form factor can amplify DC or reconstructed reflected input");
-        for (int faceMask = 1; faceMask < 1 << 6; faceMask++) {
-            double[] faces = new double[6];
-            for (int face = 0; face < faces.length; face++) {
-                faces[face] = (faceMask & 1 << face) == 0 ? 0.0 : 1.0;
-            }
-            require(Math.abs(formFactorSum(faces) - Math.PI * 0.5) < 1.0e-12,
-                    "G4 face-area normalization duplicates reflected energy");
-        }
-        double nearestAxis = Math.PI * GiTransportLayout.AXIS_BIN_SOLID_ANGLE
-                / GiTransportLayout.FORM_WEIGHT_NORMALIZATION;
-        double oldNearestAxis = Math.PI / GiTransportLayout.CONFIDENCE_WEIGHT_NORMALIZATION;
-        require(nearestAxis > oldNearestAxis * 4.0 && nearestAxis < Math.PI * 0.5,
-                "G4 local solid-angle transfer is not finite or did not replace sparse global dilution");
-        double blackOutgoing = 0.0 / Math.PI * directRed;
-        require(blackOutgoing == 0.0, "black G2 rho created a G4 bounce");
-        double green = 0.0 / Math.PI * 0.0;
-        double blue = 0.0 / Math.PI * 0.0;
-        require(green == 0.0 && blue == 0.0,
-                "red-only G4 input created cross-channel energy");
-    }
-
-    private static double formFactorSum(final double[] faces) {
-        double sum = 0.0;
-        for (int z = -1; z <= 1; z++) {
-            for (int y = -1; y <= 1; y++) {
-                for (int x = -1; x <= 1; x++) {
-                    if (x == 0 && y == 0 && z == 0) continue;
-                    sum += directionFormFactor(faces, x, y, z, 1);
+    private static void surfacePatchNumericalOracles() {
+        java.util.Set<String> offsets = new java.util.HashSet<>();
+        int near = 0;
+        for (int z = -4; z <= 4; z++) {
+            for (int y = -4; y <= 4; y++) {
+                for (int x = -4; x <= 4; x++) {
+                    int squared = x * x + y * y + z * z;
+                    if (squared == 0 || squared > 16) continue;
+                    require(offsets.add(x + "," + y + "," + z), "duplicate near offset");
+                    near++;
                 }
             }
         }
-        return sum;
-    }
-
-    private static double directionFormFactor(
-            final double[] faces,
-            final int x,
-            final int y,
-            final int z,
-            final int distance
-    ) {
-        double faceSum = 0.0;
-        for (double face : faces) faceSum += face;
-        require(faceSum > 0.0, "G4 form-factor fixture has no surface face");
-        require(distance >= 1 && distance <= GiTransportLayout.MAXIMUM_DISTANCE,
-                "G4 form-factor fixture has an invalid radial distance");
-        int active = Integer.bitCount((x == 0 ? 0 : 1)
-                | (y == 0 ? 0 : 2) | (z == 0 ? 0 : 4));
-        require(active != 0, "G4 form-factor fixture has a zero direction");
-        double length = Math.sqrt(x * x + y * y + z * z);
-        double selected = Math.abs(x) * faces[x < 0 ? 0 : 1]
-                + Math.abs(y) * faces[y < 0 ? 2 : 3]
-                + Math.abs(z) * faces[z < 0 ? 4 : 5];
-        double support = selected / (length * faceSum);
-        double solidAngle = switch (active) {
-            case 1 -> GiTransportLayout.AXIS_BIN_SOLID_ANGLE;
-            case 2 -> GiTransportLayout.EDGE_BIN_SOLID_ANGLE;
-            case 3 -> GiTransportLayout.CORNER_BIN_SOLID_ANGLE;
-            default -> throw new AssertionError("invalid G4 direction");
-        };
-        return Math.PI * solidAngle * support
-                / ((double) distance * distance * GiTransportLayout.FORM_WEIGHT_NORMALIZATION);
-    }
-
-    private static int nearestVisibleDistance(final boolean[] contentAlongRay) {
-        require(contentAlongRay.length == GiTransportLayout.MAXIMUM_DISTANCE,
-                "G4 radial path fixture does not match the fixed stencil");
-        for (int distance = 1; distance <= contentAlongRay.length; distance++) {
-            if (contentAlongRay[distance - 1]) return distance;
+        for (int z = -1; z <= 1; z++) {
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 1; x++) {
+                    int squared = x * x + y * y + z * z;
+                    if (squared == 0) continue;
+                    for (int k = 1; k <= 8; k++) {
+                        if (squared * k * k <= 16) continue;
+                        require(offsets.add(x * k + "," + y * k + "," + z * k),
+                                "near/far stencil duplicates energy");
+                    }
+                }
+            }
         }
-        return 0;
+        require(near == 256 && offsets.size() == 400
+                        && offsets.contains("2,1,0") && offsets.contains("3,1,2")
+                        && offsets.contains("8,0,0") && offsets.contains("-8,-8,-8"),
+                "surface-patch stencil lost near off-axis or retained far coverage");
+
+        for (double distance : new double[] {1.0, 2.0, 4.0, 8.0}) {
+            double angle = rectangleAngle(distance, -0.5, 0.5, -0.5, 0.5);
+            // Independent integration of dOmega = h/r^3 dA, not a stencil-weight mirror.
+            double numericalAngle = integrateRectangle(distance, 0.0, false);
+            require(Math.abs(angle - numericalAngle) <= angle * 0.00002,
+                    "exact rectangular solid angle disagrees with surface integration");
+            double expected = 4.0 * Math.atan(0.25 / (distance
+                    * Math.sqrt(distance * distance + 0.5)));
+            require(Math.abs(angle - expected) < 1.0e-14,
+                    "centered face solid angle changed");
+            double subpatchSum = 0.0;
+            double reconstructed = 0.0;
+            for (int y = 0; y < 2; y++) {
+                for (int z = 0; z < 2; z++) {
+                    double a0 = -0.5 + 0.5 * y;
+                    double b0 = -0.5 + 0.5 * z;
+                    double omega = rectangleAngle(distance, a0, a0 + 0.5, b0, b0 + 0.5);
+                    double directionCosine = distance / Math.sqrt(distance * distance
+                            + Math.pow(a0 + 0.25, 2) + Math.pow(b0 + 0.25, 2));
+                    subpatchSum += omega;
+                    reconstructed += omega * (0.25 + 0.5 * directionCosine);
+                }
+            }
+            require(Math.abs(subpatchSum - angle) < 1.0e-14,
+                    "four patches duplicated or discarded solid angle");
+            double l1Oracle = integrateRectangle(distance, 0.0, true);
+            require(Math.abs(reconstructed - l1Oracle) <= l1Oracle * 0.025,
+                    "four-subpatch directional moment exceeds declared numerical error");
+            require(reconstructed > 0.0 && reconstructed < angle,
+                    "finite-patch L1 irradiance is zero or exceeds its facing radiance integral");
+        }
+        double unshifted = rectangleAngle(2.0, -0.5, 0.5, -0.5, 0.5);
+        double shifted = rectangleAngle(2.0, -0.25, 0.75, -0.25, 0.75);
+        require(shifted > 0.0 && shifted < unshifted
+                        && Math.abs(shifted - integrateRectangle(2.0, 0.25, false))
+                        <= shifted * 0.00002,
+                "translated finite patch aliased to zero or disagrees with angular area");
+
+        // Independent isotropic sphere integration of the cosine-convolved L1 kernel.
+        double radiance = 2.0;
+        double dc = 0.25 * 4.0 * Math.PI * radiance;
+        require(Math.abs(dc - Math.PI * radiance) < 1.0e-14,
+                "constant radiance does not reconstruct pi*L");
+        require(0.0 / Math.PI * 8.0 == 0.0 && 0.75 / Math.PI * 0.0 == 0.0,
+                "black reflectance or zero source creates energy");
+
+        double epsilon = GiTransportLayout.SURFACE_EPSILON;
+        // A slab-intersection oracle establishes physical AIR independently of lattice DDA.
+        for (int face = 0; face < 6; face++) {
+            int axis = face / 2;
+            int tangent = (axis + 1) % 3;
+            double sign = (face & 1) == 0 ? -1.0 : 1.0;
+            double[] start = {16.5, 16.5, 16.5};
+            double[] end = {16.5, 16.5, 16.5};
+            start[axis] += sign * (0.5 + epsilon);
+            end[axis] += sign;
+            end[tangent] += 1.5 - epsilon;
+            double[] floorMinimum = {0.0, 0.0, 0.0};
+            double[] floorMaximum = {32.0, 32.0, 32.0};
+            floorMinimum[axis] = 16.0;
+            floorMaximum[axis] = 17.0;
+            require(!segmentIntersectsBox(start, end, floorMinimum, floorMaximum),
+                    "face endpoint self-occludes on rotated floor " + face);
+            double[] blockerMinimum = {16.0, 16.0, 16.0};
+            blockerMinimum[axis] = sign > 0.0 ? 17.0 : 15.0;
+            blockerMinimum[tangent] = 17.0;
+            double[] blockerMaximum = blockerMinimum.clone();
+            for (int i = 0; i < 3; i++) blockerMaximum[i] += 1.0;
+            require(segmentIntersectsBox(start, end, blockerMinimum, blockerMaximum),
+                    "sealed/UNKNOWN slab does not block the physical corner segment " + face);
+        }
+    }
+
+    private static double rectanglePrimitive(final double a, final double b, final double height) {
+        return Math.atan2(a * b, height * Math.sqrt(height * height + a * a + b * b));
+    }
+
+    private static double rectangleAngle(
+            final double height, final double a0, final double a1,
+            final double b0, final double b1
+    ) {
+        return rectanglePrimitive(a1, b1, height) - rectanglePrimitive(a0, b1, height)
+                - rectanglePrimitive(a1, b0, height) + rectanglePrimitive(a0, b0, height);
+    }
+
+    private static double integrateRectangle(final double height, final double shift, final boolean l1) {
+        int samples = 256;
+        double sum = 0.0;
+        for (int a = 0; a < samples; a++) {
+            for (int b = 0; b < samples; b++) {
+                double x = (a + 0.5) / samples - 0.5 + shift;
+                double y = (b + 0.5) / samples - 0.5 + shift;
+                double radius = Math.sqrt(height * height + x * x + y * y);
+                double angularDensity = height / (radius * radius * radius);
+                sum += l1 ? angularDensity * (0.25 + 0.5 * height / radius) : angularDensity;
+            }
+        }
+        return sum / (samples * samples);
+    }
+
+    private static boolean segmentIntersectsBox(
+            final double[] start, final double[] end,
+            final double[] minimum, final double[] maximum
+    ) {
+        double enter = 0.0;
+        double leave = 1.0;
+        for (int axis = 0; axis < 3; axis++) {
+            double delta = end[axis] - start[axis];
+            if (delta == 0.0) {
+                if (start[axis] < minimum[axis] || start[axis] > maximum[axis]) return false;
+            } else {
+                double low = (minimum[axis] - start[axis]) / delta;
+                double high = (maximum[axis] - start[axis]) / delta;
+                enter = Math.max(enter, Math.min(low, high));
+                leave = Math.min(leave, Math.max(low, high));
+                if (enter > leave) return false;
+            }
+        }
+        return enter <= leave;
     }
 
     private static void frozenMatchRejectsAnyChangedInput() {

@@ -39,6 +39,7 @@ public final class MetalFxSpatialScaling {
     private static volatile int configuredDisplayHeight;
     private static volatile boolean runtimeDisabled;
     private static volatile SpatialScalingMode benchmarkOverride;
+    private static volatile boolean frameRateProfileOverride;
     private static final AtomicBoolean RESIZE_PENDING = new AtomicBoolean();
 
     private MetalFxSpatialScaling() {
@@ -49,8 +50,7 @@ public final class MetalFxSpatialScaling {
     }
 
     public static boolean isFixedPresetActive() {
-        ensureConfigLoaded();
-        return requestedMode.isFixedPreset();
+        return requestedMode().isFixedPreset();
     }
 
     public static void requestRendererResize() {
@@ -59,15 +59,33 @@ public final class MetalFxSpatialScaling {
 
     public static SpatialScalingMode requestedMode() {
         ensureConfigLoaded();
+        if (benchmarkOverride == null && frameRateProfileOverride) {
+            return SpatialScalingMode.SPATIAL;
+        }
+        return selectRequestedMode(requestedMode, benchmarkOverride);
+    }
+
+    public static SpatialScalingMode savedRequestedMode() {
+        ensureConfigLoaded();
         return requestedMode;
     }
 
     public static boolean isRequested() {
+        return requestedMode().enabled();
+    }
+
+    public static void setFrameRateProfileOverride(final boolean active) {
         ensureConfigLoaded();
-        return selectRequestedMode(requestedMode, benchmarkOverride).enabled();
+        if (frameRateProfileOverride == active) return;
+        frameRateProfileOverride = active;
+        if (active) runtimeDisabled = false;
+        requestRendererResize();
     }
 
     public static SpatialScalingMode effectiveMode() {
+        if (!MetalFxUpscaling.isWorldFrameActive()) {
+            return SpatialScalingMode.OFF;
+        }
         ensureConfigLoaded();
         // A stale properties file can contain both choices (for example after
         // hand editing). Temporal owns the frame-history path, so it wins
@@ -77,7 +95,7 @@ public final class MetalFxSpatialScaling {
         }
         MetalDevice device = MetalDevice.getInstance();
         return selectEffectiveMode(
-                requestedMode,
+                effectiveRequestedMode(),
                 benchmarkOverride,
                 device != null ? device.hdrOutputMode() : HdrOutputMode.SDR,
                 runtimeDisabled,
@@ -109,8 +127,31 @@ public final class MetalFxSpatialScaling {
 
     public static boolean isDynamicNativeFallbackActive() {
         ensureConfigLoaded();
-        SpatialScalingMode selectedMode = selectRequestedMode(requestedMode, benchmarkOverride);
+        SpatialScalingMode selectedMode = effectiveRequestedMode();
         return isDynamicNativeFallbackActive(selectedMode, benchmarkOverride, MetallumDrsController.currentScale());
+    }
+
+    private static SpatialScalingMode effectiveRequestedMode() {
+        SpatialScalingMode selectedMode = requestedMode();
+        boolean profileOwnsSpatial = benchmarkOverride == null
+                && MetalFxUpscaling.frameRateProfileOwnsSpatialPath();
+        boolean spatialFiRequested = benchmarkOverride == null
+                && !MetalFxTemporalScaling.isRequested()
+                && MetalFxUpscaling.manualFrameInterpolationTargetSourceHz() > 0;
+        return resolveSpatialFiScaleMode(selectedMode, spatialFiRequested && !profileOwnsSpatial);
+    }
+
+    static SpatialScalingMode resolveSpatialFiScaleMode(
+            final SpatialScalingMode selectedMode,
+            final boolean spatialFiRequested
+    ) {
+        SpatialScalingMode safeMode = selectedMode == null ? SpatialScalingMode.OFF : selectedMode;
+        if (spatialFiRequested && safeMode.isDynamic()) {
+            // FI uses a fixed-size native effect per renderer generation; its
+            // actual extent is supplied by the guarded DRS transition policy.
+            return SpatialScalingMode.PERFORMANCE;
+        }
+        return safeMode;
     }
 
     public static boolean isDynamicNativeFallbackActive(final SpatialScalingMode selectedMode) {
@@ -122,9 +163,15 @@ public final class MetalFxSpatialScaling {
             final SpatialScalingMode overrideMode,
             final float currentScale
     ) {
+        MetalDevice device = MetalDevice.getInstance();
+        boolean interpolationUsesSpatialPath = overrideMode == null && device != null
+                && device.canAttemptFrameInterpolationForGameplay()
+                && MetalFxUpscaling.frameInterpolationRequested(
+                        com.metallum.client.renderer.RendererConfig.load().frameInterpolation());
         return selectedMode != null
                 && selectedMode.isDynamic()
-                && overrideMode == null
+                && (overrideMode == null || overrideMode == SpatialScalingMode.SPATIAL)
+                && !interpolationUsesSpatialPath
                 && !selectedMode.isFixedPreset()
                 && currentScale >= 1.00f - 1.0e-5f;
     }
@@ -243,7 +290,12 @@ public final class MetalFxSpatialScaling {
     }
 
     public static Dimensions effectiveDimensions(final int displayWidth, final int displayHeight) {
-        return dimensions(effectiveMode(), displayWidth, displayHeight);
+        SpatialScalingMode mode = effectiveMode();
+        Dimensions result = dimensions(mode, displayWidth, displayHeight);
+        if (!MetalFxUpscaling.manualDynamicFiActive() || mode != SpatialScalingMode.PERFORMANCE) return result;
+        float scale = MetallumDrsController.currentScale();
+        return new Dimensions(result.displayWidth(), result.displayHeight(),
+                scaledDimension(result.displayWidth(), scale), scaledDimension(result.displayHeight(), scale));
     }
 
     /** Pure requested-policy resolver. Forced presets are returned unchanged. */

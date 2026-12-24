@@ -102,6 +102,8 @@ class MetalGpuBuffer extends GpuBuffer {
         this.storage = null;
     }
 
+    boolean belongsTo(MetalDevice device) { return this.device == device; }
+
     ByteBuffer sliceStorage(final long offset, final long length) {
         if (this.storage == null) {
             throw new IllegalStateException("Buffer is not CPU-accessible");

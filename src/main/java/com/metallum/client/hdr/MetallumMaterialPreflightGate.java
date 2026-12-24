@@ -62,6 +62,9 @@ public final class MetallumMaterialPreflightGate {
     }
 
     public static synchronized void rejectMaterialVariant(final String reason) {
+        if (com.metallum.client.renderer.OptionalShaderWarmup.deferRejection(reason)) {
+            return;
+        }
         String checkedReason = Objects.requireNonNullElse(reason, "METALLUM material variant failed");
         Candidate pending = candidate;
         if (pending != null) {
@@ -112,9 +115,6 @@ public final class MetallumMaterialPreflightGate {
         if (irisLoaded) {
             return new Evaluation(false, "Iris shader output contracts are not supported");
         }
-        if (!sodiumLoaded) {
-            return new Evaluation(false, "Sodium is required for METALLUM terrain material coverage");
-        }
 
         for (String path : HdrPipelinePolicy.requiredVanillaRasterVertexShaders()) {
             Evaluation vertexFailure = validate(sources, "minecraft", path,
@@ -144,13 +144,15 @@ public final class MetallumMaterialPreflightGate {
                 return failure;
             }
         }
-        for (MetallumMaterialShaderPatcher.Stage stage : MetallumMaterialShaderPatcher.Stage.values()) {
-            Evaluation failure = validate(sources, "sodium", "blocks/block_layer_opaque", stage);
-            if (failure != null) {
-                return failure;
+        if (sodiumLoaded) {
+            for (MetallumMaterialShaderPatcher.Stage stage : MetallumMaterialShaderPatcher.Stage.values()) {
+                Evaluation failure = validate(sources, "sodium", "blocks/block_layer_opaque", stage);
+                if (failure != null) {
+                    return failure;
+                }
             }
         }
-        return new Evaluation(true, "all Minecraft 26.2 and Sodium material roles passed source and PSO preflight");
+        return new Evaluation(true, "all active Minecraft material roles passed source and PSO preflight");
     }
 
     public static synchronized void install(final Evaluation evaluation) {

@@ -1,7 +1,7 @@
 package com.metallum.client.gi.receiver;
 
 import com.metallum.client.gi.GiRuntimeStages;
-import com.metallum.client.sodium.SodiumG5CarrierMetadata;
+import com.metallum.client.compat.sodium.SodiumG5CarrierMetadata;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -14,6 +14,7 @@ public final class GiReceiverCpuTests {
     public static void main(final String[] arguments) throws InterruptedException {
         testRuntimeArms();
         testFailClosedAdmission();
+        testLoaderCombinations();
         testCompatibilityGate();
         testDrawSafetyGate();
         testResidentCarrierMetadata();
@@ -189,6 +190,17 @@ public final class GiReceiverCpuTests {
             return;
         }
         throw new AssertionError(message);
+    }
+
+    private static void testLoaderCombinations() {
+        String target = GiReceiverCompatibility.MINECRAFT_VERSION;
+        String sodium = GiReceiverCompatibility.SODIUM_VERSION;
+        require(GiReceiverCompatibility.supportsExactVersions(target, sodium, "0.5.5")
+                        && GiReceiverCompatibility.supportsExactVersions(target, sodium, "0.5.4") == "26.2".equals(target)
+                        && !GiReceiverCompatibility.supportsExactVersions(target, sodium, "0.5.6")
+                        && !GiReceiverCompatibility.supportsExactVersions(target, sodium, null)
+                        && !GiReceiverCompatibility.supportsExactVersions(target, "unknown", "0.5.5"),
+                "GI must admit only validated loader/MC/Sodium combinations");
     }
 
     private static void testCompatibilityGate() {

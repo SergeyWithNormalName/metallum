@@ -9,6 +9,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Properties;
 
 public record HdrConfig(
@@ -21,7 +22,7 @@ public record HdrConfig(
 ) {
     public static final float OUTPUT_HEADROOM = 8.0f;
 
-    private static final String FILE_NAME = "metallum-hdr.properties";
+    public static final String FILE_NAME = "metallum-hdr.properties";
 
     public static HdrConfig load() {
         Path path = FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);
@@ -30,7 +31,8 @@ public record HdrConfig(
         if (Files.isRegularFile(path)) {
             try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
                 properties.load(reader);
-            } catch (IOException exception) {
+            } catch (IOException | IllegalArgumentException exception) {
+                properties = defaults();
                 Metallum.LOGGER.warn("Failed to read {}, using HDR defaults", path, exception);
             }
         } else {
@@ -40,6 +42,9 @@ public record HdrConfig(
         String modeOverride = System.getProperty("metallum.hdr.mode");
         if (modeOverride != null && !modeOverride.isBlank()) {
             properties.setProperty("mode", modeOverride);
+        } else {
+            properties.setProperty("mode", HdrMode.parse(properties.getProperty("mode"))
+                    .asUserPreference().name());
         }
 
         String diagnosticOverride = System.getProperty("metallum.hdr.diagnosticPattern");
@@ -98,21 +103,31 @@ public record HdrConfig(
     }
 
     public void save() {
+        try {
+            saveChecked();
+        } catch (IOException exception) {
+            Metallum.LOGGER.warn("Failed to save HDR config", exception);
+        }
+    }
+
+    public void saveChecked() throws IOException {
         Path path = FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);
         Properties properties = new Properties();
-        properties.setProperty("mode", mode.name().toLowerCase(java.util.Locale.ROOT));
+        properties.setProperty("mode", mode.asUserPreference().name().toLowerCase(java.util.Locale.ROOT));
         properties.setProperty("sourceEncoding", sourceEncoding.name().toLowerCase(java.util.Locale.ROOT));
         properties.setProperty("hdrStrength", Float.toString(hdrStrength));
         properties.setProperty("bloomStrength", Float.toString(bloomStrength));
         properties.setProperty("diagnosticPattern", Boolean.toString(diagnosticPattern));
         properties.setProperty("experimentalFp16", Boolean.toString(experimentalFp16));
+        Files.createDirectories(path.getParent());
+        Path temporary = Files.createTempFile(path.getParent(), "metallum-hdr-", ".tmp");
         try {
-            Files.createDirectories(path.getParent());
-            try (Writer writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
+            try (Writer writer = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
                 properties.store(writer, "Metallum HDR settings");
             }
-        } catch (IOException exception) {
-            Metallum.LOGGER.warn("Failed to save HDR config at {}", path, exception);
+            Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temporary);
         }
     }
 

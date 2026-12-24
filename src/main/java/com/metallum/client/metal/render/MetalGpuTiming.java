@@ -22,7 +22,7 @@ public final class MetalGpuTiming {
     }
 
     /** Lightweight report/JSONL mode; unlike {@link #isEnabled()}, this does not imply stage detail. */
-    static boolean isReportEnabled() {
+    public static boolean isReportEnabled() {
         return REPORT_ENABLED;
     }
 
@@ -72,6 +72,12 @@ public final class MetalGpuTiming {
 
     public static void completeBenchmark(final int segmentIndex, final String mode) {
         setBenchmarkState(segmentIndex, BENCHMARK_PHASE_COMPLETE, mode);
+    }
+
+    /** Finish-only CPU census; no GPU readback and no waiting in native code. */
+    public static int closedMeasurementStatus(final int segmentIndex, final long expectedFrames) {
+        if (!REPORT_ENABLED) return -1;
+        return MetalNativeBridge.metallum_gpu_timing_closed_measurement_status_v1(segmentIndex, expectedFrames);
     }
 
     private static void setBenchmarkState(

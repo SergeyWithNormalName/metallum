@@ -19,11 +19,13 @@ import java.util.OptionalDouble;
 @Environment(EnvType.CLIENT)
 final class MetalGpuSampler extends GpuSampler {
     private final MetalDevice device;
+    private final MTLCompareFunction compareFunction;
     private final MemorySegment nativeHandle;
     private final MemorySegment temporalQualityHandle;
     private final MemorySegment temporalPerformanceHandle;
     private final MemorySegment temporalUltraPerformanceHandle;
     private final boolean temporalMipBiasEligible;
+    private final MemorySegment[] dynamicTemporalHandles;
     private final AddressMode addressModeU;
     private final AddressMode addressModeV;
     private final FilterMode minFilter;
@@ -64,6 +66,7 @@ final class MetalGpuSampler extends GpuSampler {
             final MTLCompareFunction compareFunction
     ) {
         this.device = device;
+        this.compareFunction = compareFunction;
         MTLSamplerAddressMode nativeAddressModeU = MTLSamplerAddressMode.from(addressModeU);
         MTLSamplerAddressMode nativeAddressModeV = MTLSamplerAddressMode.from(addressModeV);
         MTLSamplerMinMagFilter nativeMinFilter = MTLSamplerMinMagFilter.from(minFilter);
@@ -85,6 +88,7 @@ final class MetalGpuSampler extends GpuSampler {
         );
         this.temporalMipBiasEligible = compareFunction == MTLCompareFunction.Never
                 && nativeMipFilter == MTLSamplerMipFilter.Linear;
+        this.dynamicTemporalHandles = this.temporalMipBiasEligible ? new MemorySegment[1025] : null;
         if (this.temporalMipBiasEligible) {
             this.temporalQualityHandle = tryCreateTemporalHandle(
                     device, nativeAddressModeU, nativeAddressModeV, nativeMinFilter, nativeMagFilter,
@@ -151,6 +155,11 @@ final class MetalGpuSampler extends GpuSampler {
         }
         this.closed = true;
         this.device.queueResourceRelease(this.nativeHandle);
+        if (this.dynamicTemporalHandles != null) {
+            for (MemorySegment handle : this.dynamicTemporalHandles) {
+                if (handle != null) queueResourceRelease(handle);
+            }
+        }
         queueResourceRelease(this.temporalQualityHandle);
         queueResourceRelease(this.temporalPerformanceHandle);
         queueResourceRelease(this.temporalUltraPerformanceHandle);
@@ -158,6 +167,15 @@ final class MetalGpuSampler extends GpuSampler {
 
     boolean isClosed() {
         return this.closed;
+    }
+
+    boolean belongsTo(MetalDevice device) { return this.device == device; }
+
+    String geometryReflectionDescriptorKey() {
+        return this.addressModeU + "/" + this.addressModeV + "/" + this.minFilter + "/" + this.magFilter
+                + "/" + this.maxAnisotropy + "/" + (this.maxLod.isPresent()
+                        ? Double.toHexString(this.maxLod.getAsDouble()) : "unbounded")
+                + "/" + this.compareFunction + "/temporalMipBias=" + this.temporalMipBiasEligible;
     }
 
     MemorySegment nativeHandle() {
@@ -168,10 +186,31 @@ final class MetalGpuSampler extends GpuSampler {
             case QUALITY -> this.temporalQualityHandle;
             case PERFORMANCE -> this.temporalPerformanceHandle;
             case ULTRA_PERFORMANCE -> this.temporalUltraPerformanceHandle;
-            case TEMPORAL -> this.temporalQualityHandle;
+            case TEMPORAL -> dynamicTemporalHandle(this.device.temporalMipBiasUnits());
             case OFF -> this.nativeHandle;
         };
         return MetalNativeBridge.isNullHandle(selected) ? this.nativeHandle : selected;
+    }
+
+    private MemorySegment dynamicTemporalHandle(final int biasUnits) {
+        if (biasUnits == 0) return this.nativeHandle;
+        int index = -biasUnits;
+        MemorySegment handle = this.dynamicTemporalHandles[index];
+        if (handle == null) {
+            handle = tryCreateTemporalHandle(this.device, MTLSamplerAddressMode.from(this.addressModeU),
+                    MTLSamplerAddressMode.from(this.addressModeV), MTLSamplerMinMagFilter.from(this.minFilter),
+                    MTLSamplerMinMagFilter.from(this.magFilter), toMtlMipFilter(this.maxLod),
+                    this.compareFunction, Math.max(1, this.maxAnisotropy), toMtlMaxLodClamp(this.maxLod),
+                    biasUnits / 64.0);
+            this.dynamicTemporalHandles[index] = handle;
+        }
+        return handle;
+    }
+
+    /** Encoded material maps select their integer mip explicitly; temporal color bias must
+     * not blend a LabPBR material ID or the 255 no-emission sentinel between mip levels. */
+    MemorySegment unbiasedNativeHandle() {
+        return this.nativeHandle;
     }
 
     private static MemorySegment createNativeHandle(

@@ -169,7 +169,7 @@ def verify(root: Path) -> None:
     gi_root = root / "src/main/java/com/metallum/client/gi/field"
     gi_source = "\n".join(path.read_text(encoding="utf-8") for path in sorted(gi_root.glob("*.java")))
     for forbidden in (
-        "RadianceAppearanceModel", "SodiumRadianceSectionExtractor",
+        "RadianceAppearanceModel", "RadianceSectionExtractor",
         "DirectionalProbe", "bindVertex", "bindFragment", "textureHandle",
     ):
         if forbidden in gi_source:
@@ -180,9 +180,12 @@ def verify(root: Path) -> None:
     metal = (root / "src/main/metal/MetallumGiField.metal").read_text(encoding="utf-8")
     if "kernel void metallum_gi_field_downsample_v1" not in metal:
         raise ContractError("G1 coverage-aware Metal kernel is missing")
+    shader_dir = root / "src/main/java/com/metallum/client/lighting/shader"
     for production_path in (
         "src/main/java/com/metallum/client/metal/render/MetalCommandEncoder.java",
         "src/main/java/com/metallum/client/lighting/shader/AdvancedDirectLightingShaderPatcher.java",
+        *(str(path.relative_to(root)) for path in sorted(shader_dir.glob("*.java"))
+          if path.name != "AdvancedDirectLightingShaderPatcher.java"),
     ):
         if "metallum_gi_field" in (root / production_path).read_text(encoding="utf-8"):
             raise ContractError(f"G1 field leaked into production path: {production_path}")

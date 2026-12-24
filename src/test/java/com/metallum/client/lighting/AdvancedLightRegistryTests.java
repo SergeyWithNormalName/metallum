@@ -1,25 +1,35 @@
 package com.metallum.client.lighting;
 
+import com.metallum.client.renderer.DistantLightGrouping;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import com.metallum.client.hdr.SodiumHdrSemantic;
+import com.metallum.client.compat.sodium.SodiumHdrSemantic;
 import com.metallum.client.hdr.HeldItemEmission;
 import com.metallum.client.renderer.AdvancedLightingLayout;
 import com.metallum.client.renderer.temporal.FrameCapture;
 import com.metallum.client.renderer.temporal.FrameState;
 import com.metallum.client.renderer.temporal.Matrix4;
+import com.metallum.client.voxel.VoxelMaterialClass;
+import com.metallum.client.voxel.VoxelMaterialDescriptor;
+import com.metallum.client.voxel.VoxelSectionSnapshot;
+import com.metallum.client.voxel.VoxelShapeEncoder;
+import com.metallum.client.voxel.VoxelSubdivision;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.extract.LevelExtractor;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CaveVines;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.item.ItemDisplayContext;
@@ -27,12 +37,16 @@ import net.minecraft.world.item.Items;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -46,7 +60,17 @@ public final class AdvancedLightRegistryTests {
     public static void main(final String[] args) {
         testMinecraftEmitterPolicy();
         testEquivalentNonzeroBlockLightUpdates();
+        testBlockLightReductionEpoch();
+        testNonEmittingEditsKeepStaticSources();
         testDenseBlockCompaction();
+        testDenseStaticShadowGroups();
+        testProductionBroadGroupsProtectNearbyEmitters();
+        testAdaptiveFineShadowGroups();
+        testDistantStaticShadowGroups();
+        testBroadDistantStaticShadowGroups();
+        testProductionDistantLightGrouping();
+        testSodiumVisibilityCameraSection();
+        testSodiumVisibilityBoundsAndCache();
         testDirectLightFrustumClassification();
         testDirectFrameCompactsBackgroundGpuWork();
         testFullCandidatePoolCameraStability();
@@ -69,6 +93,7 @@ public final class AdvancedLightRegistryTests {
         testReadinessCoverage();
         testRegistryFailureAdmissionGate();
         testStaleRegistryFailureCannotPoisonResetAdmission();
+        testUnlockedSnapshotConsistencyAndZeroDrift();
         System.out.println("Advanced light registry L3 race/bounds/property tests passed");
     }
 
@@ -97,7 +122,8 @@ public final class AdvancedLightRegistryTests {
                                 && close(template.radius(), 1.5F + 0.75F * emission)
                                 && close(template.intensity(), expectedIntensity)
                                 && template.priority()
-                                == MinecraftLightPolicy.priorityForEmission(emission),
+                                == MinecraftLightPolicy.priorityForEmission(emission)
+                                && template.fullCubeEmitter() == state.isSolidRender(),
                         "emitting state lost its data-driven level: " + reference.key()
                                 + " emission=" + emission);
             }
@@ -113,9 +139,38 @@ public final class AdvancedLightRegistryTests {
                         && !MinecraftLightPolicy.block(
                         Blocks.SOUL_TORCH.defaultBlockState(), 0, 0, 0
                 ).denseCellEligible()
+                        && !MinecraftLightPolicy.block(
+                        Blocks.SOUL_TORCH.defaultBlockState(), 0, 0, 0
+                ).fullCubeEmitter()
                         && MinecraftLightPolicy.effectiveEmission(
                         Blocks.SOUL_TORCH.defaultBlockState()) == 10,
                 "lower-emission soul torch was filtered out");
+        int mask = com.metallum.client.lighting.shader.AdvancedLightingBindingAbi.LIGHT_EMITTER_SHAPE_MASK;
+        int[] expectedFlags = {0, 8, 32, 64, 96, 128, 160, 192};
+        for (var shape : LightTemplate.EmitterShape.values()) {
+            require(shape.flags == expectedFlags[shape.ordinal()] && ((shape.flags | 0x17) & mask) == shape.flags,
+                    "cluster metadata changed " + shape);
+        }
+        require(MinecraftLightPolicy.heldEmitterShape(Items.TORCH) == LightTemplate.EmitterShape.TORCH
+                        && MinecraftLightPolicy.heldEmitterShape(Items.SOUL_TORCH) == LightTemplate.EmitterShape.TORCH
+                        && MinecraftLightPolicy.heldEmitterShape(Items.LANTERN) == LightTemplate.EmitterShape.LANTERN
+                        && MinecraftLightPolicy.heldEmitterShape(Items.GLOWSTONE) == LightTemplate.EmitterShape.CUBE
+                        && MinecraftLightPolicy.heldEmitterShape(Items.AIR) == LightTemplate.EmitterShape.NONE,
+                "Camera-held light must retain the shape of the selected hand's emitter");
+        var wall = Blocks.WALL_TORCH.defaultBlockState();
+        for (var facing : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+            var state = wall.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING, facing);
+            var source = MinecraftLightPolicy.block(state, 1, 2, 3).materialize(4, 1).withGeneration(2);
+            require(source.emitterShape().name().equals(facing.name()) && source.x() == 1.5
+                            && source.y() == 2.5 && source.z() == 3.5,
+                    "wall torch glint must follow the flame without moving the shadow origin");
+        }
+        require(MinecraftLightPolicy.block(Blocks.SOUL_TORCH.defaultBlockState(), 0, 0, 0).emitterShape()
+                        == LightTemplate.EmitterShape.TORCH
+                        && MinecraftLightPolicy.block(Blocks.LANTERN.defaultBlockState(), 0, 0, 0).emitterShape()
+                        == LightTemplate.EmitterShape.LANTERN
+                        && MinecraftLightPolicy.block(Blocks.GLOWSTONE.defaultBlockState(), 0, 0, 0).fullCubeEmitter(),
+                "compact and full emitter shapes");
         require(HeldItemEmission.surfaceEmission(
                         Items.TORCH,
                         ItemDisplayContext.FIRST_PERSON_RIGHT_HAND
@@ -144,6 +199,17 @@ public final class AdvancedLightRegistryTests {
                         && MinecraftLightPolicy.effectiveEmission(Blocks.LAVA.defaultBlockState())
                         == 15,
                 "lava block/fluid cell did not resolve to one mergeable emitting template");
+        require(MinecraftLightPolicy.block(Blocks.GLOWSTONE.defaultBlockState(), 0, 0, 0)
+                        .fullCubeEmitter(),
+                "full-cube glowstone lost area-emitter metadata");
+        for (var block : List.of(Blocks.GLOWSTONE, Blocks.SHROOMLIGHT)) {
+            var state = block.defaultBlockState();
+            LightTemplate direct = MinecraftLightPolicy.block(state, 0, 0, 0);
+            float[] seed = MinecraftLightPolicy.linearEmissionColor(state);
+            require(direct != null && direct.red() > 1.0f
+                            && seed[0] == 1.0f && seed[1] <= 1.0f && seed[2] <= 1.0f,
+                    "Direct emitter gain leaked into the normalized GI palette");
+        }
         require(MinecraftLightPolicy.block(Blocks.WATER.defaultBlockState(), 0, 0, 0)
                         == null,
                 "non-emissive fluid produced an Advanced light");
@@ -165,6 +231,11 @@ public final class AdvancedLightRegistryTests {
                         && close(clusterLight.green(), 0.30F)
                         && close(clusterLight.blue(), 1.0F),
                 "amethyst surface HDR tuning must not change its violet direct light");
+
+        float[] iceCrystalColor = MinecraftLightPolicy.linearColorForIdentifier(
+                Identifier.fromNamespaceAndPath("minecraft", "ice_crystal"));
+        require(iceCrystalColor[2] > iceCrystalColor[1] && iceCrystalColor[1] > iceCrystalColor[0],
+                "ice crystal must cast blue light");
 
         float[] redstoneWall = MinecraftLightPolicy.linearColorForIdentifier(
                 BuiltInRegistries.BLOCK.getKey(Blocks.REDSTONE_WALL_TORCH));
@@ -191,6 +262,99 @@ public final class AdvancedLightRegistryTests {
         require(MinecraftLightPolicy.priorityForEmission(1)
                         < MinecraftLightPolicy.priorityForEmission(15),
                 "a dim held block can still outrank a full-brightness placed emitter");
+    }
+
+    private static void testNonEmittingEditsKeepStaticSources() {
+        AdvancedLightRegistry registry = new AdvancedLightRegistry();
+        Object world = new Object();
+        long key = 31L;
+        LightTemplate torch = MinecraftLightPolicy.block(Blocks.TORCH.defaultBlockState(), 1, 0, 0);
+        LightTemplate second = MinecraftLightPolicy.block(Blocks.TORCH.defaultBlockState(), 2, 0, 0);
+        var first = registry.beginSectionTask(world, DIMENSION, key);
+        require(registry.publishAccepted(candidate(first, Map.of(1, torch))), "initial emitter rejected");
+        var stable = registry.staticSourceStateForGi(DIMENSION);
+        var old = registry.beginSectionTask(world, DIMENSION, key);
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        for (int edit = 0; edit < 32; edit++) {
+            var from = (edit & 1) == 0 ? air : stone;
+            var to = (edit & 1) == 0 ? stone : air;
+            registry.recordBlockChange(world, DIMENSION, key, 2, 99L,
+                    MinecraftLightPolicy.block(to, 2, 0, 0),
+                    MinecraftLightPolicy.reducesBlockEmission(from, to));
+            require(stable.equals(registry.staticSourceStateForGi(DIMENSION))
+                            && registry.snapshotForFrame(0, 0, 0, 8).lights().size() == 1,
+                    "an unlit transition touched the static source field");
+        }
+        require(registry.publishAccepted(candidate(old, Map.of(1, torch)))
+                        && stable.equals(registry.staticSourceStateForGi(DIMENSION)),
+                "a late identical mesh triggered a source rehash");
+        var rebuilt = registry.beginSectionTask(world, DIMENSION, key);
+        require(rebuilt.baseEpoch() > old.baseEpoch()
+                        && registry.publishAccepted(candidate(rebuilt, Map.of(1, torch)))
+                        && stable.equals(registry.staticSourceStateForGi(DIMENSION)),
+                "consuming a dark tombstone invalidated static source identity");
+
+        // An older worker can carry a light that the committed world no longer has.
+        var delayed = registry.beginSectionTask(world, DIMENSION, key);
+        registry.recordBlockChange(world, DIMENSION, key, 2, 99L, null, false);
+        require(registry.publishAccepted(candidate(delayed, Map.of(1, torch, 2, second)))
+                        && registry.snapshotForFrame(0, 0, 0, 8).lights().size() == 1,
+                "dark edit lost its tombstone against a stale emitting mesh");
+        var masked = registry.staticSourceStateForGi(DIMENSION);
+        var fresh = registry.beginSectionTask(world, DIMENSION, key);
+        require(registry.publishAccepted(candidate(fresh, Map.of(1, torch, 2, second)))
+                        && registry.snapshotForFrame(0, 0, 0, 8).lights().size() == 2
+                        && !masked.equals(registry.staticSourceStateForGi(DIMENSION)),
+                "expiring a tombstone over a late base emitter did not invalidate GI");
+        var visible = registry.staticSourceStateForGi(DIMENSION);
+        registry.recordBlockChange(world, DIMENSION, key, 2, 99L, null, false);
+        require(!visible.equals(registry.staticSourceStateForGi(DIMENSION))
+                        && registry.snapshotForFrame(0, 0, 0, 8).lights().size() == 1,
+                "a stale resident light survived an unlit transition");
+    }
+
+    private static void testBlockLightReductionEpoch() {
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState fire = Blocks.FIRE.defaultBlockState();
+        BlockState soulFire = Blocks.SOUL_FIRE.defaultBlockState();
+        require(MinecraftLightPolicy.reducesBlockEmission(fire, air)
+                        && MinecraftLightPolicy.reducesBlockEmission(fire, soulFire)
+                        && !MinecraftLightPolicy.reducesBlockEmission(air, fire)
+                        && !MinecraftLightPolicy.reducesBlockEmission(fire, fire),
+                "Only changes that remove prior emitter radiance should invalidate GI history");
+
+        AdvancedLightRegistry registry = new AdvancedLightRegistry();
+        Object world = new Object();
+        LightWorldToken token = registry.openWorld(world, DIMENSION);
+        LightTemplate light = MinecraftLightPolicy.block(fire, 0, 0, 0);
+        registry.recordBlockChange(world, DIMENSION, 0L, 0, 1L, light, false);
+        require(registry.blockLightReductionEpochForGi(token) == 0L,
+                "Adding fire invalidated receiver history");
+        registry.recordBlockChange(world, DIMENSION, 0L, 0, 1L, null, true);
+        long extinguishedEpoch = registry.staticSourceStateForGi(DIMENSION).registryEpoch();
+        registry.recordBlockChange(world, DIMENSION, 0L, 1, 2L, light, false);
+        require(registry.blockLightReductionEpochForGi(token) == extinguishedEpoch,
+                "A later light addition lost the removal marker");
+        long[] sections = new long[AdvancedLightRegistry.GI_REDUCTION_HISTORY_LIMIT];
+        require(registry.copyBlockLightReductionSectionsForGi(token, 0L, sections) == 1 && sections[0] == 0L,
+                "The reduction footprint must survive a later light addition");
+        require(registry.copyBlockLightReductionSectionsForGi(token, extinguishedEpoch, sections) == 0,
+                "An acknowledged reduction cannot hide receiver coverage again");
+        for (int index = 0; index < sections.length; index++) {
+            registry.recordBlockChange(world, DIMENSION, 10L + index, 0, 3L + index, null, true);
+        }
+        require(registry.copyBlockLightReductionSectionsForGi(token, 0L, sections) == -1,
+                "An overwritten, unacknowledged reduction cannot certify partial history");
+        require(registry.copyBlockLightReductionSectionsForGi(token, extinguishedEpoch, sections)
+                        == sections.length,
+                "An overwritten, acknowledged reduction must not invalidate the remaining journal");
+        LightWorldToken replacementWorld = registry.openWorld(new Object(), DIMENSION);
+        require(registry.copyBlockLightReductionSectionsForGi(token, extinguishedEpoch, sections) == -1,
+                "A different world's reduction history cannot certify this receiver");
+        require(registry.blockLightReductionEpochForGi(token) == 0L
+                        && registry.blockLightReductionEpochForGi(replacementWorld) == 0L,
+                "A previous world's light removal reached the new world");
     }
 
     private static void testEquivalentNonzeroBlockLightUpdates() {
@@ -287,6 +451,571 @@ public final class AdvancedLightRegistryTests {
                 "legacy lava-level control did not expose all registry/compaction mutations");
         require(sameLightShadingInputs(afterSkipped.lights(), afterLegacy.lights()),
                 "equivalent lava-level skip changed final L3 photometry, stable IDs or footprints");
+    }
+
+    private static void testDenseStaticShadowGroups() {
+        ArrayList<AdvancedLight> lights = new ArrayList<>();
+        for (int group = 0; group < 4; group++) {
+            for (int height = 0; height < 3; height++) {
+                lights.add(new AdvancedLight(1L + group * 3 + height, 1L, LightSourceKind.BLOCK,
+                        group * 4 + 0.5, height + 0.5, -0.5, 12.0f, 1.0f, 0.58f, 0.055f, 2.0f, 12));
+            }
+        }
+        AdvancedLight moving = new AdvancedLight(13, 1L, LightSourceKind.ENTITY, 0.5, 1.5, -0.5,
+                12.0f, 1.0f, 0.58f, 0.055f, 2.0f, 12);
+        lights.add(moving);
+        Collections.shuffle(lights, new Random(41));
+        DenseStaticShadowGroups groups = new DenseStaticShadowGroups(16);
+        LightWorldToken overworld = new LightWorldToken(1L, DIMENSION);
+        LightFrameSnapshot snapshot = new LightFrameSnapshot(1, overworld, 0, lights, 12, 1, 0);
+        LightFrameSnapshot merged = groups.merge(snapshot);
+        require(merged.staticLightCount() == 8 && merged.dynamicLightCount() == 1
+                        && merged.lights().contains(moving),
+                "Two actual endpoints per trio and the dynamic light must remain");
+        for (AdvancedLight light : merged.lights()) {
+            if (light != moving) {
+                require(light.y() != 1.5 && light.intensity() == 3.0f,
+                        "Real endpoints must conserve summed intensity and the vertical first moment");
+            }
+        }
+
+        var shuffled = new ArrayList<>(lights);
+        Collections.shuffle(shuffled, new Random(123));
+        require(new HashSet<>(groups.merge(new LightFrameSnapshot(1, overworld, 0, shuffled, 12, 1, 0)).lights())
+                        .equals(new HashSet<>(merged.lights())),
+                "Changing upload order must not change the selected shadow origins or intensities");
+        LightFrameSnapshot nether = new LightFrameSnapshot(
+                1, new LightWorldToken(2L, "minecraft:the_nether"), 0, lights, 12, 1, 0);
+        require(groups.merge(nether) == nether, "The Nether keeps exact local emission");
+        LightFrameSnapshot sparse = new LightFrameSnapshot(
+                1, overworld, 0, List.of(moving), 0, 1, 0);
+        require(groups.merge(sparse) == sparse, "Sparse frames use their original snapshot");
+    }
+
+    private static void testProductionBroadGroupsProtectNearbyEmitters() {
+        List<AdvancedLight> lights = new ArrayList<>();
+        // A full block can occupy z=[2, 3) between the emitters. Same photometry and
+        // the same fine cell do not prove that the three sources share visibility.
+        int[] sourceDepths = {0, 1, 3};
+        for (int group = 0; group < 4; group++) {
+            for (int z : sourceDepths) {
+                lights.add(new AdvancedLight(lights.size() + 1L, 1L, LightSourceKind.BLOCK,
+                        group * 4 + 0.5, 1.5, z + 0.5,
+                        12.0f, 1.0f, 0.58f, 0.055f, 2.0f, 12));
+            }
+        }
+        LightWorldToken world = new LightWorldToken(1L, DIMENSION);
+        LightFrameSnapshot source = new LightFrameSnapshot(1, world, 0, lights, lights.size(), 0, 0);
+        DirectLightFrustum close = directLightFrustum(
+                Matrix4.identity(), new FrameState.CameraPosition(0.5, 1.5, 4.5));
+        DenseStaticShadowGroups guarded = new DenseStaticShadowGroups(16, true);
+        LightFrameSnapshot near = guarded.mergeBroadDistant(source, close, null);
+        require(near.lights().equals(source.lights()),
+                "production broad fallback must preserve nearby possible wall-separated emitters");
+        DirectLightFrustum far = directLightFrustum(
+                Matrix4.identity(), new FrameState.CameraPosition(0.5, 1.5, 100.5));
+        LightFrameSnapshot distant = guarded.mergeBroadDistant(source, far, null);
+        require(distant.lights().size() < source.lights().size()
+                        && sameIntegratedLightingEnergy(distant, source),
+                "near guard must preserve distant energy-conserving grouping");
+        DenseStaticShadowGroups legacy = new DenseStaticShadowGroups(16, false);
+        require(legacy.mergeBroadDistant(source, close, null).lights().size() < source.lights().size(),
+                "explicit adaptive-fine opt-out must preserve legacy grouping");
+    }
+
+    private static void testAdaptiveFineShadowGroups() {
+        List<AdvancedLight> lights = new ArrayList<>();
+        for (int group = 0; group < 4; group++) {
+            addDistantColumn(lights, group * 4, 0, -1);
+        }
+        LightWorldToken world = new LightWorldToken(1L, DIMENSION);
+        LightFrameSnapshot source = new LightFrameSnapshot(1, world, 0, lights, lights.size(), 0, 0);
+        DenseStaticShadowGroups adaptive = new DenseStaticShadowGroups(16, true);
+        DirectLightFrustum close = directLightFrustum(
+                Matrix4.identity(), new FrameState.CameraPosition(0.5, 1.5, 5.5));
+        DirectLightFrustum middle = directLightFrustum(
+                Matrix4.identity(), new FrameState.CameraPosition(0.5, 1.5, 21.5));
+        DirectLightFrustum distant = directLightFrustum(
+                Matrix4.identity(), new FrameState.CameraPosition(0.5, 1.5, 27.5));
+        require(adaptive.mergeColumns(source, close, null, DistantLightGrouping.ENCLOSED) == source,
+                "Every original emitter within reach of nearby receivers retains full intensity");
+        LightFrameSnapshot blend = adaptive.mergeColumns(source, middle, null, DistantLightGrouping.ENCLOSED);
+        require(blend.lights().size() == lights.size() && sameIntegratedLightingEnergy(blend, source)
+                        && blend.lights().get(0).stableId() == lights.get(0).stableId()
+                        && blend.lights().get(1).stableId() == lights.get(1).stableId()
+                        && blend.lights().get(2).stableId() == lights.get(2).stableId()
+                        && blend.lights().get(0).intensity() == 2.5f
+                        && blend.lights().get(1).intensity() == 1.0f
+                        && blend.lights().get(2).intensity() == 2.5f,
+                "Halfway through the transition, existing shadow anchors gain the faded emitter's intensity");
+        require(adaptive.mergeColumns(source, distant, null, DistantLightGrouping.ENCLOSED)
+                        .equals(adaptive.merge(source)),
+                "At the far endpoint the steady two-anchor path removes fully faded emitters");
+        require(adaptive.mergeColumns(source, middle, null, DistantLightGrouping.ENCLOSED).equals(blend)
+                        && adaptive.mergeColumns(source, close, null, DistantLightGrouping.ENCLOSED) == source,
+                "Returning through the band restores the same intensities and original light IDs");
+    }
+
+    private static void testDistantStaticShadowGroups() {
+        LightWorldToken world = new LightWorldToken(1L, DIMENSION);
+        AdvancedLight held = new AdvancedLight(13, 1L, LightSourceKind.ENTITY, 0.5, 2.5, -0.5,
+                12.0f, 1.0f, 0.58f, 0.055f, 2.0f, 12, false, ShadowEmitterFootprint.empty(),
+                LocalShadowSourceClass.CAMERA_HELD);
+        ArrayList<AdvancedLight> lights = new ArrayList<>();
+        lights.add(held);
+        for (int group = 0; group < 4; group++) {
+            for (int offset = 0; offset < 3; offset++) {
+                lights.add(new AdvancedLight(1L + group * 3 + offset, 1L, LightSourceKind.BLOCK,
+                        -11.5 + group * 8, 2.5 + offset, -46.5,
+                        12.0f, 1.0f, 0.58f, 0.055f, 2.0f, 12));
+            }
+        }
+        LightFrameSnapshot snapshot = new LightFrameSnapshot(1, world, 0, lights, 12, 1, 3);
+        DenseStaticShadowGroups groups = new DenseStaticShadowGroups(16);
+        LightFrameSnapshot fine = groups.merge(snapshot);
+        DirectLightFrustum far = directLightFrustum(Matrix4.identity());
+        LightFrameSnapshot coarse = groups.mergeDistant(snapshot, far, null);
+        require(coarse.staticLightCount() == 4 && coarse.dynamicLightCount() == 1
+                        && coarse.droppedLightCount() == 3 && coarse.lights().getFirst() == held,
+                "A distant symmetric trio must collapse to its real center without replacing held or dropped counts");
+        for (AdvancedLight light : coarse.lights().subList(1, coarse.lights().size())) {
+            require(light.y() == 3.5 && light.intensity() == 6.0f && light.radius() == 12.0f
+                            && light.shadowSourceClass() == LocalShadowSourceClass.STATIC_CACHE,
+                    "Far anchors preserve original radius, shadow identity and summed intensity");
+        }
+        var shuffled = new ArrayList<>(lights.subList(1, lights.size()));
+        Collections.shuffle(shuffled, new Random(17));
+        shuffled.addFirst(held);
+        LightFrameSnapshot reordered = new LightFrameSnapshot(1, world, 0, shuffled, 12, 1, 3);
+        require(new HashSet<>(coarse.lights()).equals(new HashSet<>(groups.mergeDistant(reordered, far, null).lights())),
+                "Distant anchors are stable across otherwise equivalent upload order");
+
+        DirectLightFrustum tooClose = directLightFrustum(Matrix4.identity(), new FrameState.CameraPosition(0, 0, -36));
+        require(groups.mergeDistant(snapshot, tooClose, section -> true).equals(fine),
+                "Nearby receivers keep the current fine grouping even inside an enclosed sector");
+        require(groups.mergeDistant(snapshot, directLightFrustum(yaw180View()), section -> true).equals(fine),
+                "A distant group crossing the camera frustum follows the fine path");
+
+        DirectLightFrustum middle = directLightFrustum(Matrix4.identity(), new FrameState.CameraPosition(0, 0, -18));
+        require(groups.mergeDistant(snapshot, middle, null).equals(fine),
+                "Ordinary sections keep fine grouping at the enclosed transition distance");
+        long inside = net.minecraft.core.SectionPos.asLong(0, 0, -3);
+        LightFrameSnapshot enclosed = fine;
+        for (int frame = 0; frame < 8; frame++) {
+            enclosed = groups.mergeDistant(snapshot, middle, section -> section == inside);
+        }
+        require(groups.enclosedGroups() > 0 && !enclosed.equals(fine),
+                "Known enclosure widens the distance band and begins a progressive light transfer");
+        double intensity = enclosed.lights().stream().filter(light -> light.kind() == LightSourceKind.BLOCK)
+                .mapToDouble(AdvancedLight::intensity).sum();
+        double moment = enclosed.lights().stream().filter(light -> light.kind() == LightSourceKind.BLOCK)
+                .mapToDouble(light -> light.intensity() * light.y()).sum();
+        require(Math.abs(intensity - 24.0) < 1e-5 && Math.abs(moment - 84.0) < 1e-5,
+                "A distance or visibility transition must conserve total intensity and its first moment");
+        LightFrameSnapshot recovering = groups.mergeDistant(snapshot, middle, null);
+        require(!recovering.equals(enclosed) && !recovering.equals(fine),
+                "Losing the graph ramps back to the distance-only weights");
+        LightFrameSnapshot newWorld = new LightFrameSnapshot(
+                1, new LightWorldToken(2L, DIMENSION), 0, lights, 12, 1, 3);
+        require(groups.mergeDistant(newWorld, middle, null).equals(groups.merge(newWorld)),
+                "An old graph's enclosure weights must not cross world identity");
+
+        ArrayList<AdvancedLight> mixed = new ArrayList<>(lights);
+        AdvancedLight original = mixed.get(3);
+        AdvancedLight colored = new AdvancedLight(original.stableId(), original.generation(), original.kind(),
+                original.x(), original.y(), original.z(), original.radius(), 0.12f,
+                original.green(), original.blue(), original.intensity(), original.priority());
+        mixed.set(3, colored);
+        LightFrameSnapshot mixedSnapshot = new LightFrameSnapshot(1, world, 0, mixed, 12, 1, 3);
+        LightFrameSnapshot mergedMixed = groups.mergeDistant(mixedSnapshot, far, section -> true);
+        require(mergedMixed.lights().subList(1, 4).equals(mixed.subList(1, 4)),
+                "Mixed-color sources in a far group must retain their original photometry and identities");
+
+        ArrayList<AdvancedLight> separated = new ArrayList<>(lights);
+        AdvancedLight afterGap = new AdvancedLight(original.stableId(), original.generation(), original.kind(),
+                original.x(), original.y() + 2.0, original.z(), original.radius(), original.red(),
+                original.green(), original.blue(), original.intensity(), original.priority());
+        separated.set(3, afterGap);
+        LightFrameSnapshot separatedSnapshot = new LightFrameSnapshot(1, world, 0, separated, 12, 1, 3);
+        var fineSeparated = groups.merge(separatedSnapshot).lights().stream()
+                .filter(light -> light.stableId() <= 3L).toList();
+        var coarseSeparated = groups.mergeDistant(separatedSnapshot, far, section -> true).lights().stream()
+                .filter(light -> light.stableId() <= 3L).toList();
+        require(coarseSeparated.equals(fineSeparated),
+                "A gap that could contain a blocker must prevent the additional distant merge");
+    }
+
+    private static void testSodiumVisibilityCameraSection() {
+        long section = net.minecraft.core.SectionPos.asLong(-1, 3, -7);
+        require(TerrainLightVisibility.matchesCameraSection(section, -0.001, 48.0, -112.0),
+                "Negative camera coordinates must retain the current Sodium section");
+        require(!TerrainLightVisibility.matchesCameraSection(section, 0.0, 48.0, -112.0),
+                "A new camera section requires a new Sodium visibility snapshot");
+        require(!TerrainLightVisibility.matchesCameraSection(section, -0.001, 47.999, -112.0),
+                "Moving vertically into a different section invalidates visibility");
+    }
+
+    private static void testSodiumVisibilityBoundsAndCache() {
+        Object owner = new Object();
+        Object world = new Object();
+        long cameraSection = SectionPos.asLong(0, 0, 0);
+        DirectLightFrustum view = directLightFrustum(Matrix4.identity());
+        AtomicInteger boxQueryCount = new AtomicInteger();
+        final double[] visibleBox = new double[] {9.5, -1.0, -21.0, 11.0, 2.0, -19.0};
+        TerrainLightVisibility.BoxVisibilityQuery query = (minX, minY, minZ, maxX, maxY, maxZ) -> {
+            boxQueryCount.incrementAndGet();
+            return maxX >= visibleBox[0] && minX <= visibleBox[3]
+                    && maxY >= visibleBox[1] && minY <= visibleBox[4]
+                    && maxZ >= visibleBox[2] && minZ <= visibleBox[5];
+        };
+
+        try {
+            TerrainLightVisibility vis = TerrainLightVisibility.publishForTesting(
+                    owner, world, cameraSection, 1, 128.0F, query, 0.0, 0.0, 0.0
+            );
+            require(TerrainLightVisibility.forFrame(world, view) == vis,
+                    "matching test Sodium visibility snapshot was rejected");
+
+            // 2. Invalid/null bounds and buildDistance boundary fail open cleanly.
+            require(vis.mayReceiveBounds(null, view)
+                            && vis.mayReceiveBounds(new DirectLightFrustum.Bounds(
+                                    2.0, 0.0, -10.0, 1.0, 1.0, -9.0, 4.0), view)
+                            && vis.mayReceiveBounds(new DirectLightFrustum.Bounds(
+                                    0.0, 0.0, -10.0, 1.0, 1.0, -9.0, -1.0), view)
+                            && vis.mayReceiveBounds(new DirectLightFrustum.Bounds(
+                                    Double.NaN, 0.0, -10.0, 1.0, 1.0, -9.0, 4.0), view),
+                    "invalid bounds did not fail open in mayReceiveBounds");
+
+            DirectLightFrustum.Bounds atBuildLimit = new DirectLightFrustum.Bounds(
+                    0.0, 0.0, -90.0, 1.0, 1.0, -88.0, 10.0
+            );
+            AdvancedLight limitLight = exactTemplate(100, 0.0, 0.0, -89.0, 10.0F, 1.0F)
+                    .materialize(1L, 1L);
+            require(vis.mayReceiveBounds(atBuildLimit, view) && vis.mayReceive(limitLight, view)
+                            && boxQueryCount.get() == 0,
+                    "buildDistance fail-open guard did not match between section bounds and light");
+
+            // 3. Exact RECEIVER_GUARD (= 2.0) on mayReceiveBounds.
+            DirectLightFrustum.Bounds guardedBounds = new DirectLightFrustum.Bounds(
+                    0.0, 0.0, -20.0, 2.0, 2.0, -18.0, 4.0
+            );
+            // Box at x=[9.5..11.0] is outside maxX + (4.0 + 2.0) = 8.0 -> occluded.
+            require(!vis.mayReceiveBounds(guardedBounds, view),
+                    "bounds query missed occlusion outside radius + RECEIVER_GUARD");
+            // Shift visible box inside 8.0 (outside 2.0 + 4.0 = 6.0 without guard, inside 8.0 with guard).
+            visibleBox[0] = 7.5;
+            visibleBox[3] = 9.0;
+            require(vis.mayReceiveBounds(guardedBounds, view),
+                    "mayReceiveBounds dropped RECEIVER_GUARD (= 2.0) expansion");
+
+            // 4. Conservative soundness: if mayReceiveBounds == false, every member mayReceive == false.
+            visibleBox[0] = 20.0;
+            visibleBox[1] = 20.0;
+            visibleBox[2] = -20.0;
+            visibleBox[3] = 24.0;
+            visibleBox[4] = 24.0;
+            visibleBox[5] = -16.0;
+            Random random = new Random(0x50D1A1L);
+            for (int trial = 0; trial < 48; trial++) {
+                List<AdvancedLight> lights = new ArrayList<>();
+                for (int i = 0; i < 6; i++) {
+                    double lx = -30.0 + random.nextDouble() * 60.0;
+                    double ly = -20.0 + random.nextDouble() * 40.0;
+                    double lz = -50.0 + random.nextDouble() * 40.0;
+                    float r = 1.0F + random.nextFloat() * 11.0F;
+                    lights.add(exactTemplate(100, lx, ly, lz, r, 1.0F)
+                            .materialize(10_000L + trial * 16L + i, 1L));
+                }
+                DirectLightFrustum.Bounds bounds = DirectLightFrustum.boundsOf(lights);
+                if (!vis.mayReceiveBounds(bounds, view)) {
+                    for (AdvancedLight member : lights) {
+                        require(!vis.mayReceive(member, view),
+                                "mayReceiveBounds rejected a section containing a visible light");
+                    }
+                }
+            }
+
+            // 5. staticEpoch++ must NOT wipe RECEIVER_CACHE; only changed lights recompute.
+            TerrainLightVisibility.invalidate(owner);
+            boxQueryCount.set(0);
+            visibleBox[0] = 0.0;
+            visibleBox[1] = 0.0;
+            visibleBox[2] = -22.0;
+            visibleBox[3] = 2.0;
+            visibleBox[4] = 2.0;
+            visibleBox[5] = -20.0;
+            vis = TerrainLightVisibility.publishForTesting(
+                    owner, world, cameraSection, 2, 128.0F, query, 0.0, 0.0, 0.0
+            );
+            AdvancedLight lightA = exactTemplate(100, 0.5, 0.5, -20.5, 4.0F, 1.0F)
+                    .materialize(5001L, 1L);
+            AdvancedLight lightB = exactTemplate(100, 40.5, 0.5, -20.5, 8.0F, 1.0F)
+                    .materialize(5002L, 1L);
+            require(vis.mayReceive(lightA, view) && !vis.mayReceive(lightB, view)
+                            && boxQueryCount.get() == 2,
+                    "initial receiver queries did not populate cache");
+
+            TerrainLightVisibility afterStaticBump = TerrainLightVisibility.forFrame(world, view);
+            AdvancedLight republishedLightA = exactTemplate(100, 0.5, 0.5, -20.5, 4.0F, 1.0F)
+                    .materialize(5001L, 2L);
+            require(afterStaticBump == vis
+                            && afterStaticBump.mayReceive(republishedLightA, view)
+                            && !afterStaticBump.mayReceive(lightB, view)
+                            && boxQueryCount.get() == 2,
+                    "republishing a light with unchanged geometry lost its visibility entry");
+
+            AdvancedLight lightARadiusChanged = exactTemplate(100, 0.5, 0.5, -20.5, 5.0F, 1.0F)
+                    .materialize(5001L, 2L);
+            require(afterStaticBump.mayReceive(lightARadiusChanged, view)
+                            && !afterStaticBump.mayReceive(lightB, view)
+                            && boxQueryCount.get() == 3,
+                    "radius update failed to invalidate only the updated stableId");
+
+            AdvancedLight lightBPosShifted = exactTemplate(100, 40.75, 0.5, -20.5, 8.0F, 1.0F)
+                    .materialize(5002L, 2L);
+            require(!afterStaticBump.mayReceive(lightBPosShifted, view)
+                            && boxQueryCount.get() == 4,
+                    "position shift at same stableId/radius reused stale receiver cache entry");
+
+            AdvancedLight left = exactTemplate(100, -6.5, 0.5, -20.5, 4.0F, 1.0F)
+                    .materialize(5003L, 1L);
+            AdvancedLight right = exactTemplate(100, 6.5, 0.5, -20.5, 4.0F, 1.0F)
+                    .materialize(5003L, 2L);
+            require(!vis.mayReceive(left, view) && vis.mayReceive(right, view)
+                            && boxQueryCount.get() == 6,
+                    "a mirrored position must recheck its visibility for the same stable ID");
+
+            // 6. Per-section bounds & enclosure memoization + registry O(1) section culling.
+            TerrainLightVisibility.invalidate(owner);
+            boxQueryCount.set(0);
+            visibleBox[0] = 0.0;
+            visibleBox[1] = 0.0;
+            visibleBox[2] = -32.0;
+            visibleBox[3] = 2.0;
+            visibleBox[4] = 2.0;
+            visibleBox[5] = -29.0;
+            vis = TerrainLightVisibility.publishForTesting(
+                    owner, world, cameraSection, 3, 128.0F, query, 0.0, 0.0, 0.0
+            );
+            long occludedSection = SectionPos.asLong(-1, 0, -2); // x=[-16..-1], z=[-32..-17] (inside 90-deg frustum)
+            long visibleSection = SectionPos.asLong(0, 0, -2);   // x=[0..15], z=[-32..-17]
+            AdvancedLightRegistry registry = new AdvancedLightRegistry();
+            for (int i = 0; i < 4; i++) {
+                registry.recordBlockChange(world, DIMENSION, occludedSection, i,
+                        60_000L + i, exactTemplate(100, -12.5 + i * 0.25, 0.5, -30.5, 3.0F, 1.0F));
+                registry.recordBlockChange(world, DIMENSION, visibleSection, i,
+                        61_000L + i, exactTemplate(100, 0.5 + i * 0.25, 0.5, -30.5, 3.0F, 1.0F));
+            }
+            LightFrameSnapshot culledSnapshot = registry.snapshotForFrame(view, 4096, 4096);
+            require(culledSnapshot.lights().size() == 4
+                            && culledSnapshot.droppedLightCount() == 0
+                            && registry.telemetry().directVisibilityCulls() == 4L
+                            && stableIds(culledSnapshot.lights()).stream().allMatch(id -> id >= 61_000L),
+                    "O(1) section-level mayReceiveBounds did not cull occluded section");
+            // 1 bounds check for occludedSection + 1 bounds check + 4 per-light checks for visibleSection = 6.
+            require(boxQueryCount.get() == 6,
+                    "expected 1 bounds probe for occluded section + 1 bounds + 4 light probes for visible section, got "
+                            + boxQueryCount.get());
+
+            LightFrameSnapshot memoizedSnapshot = registry.snapshotForFrame(view, 4096, 4096);
+            require(memoizedSnapshot.lights().equals(culledSnapshot.lights())
+                            && boxQueryCount.get() == 6,
+                    "per-section bounds/receiver caches did not memoize across same-graph frames");
+
+            // Enclosure memoizes per Sodium graph frame, and invalidates on new treeFrame.
+            require(vis.sourceSectionEnclosed(occludedSection, view)
+                            && vis.sourceSectionEnclosed(occludedSection, view)
+                            && boxQueryCount.get() == 7,
+                    "sourceSectionEnclosed was not memoized within the Sodium graph frame");
+
+            TerrainLightVisibility nextGraph = TerrainLightVisibility.publishForTesting(
+                    owner, world, cameraSection, 4, 128.0F, query, 0.0, 0.0, 0.0
+            );
+            require(TerrainLightVisibility.sectionCacheSize() == 0
+                            && TerrainLightVisibility.receiverCacheSize() == 0
+                            && nextGraph.sourceSectionEnclosed(occludedSection, view)
+                            && boxQueryCount.get() == 8,
+                    "Sodium graph frame advance did not clear per-section and receiver caches");
+        } finally {
+            TerrainLightVisibility.invalidate(owner);
+        }
+    }
+
+    private static void testBroadDistantStaticShadowGroups() {
+        LightWorldToken world = new LightWorldToken(1L, DIMENSION);
+        DirectLightFrustum far = directLightFrustum(Matrix4.identity());
+        DenseStaticShadowGroups merger = new DenseStaticShadowGroups(32);
+        List<AdvancedLight> spaced = new ArrayList<>();
+        for (int x : new int[] {1, 5}) {
+            for (int z : new int[] {-47, -43}) {
+                addDistantColumn(spaced, x, 2, z);
+            }
+        }
+        LightFrameSnapshot spacedFrame = new LightFrameSnapshot(1, world, 0, spaced, spaced.size(), 0, 0);
+        require(merger.merge(spacedFrame).staticLightCount() == 8
+                        && merger.mergeDistant(spacedFrame, far, null).staticLightCount() == 8,
+                "The earlier two-origin and single-column plans cannot collapse parallel vines in one cell");
+        LightFrameSnapshot parallel = merger.mergeBroadDistant(spacedFrame, far, null);
+        require(parallel.staticLightCount() == 4 && merger.parallelGroups() == 1
+                        && merger.widenedGroups() == 0
+                        && parallel.lights().stream().allMatch(light -> light.y() == 3.5
+                        && light.radius() == 12.0f && light.intensity() == 6.0f),
+                "Four independently merged columns must preserve their own real shadow origins and radiance");
+        require(parallel.equals(merger.mergeDistant(spacedFrame, far, null, section -> null)),
+                "Production grouping must match the measured experiment without wider proxies");
+
+        List<AdvancedLight> dense = new ArrayList<>();
+        for (int x = 1; x <= 3; x++) {
+            for (int z = -47; z <= -45; z++) {
+                addDistantColumn(dense, x, 2, z);
+            }
+        }
+        LightFrameSnapshot denseFrame = new LightFrameSnapshot(1, world, 0, dense, dense.size(), 0, 0);
+        LightFrameSnapshot denseFine = merger.merge(denseFrame);
+        require(denseFine.staticLightCount() == 2
+                        && merger.mergeDistant(denseFrame, far, null, section -> null).equals(denseFine),
+                "Unknown geometry keeps the fine plan when parallel columns would increase work");
+
+        long[] occupancy = new long[VoxelSectionSnapshot.BLOCK_COUNT];
+        byte[] optical = new byte[VoxelSectionSnapshot.BLOCK_COUNT];
+        Arrays.fill(optical, (byte) VoxelMaterialDescriptor.defaults(VoxelMaterialClass.AIR).packedUnsignedByte());
+        byte opaque = (byte) VoxelMaterialDescriptor.defaults(VoxelMaterialClass.OPAQUE).packedUnsignedByte();
+        for (int z = 0; z <= 4; z++) {
+            for (int x = 0; x <= 4; x++) {
+                int roofIndex = (5 << 8) | (z << 4) | x;
+                occupancy[roofIndex] = -1L;
+                optical[roofIndex] = opaque;
+            }
+        }
+        VoxelSectionSnapshot uniformRoof = new VoxelSectionSnapshot(occupancy, optical);
+        long geometrySection = net.minecraft.core.SectionPos.asLong(0, 0, -3);
+        LightFrameSnapshot wide = merger.mergeDistant(denseFrame, far, null,
+                section -> section == geometrySection ? uniformRoof : null);
+        require(wide.staticLightCount() == 1 && merger.widenedGroups() == 1,
+                "Known clear geometry and a uniform roof permit one wider real anchor");
+        require(merger.mergeBroadDistant(denseFrame, far, null).equals(denseFine) && merger.widenedGroups() == 0,
+                "Production grouping must only use original emitter radii");
+        AdvancedLight anchor = wide.lights().getFirst();
+        require(anchor.x() == 2.5 && anchor.y() == 3.5 && anchor.z() == -45.5
+                        && anchor.radius() >= 12.0 + Math.sqrt(3.0) && anchor.radius() < 14.0
+                        && anchor.shadowSourceClass() == LocalShadowSourceClass.STATIC_CACHE
+                        && anchor.emitsFromBlock(2, 3, -46)
+                        && dense.stream().noneMatch(light -> light.stableId() == anchor.stableId())
+                        && sameIntegratedLightingEnergy(wide, denseFrame),
+                "A wide light must be centered on a real emitter, cover every source and conserve integrated energy");
+        DirectLightFrustum transition = directLightFrustum(Matrix4.identity(), new FrameState.CameraPosition(0, 0, -8));
+        LightFrameSnapshot partial = merger.mergeDistant(denseFrame, transition, null, section -> uniformRoof);
+        AdvancedLight progressive = partial.lights().stream()
+                .filter(light -> light.stableId() == anchor.stableId()).findFirst().orElseThrow();
+        require(progressive.radius() == anchor.radius() && progressive.intensity() < anchor.intensity()
+                        && partial.staticLightCount() == 3 && sameIntegratedLightingEnergy(partial, denseFrame),
+                "The transition conserves flux with a constant shadow radius and distinct original sources");
+
+        var berryState = Blocks.CAVE_VINES.defaultBlockState().setValue(CaveVines.BERRIES, true);
+        var berryMaterial = VoxelMaterialDescriptor.defaults(VoxelMaterialClass.CUTOUT);
+        var berryShape = VoxelShapeEncoder.encode(
+                berryState.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO), VoxelSubdivision.FOUR, berryMaterial);
+        byte berryOptical = (byte) VoxelMaterialDescriptor.packedUnsignedByte(
+                berryMaterial.materialClass(), 1.0f - berryShape.coverageByte() / 255.0f);
+        short[] shapeIds = new short[VoxelSectionSnapshot.BLOCK_COUNT];
+        for (AdvancedLight light : dense) {
+            int x = ((int) Math.floor(light.x())) & 15;
+            int y = ((int) Math.floor(light.y())) & 15;
+            int z = ((int) Math.floor(light.z())) & 15;
+            int member = (y << 8) | (z << 4) | x;
+            occupancy[member] = berryShape.occupancyMask();
+            optical[member] = berryOptical;
+            shapeIds[member] = (short) berryShape.shapeProxyId();
+        }
+        VoxelSectionSnapshot berries = new VoxelSectionSnapshot(occupancy, optical,
+                new byte[VoxelSectionSnapshot.BLOCK_COUNT], shapeIds);
+        LightFrameSnapshot berryWide = merger.mergeDistant(denseFrame, far, null, section -> berries);
+        require(berryWide.staticLightCount() == 1
+                        && berryWide.lights().getFirst().shadowEmitterFootprint().blocks().size() == 27
+                        && !berryWide.lights().getFirst().emitsFromBlock(4, 3, -44),
+                "Real berry occluders can form a wide source whose shadow footprint is exact");
+        require(merger.mergeDistant(denseFrame, far, null, section -> berries)
+                        .lights().getFirst().shadowEmitterFootprint()
+                        == berryWide.lights().getFirst().shadowEmitterFootprint(),
+                "An unchanged accepted section reuses the exact shadow footprint");
+
+        int obstacle = (3 << 8) | (4 << 4) | 4;
+        occupancy[obstacle] = -1L;
+        optical[obstacle] = opaque;
+        VoxelSectionSnapshot blocked = new VoxelSectionSnapshot(occupancy, optical,
+                new byte[VoxelSectionSnapshot.BLOCK_COUNT], shapeIds);
+        require(merger.mergeDistant(denseFrame, far, section -> true, section -> blocked).equals(denseFine),
+                "Enclosure must never justify widening through an occupied guard");
+        occupancy[obstacle] = berryShape.occupancyMask();
+        optical[obstacle] = berryOptical;
+        shapeIds[obstacle] = (short) berryShape.shapeProxyId();
+        VoxelSectionSnapshot nonMember = new VoxelSectionSnapshot(occupancy, optical,
+                new byte[VoxelSectionSnapshot.BLOCK_COUNT], shapeIds);
+        require(merger.mergeDistant(denseFrame, far, null, section -> nonMember).equals(denseFine),
+                "Matching geometry outside the emitting member cells still blocks the wide plan");
+        LightFrameSnapshot overflow = new LightFrameSnapshot(1, world, 0, dense, dense.size(), 0, 1);
+        require(merger.mergeDistant(overflow, far, null, section -> uniformRoof).equals(merger.merge(overflow)),
+                "Incomplete source membership must leave the existing fine plan in place");
+    }
+
+    private static void testProductionDistantLightGrouping() {
+        List<AdvancedLight> lights = new ArrayList<>();
+        for (int x : new int[] {1, 5}) {
+            for (int z : new int[] {-47, -43}) {
+                addDistantColumn(lights, x, 2, z);
+            }
+        }
+        LightWorldToken world = new LightWorldToken(1L, DIMENSION);
+        LightFrameSnapshot snapshot = new LightFrameSnapshot(1, world, 0, lights, lights.size(), 0, 0);
+        DirectLightFrustum far = directLightFrustum(Matrix4.identity());
+        int capacity = 16;
+        DenseStaticShadowGroups groups = new DenseStaticShadowGroups(capacity, false);
+        LightFrameSnapshot fine = groups.merge(snapshot);
+        long section = net.minecraft.core.SectionPos.asLong(0, 0, -3);
+        require(groups.mergeColumns(snapshot, far, ignored -> true, DistantLightGrouping.OFF).equals(fine)
+                        && groups.mergeColumns(snapshot, far, null, DistantLightGrouping.ENCLOSED).equals(fine)
+                        && groups.mergeColumns(snapshot, far, key -> key != section,
+                        DistantLightGrouping.ENCLOSED).equals(fine),
+                "Conservative coarsening requires the current, matching enclosure proof");
+        LightFrameSnapshot firstClosed = groups.mergeColumns(snapshot, far, key -> key == section,
+                DistantLightGrouping.ENCLOSED);
+        LightFrameSnapshot merged = firstClosed;
+        for (int frame = 1; frame < 8; frame++) {
+            merged = groups.mergeColumns(snapshot, far, key -> key == section, DistantLightGrouping.ENCLOSED);
+        }
+        require(firstClosed.staticLightCount() > merged.staticLightCount()
+                        && merged.staticLightCount() == 4 && groups.enclosedGroups() == 1
+                        && sameIntegratedLightingEnergy(merged, snapshot)
+                        && groups.widenedGroups() == 0,
+                "Enclosure eases in on real column anchors without widening or losing energy");
+        require(groups.mergeColumns(snapshot, far, ignored -> false, DistantLightGrouping.ENCLOSED).equals(fine)
+                        && groups.mergeColumns(snapshot, far, key -> key == section,
+                        DistantLightGrouping.ENCLOSED).equals(firstClosed),
+                "A newly visible section immediately restores the fine lights and clears its old ramp");
+        require(groups.mergeColumns(snapshot, far, null, DistantLightGrouping.DISTANT).equals(merged)
+                        && groups.enclosedGroups() == 0 && groups.widenedGroups() == 0,
+                "The stronger explicit mode can group visible distant columns with their original radius");
+        DirectLightFrustum close = directLightFrustum(Matrix4.identity(), new FrameState.CameraPosition(0, 0, -36));
+        require(groups.mergeColumns(snapshot, close, ignored -> true, DistantLightGrouping.DISTANT).equals(fine),
+                "The stronger mode preserves fine grouping close to a light's influence");
+        LightFrameSnapshot dropped = new LightFrameSnapshot(1, world, 0, lights, lights.size(), 0, 1);
+        require(groups.mergeColumns(dropped, far, ignored -> true, DistantLightGrouping.DISTANT)
+                        .equals(groups.merge(dropped)),
+                "An incomplete admission pool preserves its fine groups even in the stronger mode");
+    }
+
+    private static void addDistantColumn(final List<AdvancedLight> lights, final int x, final int y, final int z) {
+        for (int offset = 0; offset < 3; offset++) {
+            lights.add(new AdvancedLight(lights.size() + 1L, 1L, LightSourceKind.BLOCK,
+                    x + 0.5, y + offset + 0.5, z + 0.5,
+                    12.0f, 1.0f, 0.58f, 0.055f, 2.0f, 12));
+        }
+    }
+
+    private static boolean sameIntegratedLightingEnergy(final LightFrameSnapshot first, final LightFrameSnapshot second) {
+        double firstEnergy = first.lights().stream().mapToDouble(light -> light.intensity() * Math.pow(light.radius(), 3)).sum();
+        double secondEnergy = second.lights().stream().mapToDouble(light -> light.intensity() * Math.pow(light.radius(), 3)).sum();
+        return Math.abs(firstEnergy - secondEnergy) <= secondEnergy * 1e-6;
     }
 
     private static void testDenseBlockCompaction() {
@@ -1088,7 +1817,15 @@ public final class AdvancedLightRegistryTests {
                 "old RenderSection owner deleted its replacement");
         require(registry.snapshotForFrame(0, 0, 0, 8).lights().size() == 1,
                 "stale delete removed replacement lights");
-        require(registry.removeSectionIfOwner(world, sectionKey, replacementTask.ownerToken()),
+        var physicalEpoch = registry.staticSourceStateForGi(DIMENSION);
+        LightSectionTask rebuiltTask = registry.beginSectionTask(world, DIMENSION, sectionKey);
+        require(registry.publishAccepted(candidate(rebuiltTask, Map.of(1, template(99, 0, 0, 0)))),
+                "identical mesh rebuild was not accepted");
+        require(registry.snapshotForFrame(0, 0, 0, 8).lights().getFirst().generation()
+                        == rebuiltTask.baseEpoch()
+                        && physicalEpoch.equals(registry.staticSourceStateForGi(DIMENSION)),
+                "rebuild must refresh the source generation while keeping the physical light epoch");
+        require(registry.removeSectionIfOwner(world, sectionKey, rebuiltTask.ownerToken()),
                 "current owner could not remove its section");
         require(registry.snapshotForFrame(0, 0, 0, 8).lights().isEmpty(),
                 "owned section delete left resident lights");
@@ -1269,6 +2006,14 @@ public final class AdvancedLightRegistryTests {
                         permuted.snapshotForFrame(100, 200, 300, 17).lights()
                 )),
                 "insertion permutation changed the camera-relative top-K result");
+
+        List<Long> firstIds = stableIds(first.lights());
+        require(registry.snapshotForFrame(0, 0, 0, ids.size()).lights().size() == ids.size(),
+                "larger frame after top-K cap lost an admission slot");
+        require(registry.snapshotForFrame(0, 0, 0, 0).lights().isEmpty(),
+                "zero-cap frame retained a candidate from a previous frame");
+        require(stableIds(first.lights()).equals(firstIds),
+                "reusing selection scratch mutated a published frame");
 
         AdvancedLight narrowNear = new AdvancedLight(
                 700L,
@@ -1900,6 +2645,227 @@ public final class AdvancedLightRegistryTests {
         AdvancedLightingRuntime.reset();
     }
 
+    private static void testUnlockedSnapshotConsistencyAndZeroDrift() {
+        // 1. Verify merge-sort (>24 lights), max-heap eviction, CAMERA_HELD prefix,
+        //    and clean vs override-surviving publishAccepted precomputation parity.
+        AdvancedLightRegistry registry = new AdvancedLightRegistry();
+        AdvancedLightRegistry oracle = new AdvancedLightRegistry();
+        Object world = new Object();
+        LightWorldToken token = registry.openWorld(world, DIMENSION);
+        Object oracleWorld = new Object();
+        LightWorldToken oracleToken = oracle.openWorld(oracleWorld, DIMENSION);
+
+        // Section 1: clean precompaction via publishAccepted.
+        LightSectionTask cleanTask = registry.beginSectionTask(world, DIMENSION, 10L);
+        LightSectionTask oracleCleanTask = oracle.beginSectionTask(oracleWorld, DIMENSION, 10L);
+        Map<Integer, LightTemplate> cleanMap = new HashMap<>();
+        for (int i = 0; i < 64; i++) {
+            double z = (i & 1) == 0 ? -(4.0 + i) : 12.0 + i;
+            cleanMap.put(i, exactTemplate(50 + (i % 7), (i % 8) - 3.5, (i / 8) * 0.5, z,
+                    3.0F + (i % 4), 1.0F + (i % 3) * 0.5F));
+        }
+        require(registry.publishAccepted(candidate(cleanTask, cleanMap))
+                        && oracle.publishAccepted(candidate(oracleCleanTask, cleanMap)),
+                "clean precompaction publish failed");
+
+        // Section 2: registry begins task before an override (surviving-override lock re-compaction),
+        // while oracle puts the final entry directly in base (clean unlocked precompaction).
+        LightSectionTask overrideTask = registry.beginSectionTask(world, DIMENSION, 20L);
+        LightSectionTask oracleOverrideTask = oracle.beginSectionTask(oracleWorld, DIMENSION, 20L);
+        Map<Integer, LightTemplate> baseMap = new HashMap<>();
+        List<LightSectionCandidate.Entry> oracleEntries = new ArrayList<>();
+        LightTemplate overrideTemplate = exactTemplate(240, 0.5, 0.5, -5.0, 8.0F, 4.0F);
+        for (int i = 0; i < 40; i++) {
+            LightTemplate t = exactTemplate(80 + (i % 5), -2.0 + (i % 5), 0.5, -10.0 - i, 4.0F, 1.5F);
+            baseMap.put(i, t);
+            if (i == 5) {
+                oracleEntries.add(new LightSectionCandidate.Entry(
+                        5, overrideTemplate.materialize(990_005L, 1L)
+                ));
+            } else {
+                oracleEntries.add(new LightSectionCandidate.Entry(
+                        i, t.materialize(StableLightIds.block(DIMENSION, i & 15, i >>> 8, (i >>> 4) & 15), 1L)
+                ));
+            }
+        }
+        registry.recordBlockChange(world, DIMENSION, 20L, 5, 990_005L, overrideTemplate);
+        LightSectionCandidate oracleCleanOverrideCandidate = new LightSectionCandidate(
+                oracleOverrideTask,
+                oracleEntries,
+                StaticLightSectionScanner.BLOCKS_PER_SECTION,
+                oracleEntries.size()
+        );
+        require(registry.publishAccepted(candidate(overrideTask, baseMap))
+                        && oracle.publishAccepted(oracleCleanOverrideCandidate),
+                "override-surviving vs clean precompaction publish failed");
+
+        AdvancedLight held = new AdvancedLight(
+                888_888L, token.generation(), LightSourceKind.ENTITY,
+                0.0, 0.0, -2.0, 4.0F, 1.0F, 0.8F, 0.6F, 2.0F, Integer.MIN_VALUE,
+                false, ShadowEmitterFootprint.empty(), LocalShadowSourceClass.CAMERA_HELD
+        );
+        AdvancedLight oracleHeld = held.withGeneration(oracleToken.generation());
+        registry.publishDynamicFrame(token, List.of(held), 1);
+        oracle.publishDynamicFrame(oracleToken, List.of(oracleHeld), 1);
+
+        DirectLightFrustum frustum = directLightFrustum(Matrix4.identity());
+        for (int cap : new int[] {0, 1, 17, 25, 40, 128, AdvancedLightRegistry.MAX_FRAME_LIGHTS}) {
+            LightFrameSnapshot direct = registry.snapshotForFrame(frustum, cap, cap);
+            LightFrameSnapshot directOracle = oracle.snapshotForFrame(frustum, cap, cap);
+            require(sameLightShadingInputs(direct.lights(), directOracle.lights())
+                            && direct.droppedLightCount() == directOracle.droppedLightCount(),
+                    "direct snapshot drifted at cap=" + cap);
+            List<AdvancedLight> expectedDirect = new ArrayList<>(direct.lights());
+            expectedDirect.sort((a, b) -> {
+                boolean ah = a.shadowSourceClass() == LocalShadowSourceClass.CAMERA_HELD;
+                boolean bh = b.shadowSourceClass() == LocalShadowSourceClass.CAMERA_HELD;
+                if (ah != bh) return ah ? -1 : 1;
+                int ta = frustum.classify(a).compareTo(frustum.classify(b));
+                return ta != 0 ? ta : FrameLightOrder.directComparator(0.0, 0.0, 0.0).compare(a, b);
+            });
+            require(direct.lights().equals(expectedDirect),
+                    "direct FrameScratch heap/mergeSort broke canonical order at cap=" + cap);
+
+            int admLimit = Math.min(cap, 16);
+            LightFrameSnapshot legacy = registry.snapshotForFrame(0.0, 0.0, 0.0, cap, admLimit);
+            LightFrameSnapshot legacyOracle = oracle.snapshotForFrame(0.0, 0.0, 0.0, cap, admLimit);
+            require(sameLightShadingInputs(legacy.lights(), legacyOracle.lights())
+                            && legacy.droppedLightCount() == legacyOracle.droppedLightCount(),
+                    "legacy admission snapshot drifted at cap=" + cap);
+            if (cap > 0) {
+                require(legacy.lights().getFirst().stableId() == held.stableId()
+                                && direct.lights().getFirst().stableId() == held.stableId(),
+                        "CAMERA_HELD prefix was lost at cap=" + cap);
+            }
+        }
+
+        // 2. Concurrent unlocked snapshots under live publishAccepted/recordBlockChange/removeSectionIfOwner.
+        AdvancedLightRegistry concurrentRegistry = new AdvancedLightRegistry();
+        Object concurrentWorld = new Object();
+        LightWorldToken concurrentToken = concurrentRegistry.openWorld(concurrentWorld, DIMENSION);
+        concurrentRegistry.publishDynamicFrame(concurrentToken, List.of(
+                held.withGeneration(concurrentToken.generation())
+        ), 1);
+        AtomicBoolean stop = new AtomicBoolean(false);
+        AtomicReference<Throwable> threadError = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(4);
+
+        Thread staticWriter = new Thread(() -> {
+            started.countDown();
+            try {
+                for (int step = 0; !stop.get() && step < 400; step++) {
+                    long key = step % 8;
+                    LightSectionTask task = concurrentRegistry.beginSectionTask(
+                            concurrentWorld, DIMENSION, key);
+                    Map<Integer, LightTemplate> entries = new HashMap<>();
+                    for (int i = 0; i < 8; i++) {
+                        entries.put(i, exactTemplate(50 + i, key * 16.0 + i, 0.5, -10.0, 5.0F, 1.5F));
+                    }
+                    concurrentRegistry.publishAccepted(candidate(task, entries));
+                    if ((step & 7) == 0) {
+                        concurrentRegistry.removeSectionIfOwner(concurrentWorld, key, task.ownerToken());
+                    }
+                }
+            } catch (Throwable failure) {
+                threadError.compareAndSet(null, failure);
+            }
+        }, "metallum-l3-static-writer");
+
+        Thread overrideWriter = new Thread(() -> {
+            started.countDown();
+            try {
+                for (int step = 0; !stop.get() && step < 500; step++) {
+                    long key = step % 8;
+                    int localIndex = step % 16;
+                    concurrentRegistry.recordBlockChange(
+                            concurrentWorld,
+                            DIMENSION,
+                            key,
+                            localIndex,
+                            800_000L + (key << 12) + localIndex,
+                            (step & 1) == 0
+                                    ? exactTemplate(120, key * 16.0 + localIndex, 1.5, -12.0, 6.0F, 2.0F)
+                                    : null
+                    );
+                }
+            } catch (Throwable failure) {
+                threadError.compareAndSet(null, failure);
+            }
+        }, "metallum-l3-override-writer");
+
+        Thread directReader = new Thread(() -> {
+            started.countDown();
+            try {
+                DirectLightFrustum readerView = directLightFrustum(Matrix4.identity());
+                for (int step = 0; !stop.get() && step < 600; step++) {
+                    LightFrameSnapshot snap = concurrentRegistry.snapshotForFrameIfHealthy(
+                            readerView, 32, 32
+                    );
+                    if (snap != null) {
+                        require(snap.lights().size() <= 32
+                                        && snap.staticLightCount() + snap.dynamicLightCount()
+                                        == snap.lights().size(),
+                                "concurrent direct snapshot produced inconsistent counts");
+                    }
+                }
+            } catch (Throwable failure) {
+                threadError.compareAndSet(null, failure);
+            }
+        }, "metallum-l3-direct-reader");
+
+        Thread legacyReader = new Thread(() -> {
+            started.countDown();
+            try {
+                for (int step = 0; !stop.get() && step < 600; step++) {
+                    LightFrameSnapshot snap = concurrentRegistry.snapshotForFrame(
+                            0.0, 0.0, 0.0, 32, 16
+                    );
+                    require(snap.lights().size() <= 32
+                                    && snap.staticLightCount() + snap.dynamicLightCount()
+                                    == snap.lights().size(),
+                            "concurrent legacy snapshot produced inconsistent counts");
+                }
+            } catch (Throwable failure) {
+                threadError.compareAndSet(null, failure);
+            }
+        }, "metallum-l3-legacy-reader");
+
+        staticWriter.start();
+        overrideWriter.start();
+        directReader.start();
+        legacyReader.start();
+        try {
+            require(started.await(5L, TimeUnit.SECONDS), "concurrent snapshot threads did not start");
+            staticWriter.join(10_000L);
+            overrideWriter.join(10_000L);
+            stop.set(true);
+            directReader.join(10_000L);
+            legacyReader.join(10_000L);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("concurrent unlocked snapshot test interrupted", exception);
+        } finally {
+            stop.set(true);
+        }
+        require(threadError.get() == null
+                        && !staticWriter.isAlive()
+                        && !overrideWriter.isAlive()
+                        && !directReader.isAlive()
+                        && !legacyReader.isAlive(),
+                "concurrent unlocked snapshot stress failed: " + threadError.get());
+
+        // 3. Health failClosed/reset gate remains strict under snapshotForFrameIfHealthy.
+        concurrentRegistry.failClosed("unlocked fail-closed check", null);
+        require(concurrentRegistry.snapshotForFrameIfHealthy(frustum, 32, 32) == null
+                        && concurrentRegistry.snapshotForFrameIfHealthy(0.0, 0.0, 0.0, 32, 16) == null,
+                "unhealthy registry returned a snapshot");
+        concurrentRegistry.resetAdmissionHealth();
+        concurrentRegistry.openWorld(concurrentWorld, DIMENSION);
+        require(concurrentRegistry.snapshotForFrameIfHealthy(frustum, 32, 32) != null,
+                "reset healthy registry failed to resume snapshots");
+        AdvancedLightingRuntime.reset();
+    }
+
     private static LightSectionCandidate candidate(
             final LightSectionTask task,
             final Map<Integer, LightTemplate> lights
@@ -1943,6 +2909,13 @@ public final class AdvancedLightRegistryTests {
     }
 
     private static DirectLightFrustum directLightFrustum(final Matrix4 view) {
+        return directLightFrustum(view, FrameState.CameraPosition.ORIGIN);
+    }
+
+    private static DirectLightFrustum directLightFrustum(
+            final Matrix4 view,
+            final FrameState.CameraPosition camera
+    ) {
         Matrix4 projection = perspective90Projection(0.1, 100.0);
         FrameState.Transforms transforms = new FrameState.Transforms(
                 Matrix4.identity(),
@@ -1954,7 +2927,7 @@ public final class AdvancedLightRegistryTests {
         );
         return DirectLightFrustum.from(new FrameCapture(
                 transforms,
-                FrameState.CameraPosition.ORIGIN,
+                camera,
                 1.0 / 60.0,
                 0.1,
                 100.0,

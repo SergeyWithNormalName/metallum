@@ -19,6 +19,9 @@ public final class VoxelShapeRegistry {
     public static final int FAST_PATH_ID = 0;
     public static final int MAX_PROXIES = 4096;
     public static final int MAX_BOXES_PER_PROXY = 16;
+    // The reserved entry (ID 0) has no boxes. See serializeGpuPayload().
+    public static final int MAX_GPU_PAYLOAD_BYTES = 16 + MAX_PROXIES * 8
+            + (MAX_PROXIES - 1) * MAX_BOXES_PER_PROXY * 32;
     private static final double EPSILON = 1.0e-6;
 
     public record Box(

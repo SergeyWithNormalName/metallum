@@ -36,8 +36,31 @@ public record CloudShadowFrameState(
         long patternGeneration,
         boolean directShadowEnabled,
         boolean skyReflectionEnabled,
-        boolean enabled
+        boolean enabled,
+        float starSin,
+        float starCos,
+        float starRadiance
 ) {
+    // Approximate the energy of the fading sunset fan over a dark sky.
+    // Its RGB stays saturated long after the visible band has narrowed.
+    public float waterHorizonWeight() {
+        return horizonStrength * horizonStrength;
+    }
+
+    /** Same lunar transition as the full-detail water shader. */
+    public float waterNightWeight(EnvironmentDescriptor environment) {
+        if (!skyReflectionEnabled || !environment.moon()) return 0.0f;
+        float t = Math.clamp((Math.abs(environment.toLightY()) - 0.03f) / 0.29f, 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t) * (1.0f - waterHorizonWeight());
+    }
+
+    // The night sky disc can be pure black while sky irradiance is still nonzero.
+    // Use a small scattered component for water only. Leave authored skies intact.
+    public float waterSkyFloor(EnvironmentDescriptor environment) {
+        float peak = Math.max(skyRed, Math.max(skyGreen, skyBlue));
+        return 0.085f * waterNightWeight(environment) * Math.max(0.0f, 1.0f - 24.0f * peak);
+    }
+
     public static final CloudShadowFrameState DISABLED = new CloudShadowFrameState(
             CloudShadowMode.NONE,
             0.0f,
@@ -64,7 +87,10 @@ public record CloudShadowFrameState(
             0L,
             false,
             false,
-            false
+            false,
+            0.0f,
+            1.0f,
+            0.0f
     );
 
     public CloudShadowFrameState {
@@ -89,6 +115,26 @@ public record CloudShadowFrameState(
             final float partialTick,
             final EnvironmentDescriptor environment,
             final CloudShadowSource source
+    ) {
+        return extract(cloudStatus, cloudHeight, cloudColorArgb, skyColorArgb, horizonColorArgb,
+                cloudRangeChunks, gameTime, partialTick, environment, source,
+                0.0f, 0.0f, 0.0f);
+    }
+
+    public static CloudShadowFrameState extract(
+            final CloudStatus cloudStatus,
+            final float cloudHeight,
+            final int cloudColorArgb,
+            final int skyColorArgb,
+            final int horizonColorArgb,
+            final int cloudRangeChunks,
+            final long gameTime,
+            final float partialTick,
+            final EnvironmentDescriptor environment,
+            final CloudShadowSource source,
+            final float starAngle,
+            final float starBrightness,
+            final float rainBrightness
     ) {
         if (environment == null || environment.profile() != EnvironmentDescriptor.Profile.CELESTIAL) {
             return DISABLED;
@@ -121,6 +167,18 @@ public record CloudShadowFrameState(
 
         float offsetX = CloudShadowPolicy.computeCloudOffsetX(gameTime, partialTick, width);
         float offsetZ = CloudShadowPolicy.computeCloudOffsetZ();
+        boolean starsVisible = Float.isFinite(starAngle) && Float.isFinite(starBrightness)
+                && starBrightness > 0.0f && Float.isFinite(rainBrightness) && rainBrightness > 0.0f;
+        float starSin = starsVisible ? (float) Math.sin(starAngle) : 0.0f;
+        float starCos = starsVisible ? (float) Math.cos(starAngle) : 1.0f;
+        float starBrightnessClamped = starsVisible ? Math.min(1.0f, starBrightness) : 0.0f;
+        // Vanilla sends brightness in both RGB and the star quad's additive alpha.
+        float starRadiance = LinearColor.srgbToLinearChannel(starBrightnessClamped)
+                * starBrightnessClamped * Math.clamp(rainBrightness, 0.0f, 1.0f);
+        // At twilight the reflected signal falls below the visible sky gradient.
+        // Fade it here so water fragments can skip the atlas until stars are legible.
+        float starFade = Math.clamp((starRadiance - 0.005f) / 0.013f, 0.0f, 1.0f);
+        starRadiance *= starFade * starFade * (3.0f - 2.0f * starFade);
 
         return new CloudShadowFrameState(
                 mode,
@@ -148,7 +206,10 @@ public record CloudShadowFrameState(
                 sourceAvailable ? source.generation() : 0L,
                 cloudsEnabled && environment.sunShadowEligible(),
                 true,
-                cloudsEnabled
+                cloudsEnabled,
+                starSin,
+                starCos,
+                starsVisible ? starRadiance : 0.0f
         );
     }
 }

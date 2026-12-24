@@ -87,6 +87,14 @@ def require_tokens(value: str, tokens: tuple[str, ...], label: str) -> None:
         require(token in value, f"{label} token is missing: {token!r}")
 
 
+def overlay_transport_digest(root: Path) -> str:
+    overlay = strict_object(root / "benchmark/gi/g6-topology-successor-extended-tests-v1.json")
+    digest = overlay.get("transport_metal_sha256")
+    require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+            "six-face Metal overlay digest is invalid")
+    return digest
+
+
 def verify_manifest(root: Path) -> dict[str, Any]:
     manifest = exact_keys(strict_object(root / MANIFEST), {
         "schema_version", "id", "stage", "status", "decision",
@@ -125,9 +133,34 @@ def verify_manifest(root: Path) -> dict[str, Any]:
         "src/test/java/com/metallum/client/gi/semantic/GiSemanticCpuTests.java",
         "src/test/java/com/metallum/client/gi/source/GiDynamicSourceInjectionTests.java",
     }, "topology successor current runtime sources")
+    # The historical manifest remains byte-identical. The overlay identifies current
+    # capture, transport and test sources without attesting new runtime evidence.
+    overlay = exact_keys(strict_object(root / "benchmark/gi/g6-topology-successor-extended-tests-v1.json"), {
+        "schema_version", "id", "status", "base_manifest_sha256",
+        "capture_scope_sha256", "transport_metal_sha256", "tests",
+    }, "topology extended-test overlay")
+    require((overlay["schema_version"], overlay["id"], overlay["status"]) == (
+        1, "gi-g6-topology-successor-extended-tests-v1", "SIX_FACE_SOURCE_RUNTIME_EVIDENCE_PENDING"),
+        "extended-test overlay identity or evidence boundary differs")
+    require(overlay["base_manifest_sha256"] == sha256(root / MANIFEST),
+            "extended-test overlay does not bind the unchanged historical manifest")
+    extended_tests = exact_keys(overlay["tests"], {
+        "src/test/java/com/metallum/client/gi/semantic/GiSemanticCpuTests.java",
+        "src/test/java/com/metallum/client/gi/source/GiDynamicSourceInjectionTests.java",
+    }, "topology extended-test sources")
     for relative, digest in runtime_sources.items():
         require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
                 f"runtime source digest is invalid: {relative}")
+        if relative == "src/main/java/com/metallum/client/gi/capture/GiSemanticCaptureScope.java":
+            digest = overlay["capture_scope_sha256"]
+            require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+                    "material capture overlay digest is invalid")
+        elif relative in extended_tests:
+            entry = exact_keys(extended_tests[relative], {"base_sha256", "current_sha256"}, relative)
+            require(entry["base_sha256"] == digest, f"extended-test base differs: {relative}")
+            digest = entry["current_sha256"]
+            require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+                    f"extended-test digest is invalid: {relative}")
         require(sha256(root / relative) == digest,
                 f"topology successor runtime source drifted: {relative}")
 
@@ -184,7 +217,9 @@ def verify_runtime_sources(root: Path, manifest: dict[str, Any]) -> None:
     semantic_reservation = source(root, "src/main/java/com/metallum/client/gi/semantic/GiSemanticSectionReservation.java")
     semantic_snapshot = source(root, "src/main/java/com/metallum/client/gi/semantic/GiSemanticSectionSnapshot.java")
     metal = source(root, "src/main/metal/MetallumGiTransport.metal")
-    native = source(root, "src/main/native/MetallumNative.swift")
+    semantic = source(root, "src/main/native/gi/GiSemantic.swift")
+    direct = source(root, "src/main/native/gi/GiDirectSource.swift")
+    native = source(root, "src/main/native/gi/GiLive.swift")
     field_tests = source(root, "src/test/java/com/metallum/client/gi/field/GiFieldTests.java")
     transport_tests = source(root, "src/test/java/com/metallum/client/gi/transport/GiTransportCpuTests.java")
     semantic_tests = source(root, "src/test/java/com/metallum/client/gi/semantic/GiSemanticCpuTests.java")
@@ -223,24 +258,29 @@ def verify_runtime_sources(root: Path, manifest: dict[str, Any]) -> None:
         "GiLiveLayout.FORM_WEIGHT_NORMALIZATION",
     ), "G6 successor transport upload")
 
+    # The current source now gathers six oriented faces; the manifest's old
+    # quadrature describes historical evidence only, not this transport path.
+    require(overlay_transport_digest(root) == sha256(root / "src/main/metal/MetallumGiTransport.metal"),
+            "current six-face Metal transport drifted from its explicit overlay")
     require_tokens(metal, (
-        "metallumGiTransportAxisBinSolidAngle = 0.8054316831613232f",
-        "metallumGiTransportEdgeBinSolidAngle = 0.48157053442524556f",
-        "metallumGiTransportCornerBinSolidAngle = 0.24436676278603597f",
-        "metallum_gi_transport_direction_solid_angle", "formWeight = formDirectionWeight",
-        "confidenceWeight = confidenceDirectionWeight",
-        "metallumGiTransportPi * formWeight * sourceSupport",
-    ), "shared frozen/live Metal form-factor")
-    require(metal.count("metallumGiTransportPi * formWeight * sourceSupport") == 2,
-            "frozen and live transport do not share the projected form factor")
+        "metallum_gi_transport_gather_patch", "metallum_gi_live_gather_faces",
+        "sourceCell.faceWeights[face] == 0u", "sourceFaceEnergy.read(",
+        "metallum_gi_transport_rectangle_solid_angle", "metallum_gi_transport_surface_segment",
+    ), "six-face frozen/live transport")
+    require(metal.count("rho * (1.0f / metallumGiTransportPi)") == 2,
+            "frozen and live six-face paths do not share rho/pi energy conversion")
 
-    require(native.count("cellSizes = [1, 4, 8]") >= 2
+    require("cellSizes = [1, 4, 8]" in semantic and "cellSizes = [1, 4, 8]" in direct
             and "cellSizes = [Int32(1), Int32(4), Int32(8)]" in native,
             "Swift semantic/direct/live grids do not agree on [1,4,8]")
-    require(native.count("formWeightNormalization = Float(5.463719420620535)") >= 2,
+    frozen = source(root, "src/main/native/gi/GiTransport.swift")
+    require_tokens(frozen, ("encoder.waitForFence(fence)", "encoder.updateFence(fence)"),
+                   "frozen single-dispatch synchronization")
+    require_tokens(native, ("encoder.memoryBarrier(scope: .textures)",), "live multi-pass synchronization")
+    require(all("formWeightNormalization = Float(5.463719420620535)" in unit for unit in (frozen, native)),
             "Swift frozen/live contexts do not agree on projected normalization")
     require(native.count("let cellSize = Self.cellSizes[cascade]") >= 2
-            and "1 << (cascade + 1)" not in native,
+            and all("1 << (cascade + 1)" not in unit for unit in (semantic, direct, native)),
             "Swift live remap/receiver scale still assumes historical [2,4,8]")
 
     require_tokens(field_tests, (
@@ -284,7 +324,8 @@ def verify_runtime_sources(root: Path, manifest: dict[str, Any]) -> None:
     require_tokens(transport_tests, (
         "GiTransportLayout.CELL_SIZE_BLOCKS == 1",
         "computedFormWeightNormalization()", "computedConfidenceWeightNormalization()",
-        "projected-solid-angle quadrature",
+        "exact rectangular solid angle disagrees with surface integration",
+        "four patches duplicated or discarded solid angle",
     ), "G4 successor numerical unit coverage")
 
 

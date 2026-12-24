@@ -8,7 +8,9 @@ import com.metallum.client.gi.source.GiDirectSourceLayout;
 import com.metallum.client.gi.source.GiDynamicSourceSnapshot;
 import com.metallum.client.lighting.AdvancedLightRegistry;
 import com.metallum.client.lighting.EnvironmentDescriptor;
+import com.metallum.client.lighting.LightWorldToken;
 import com.metallum.client.metal.render.bridge.MetalNativeBridge;
+import net.minecraft.core.SectionPos;
 import org.jspecify.annotations.Nullable;
 
 import java.lang.foreign.MemorySegment;
@@ -20,13 +22,86 @@ public final class GiLiveCoordinator implements AutoCloseable {
     public static final int STATUS_NO_WORK = 0;
     /** A compatible successor is deferred; the last proven receiver history remains usable. */
     public static final int STATUS_RETAINED_HISTORY = 2;
+    /** Typed Metal timeout/OOM recovery is waiting through a bounded submit backoff. */
+    public static final int STATUS_RECOVERY_COOLDOWN = -12;
     public static final int STATUS_INPUT_NOT_READY = -7;
     public static final int STATUS_ASYNC_COMPLETION_FAILED = -11;
     static final int FULL_RESET_STABLE_PUBLICATION_SUBMITS = 10;
-    public static final long G2_G3_ACCOUNTED_BYTES = 19_476_392L;
-    public static final long TOTAL_BUDGET_BYTES = 25_165_824L;
+    // A placed light reaches at most 12.75 blocks from its center. A dense
+    // aggregate can add the diagonal between block centers in an 8-block cell.
+    private static final int BLOCK_SOURCE_SECTION_PAD = 26;
+    public static final long G2_G3_ACCOUNTED_BYTES = 19_476_392L
+            + GiDirectSourceLayout.STATIC_QUERY_BATCH_ACCOUNTED_BYTES
+            + com.metallum.client.gi.semantic.GiCoarseTopology.CPU_BYTES
+            + 4_833_280L; // G3 proof packet growth plus persistent fine proof buffers.
+    /** Resident census includes persistent packets and topology; it excludes retired contexts. */
+    public static final long RESIDENT_BUDGET_BYTES = 32L * 1024L * 1024L;
+    /** Approved peak allowance includes one retiring G3/G6 native generation. */
+    public static final long TOTAL_BUDGET_BYTES = 48L * 1024L * 1024L;
     private static final boolean LATENCY_DIAGNOSTICS_ENABLED =
             "1".equals(System.getenv("METALLUM_BENCHMARK"));
+    private static final boolean REFLECTION_MOTION_EPOCH_DIAGNOSTIC =
+            "1".equals(System.getenv("METALLUM_REFLECTION_COVERAGE_MOTION_DIAGNOSTIC"));
+    private static volatile String reflectionMotionDiagnosticPhase = "ROUTE_SETUP";
+    private static volatile int reflectionMotionDiagnosticPhaseFrame = -1;
+    private static volatile double reflectionMotionDiagnosticCameraX;
+    private static volatile double reflectionMotionDiagnosticCameraY;
+    private static volatile double reflectionMotionDiagnosticCameraZ;
+    private static final boolean COVERAGE_TRACE_ENABLED = coverageTraceEnabled(
+            LATENCY_DIAGNOSTICS_ENABLED, System.getenv("METALLUM_GI_LIVE_COVERAGE_TRACE"));
+    static final int COVERAGE_TRACE_MAX_ROWS = 512;
+    @Nullable private static final CoverageTraceReceiver COVERAGE_TRACE_RECEIVER =
+            COVERAGE_TRACE_ENABLED ? CoverageTraceReceiver.parse(
+                    System.getenv("METALLUM_GI_COVERAGE_RECEIVER")) : null;
+
+    /** Read-only phase stamp used only by the opt-in reflection motion diagnostic. */
+    public static void setReflectionMotionDiagnosticFrame(
+            final String phase, final int phaseFrame, final double cameraX,
+            final double cameraY, final double cameraZ
+    ) {
+        if (!REFLECTION_MOTION_EPOCH_DIAGNOSTIC) return;
+        reflectionMotionDiagnosticPhase = Objects.requireNonNull(phase, "phase");
+        reflectionMotionDiagnosticPhaseFrame = phaseFrame;
+        reflectionMotionDiagnosticCameraX = cameraX;
+        reflectionMotionDiagnosticCameraY = cameraY;
+        reflectionMotionDiagnosticCameraZ = cameraZ;
+    }
+
+    /** Configured rendered surface point and exact Sodium axis face code, 1..6. */
+    record CoverageTraceReceiver(double x, double y, double z, int faceCode) {
+        CoverageTraceReceiver {
+            if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+                    || faceCode < 1 || faceCode > 6) {
+                throw new IllegalArgumentException("Invalid GI coverage receiver x,y,z,faceCode");
+            }
+        }
+
+        static @Nullable CoverageTraceReceiver parse(final @Nullable String value) {
+            if (value == null || value.isBlank()) return null;
+            String[] parts = value.split(",", -1);
+            if (parts.length != 4) {
+                throw new IllegalArgumentException("GI coverage receiver requires x,y,z,faceCode");
+            }
+            return new CoverageTraceReceiver(Double.parseDouble(parts[0].strip()),
+                    Double.parseDouble(parts[1].strip()), Double.parseDouble(parts[2].strip()),
+                    Integer.parseInt(parts[3].strip()));
+        }
+
+        long footprint(final int originX, final int originY, final int originZ) {
+            int axis = (faceCode - 1) / 2;
+            double normal = (faceCode & 1) == 1 ? -1.0 : 1.0;
+            // Mirror the vertex receiver's world-space inward face offset before lookup.
+            double localX = (x - (axis == 0 ? normal / 1024.0 : 0.0) - originX)
+                    / (GiLiveLayout.EDGE * GiDirectSourceLayout.cellSizeBlocks(0));
+            double localY = (y - (axis == 1 ? normal / 1024.0 : 0.0) - originY)
+                    / (GiLiveLayout.EDGE * GiDirectSourceLayout.cellSizeBlocks(0));
+            double localZ = (z - (axis == 2 ? normal / 1024.0 : 0.0) - originZ)
+                    / (GiLiveLayout.EDGE * GiDirectSourceLayout.cellSizeBlocks(0));
+            if (localX < 0.0 || localX >= 1.0 || localY < 0.0 || localY >= 1.0
+                    || localZ < 0.0 || localZ >= 1.0) return 0L;
+            return GiLiveReceiverShaderPatcher.exactTrilinearFootprintMask(localX, localY, localZ);
+        }
+    }
 
     private enum EpochTransition {
         PROVISIONAL(false, true),
@@ -56,6 +131,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
     private final GiLiveLatencyTracker latency = new GiLiveLatencyTracker();
     private final GiLiveDirtyScheduler scheduler = new GiLiveDirtyScheduler();
     private final GiLiveCompletionTracker completion = new GiLiveCompletionTracker();
+    private final GiLiveRecoveryPolicy recoveryPolicy = new GiLiveRecoveryPolicy();
     private final int[] drainedBricks = new int[GiLiveLayout.MAX_BRICKS_PER_SUBMIT];
     private final GiLiveUpdateClass[] drainedClasses =
             new GiLiveUpdateClass[GiLiveLayout.MAX_BRICKS_PER_SUBMIT];
@@ -64,10 +140,16 @@ public final class GiLiveCoordinator implements AutoCloseable {
     private final long[] coalescedMasks = new long[GiLiveLayout.CASCADE_COUNT];
     private final long[] observedAffectedMasks = new long[GiLiveLayout.CASCADE_COUNT];
     private final long[] deferredAffectedMasks = new long[GiLiveLayout.CASCADE_COUNT];
+    private final long[] reducedSourceMasks = new long[GiLiveLayout.CASCADE_COUNT];
+    private final long[] receiverReductionMasks = new long[GiLiveLayout.CASCADE_COUNT];
+    private final long[] reductionSections = new long[AdvancedLightRegistry.GI_REDUCTION_HISTORY_LIMIT];
+    @Nullable private LightWorldToken handledReductionWorld;
+    private long handledReductionEpoch;
     private final long[] exactMasks = new long[GiLiveLayout.CASCADE_COUNT];
     private final long[] handoffRetainedMasks = new long[GiLiveLayout.CASCADE_COUNT];
     private final long[] authoritativeBaseExactMasks = new long[GiLiveLayout.CASCADE_COUNT];
     private final long[] observedBrickStamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+    private final long[] observedGeometryMutations = new long[GiLiveLayout.CASCADE_COUNT];
     private final int[] observedOrigins = new int[GiLiveLayout.CASCADE_COUNT * 3];
     /** World grid currently owned by each physical receiver-atlas cascade. */
     private final int[] receiverOrigins = new int[GiLiveLayout.CASCADE_COUNT * 3];
@@ -75,7 +157,8 @@ public final class GiLiveCoordinator implements AutoCloseable {
     private final int[] scrollDeltaYBlocks = new int[GiLiveLayout.CASCADE_COUNT];
     private final int[] scrollDeltaZBlocks = new int[GiLiveLayout.CASCADE_COUNT];
     private final boolean[] scrollCascade = new boolean[GiLiveLayout.CASCADE_COUNT];
-    private final boolean[] cascadePrepared = new boolean[GiLiveLayout.CASCADE_COUNT];
+    private final GiLiveCascadePreparationState cascadePreparation =
+            new GiLiveCascadePreparationState();
     private final boolean[] authoritativeMask = new boolean[GiLiveLayout.CASCADE_COUNT];
     private final GiDirectSourceCoordinator.LiveSource[] authoritativeSources =
             new GiDirectSourceCoordinator.LiveSource[GiLiveLayout.CASCADE_COUNT];
@@ -85,6 +168,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
     private GiLiveLayout.ResetKind activeResetKind = GiLiveLayout.ResetKind.EXPLICIT;
     private boolean activeEpochAuthoritative;
     private boolean preserveExact;
+    private int resetCascadeHistoryMask;
     private int nextCascadeToEnqueue;
     private long nextEpochVersion;
     private long logicalSourceTick;
@@ -102,6 +186,11 @@ public final class GiLiveCoordinator implements AutoCloseable {
     private long lastFullResetStableSubmit = -1L;
     private boolean admissionLogged;
     private boolean receiverOriginsKnown;
+    private boolean geometryStampBaselineValid;
+    /** Sticky geometry replay debt, cleared only by a current full G6 cascade receipt. */
+    private long pendingGeometryDebtCascadeMask;
+    private final long[] geometryDebtSerials = new long[GiLiveLayout.CASCADE_COUNT];
+    private final long[] geometryPlanSerials = new long[GiLiveLayout.CASCADE_COUNT];
 
     // Low-frequency reset/scroll receipts. These primitives let the benchmark distinguish an
     // upstream G3 source wait from G6 remap/admission/completion without allocating per-frame
@@ -117,6 +206,11 @@ public final class GiLiveCoordinator implements AutoCloseable {
     private long latencyStartG3Completed = -1L;
     private int latencyStartG3Pending = -1;
     private int latencyStartG3InFlight = -1;
+    private long coverageTraceSubmitIndex = -1L;
+    private long coverageTraceFirstAffected = -1L;
+    private int coverageTraceRows;
+    private long coverageTraceDropped;
+    private boolean coverageTraceSourceMaskExact;
 
     private boolean observed;
     @Nullable private String observedDimension;
@@ -153,17 +247,45 @@ public final class GiLiveCoordinator implements AutoCloseable {
             throw new IllegalStateException("Native G6 live context creation returned null");
         }
         long accounted = accountedBytes();
-        if (accounted > TOTAL_BUDGET_BYTES) {
+        if (accounted > RESIDENT_BUDGET_BYTES) {
             this.resources.close();
             throw new IllegalStateException(
-                    "G6 memory census exceeds the 24 MiB cap: " + accounted
-                            + " > " + TOTAL_BUDGET_BYTES
+                    "G6 resident memory census exceeds the 32 MiB cap: " + accounted
+                            + " > " + RESIDENT_BUDGET_BYTES
             );
         }
     }
 
     /** Encodes one bounded brick batch and grants one allowance per renderer/source tick. */
     public int observeAndEncode(
+            final MemorySegment commandBuffer,
+            final MemorySegment fence,
+            final int inFlightSlot,
+            final GiSemanticTransportFieldView field,
+            final GiDynamicSourceSnapshot dynamic,
+            final EnvironmentDescriptor environment,
+            final AdvancedLightRegistry registry,
+            final long inputSourceTick,
+            final long submitIndex
+    ) {
+        try {
+            return observeAndEncodeCurrent(commandBuffer, fence, inFlightSlot, field, dynamic,
+                    environment, registry, inputSourceTick, submitIndex);
+        } catch (AdmissionFailure failure) {
+            return recoverRejectedAdmission(failure.status, submitIndex);
+        }
+    }
+
+    private static final class AdmissionFailure extends RuntimeException {
+        private final int status;
+
+        private AdmissionFailure(final int status) {
+            super("Native G6 invalidation failed with status " + status);
+            this.status = status;
+        }
+    }
+
+    private int observeAndEncodeCurrent(
             final MemorySegment commandBuffer,
             final MemorySegment fence,
             final int inFlightSlot,
@@ -184,7 +306,10 @@ public final class GiLiveCoordinator implements AutoCloseable {
             throw new IllegalArgumentException("Invalid G6 submission input");
         }
         requireDynamicWorld(field, dynamic);
+        java.util.Arrays.fill(this.receiverReductionMasks, 0L);
+        if (COVERAGE_TRACE_ENABLED) this.coverageTraceSubmitIndex = submitIndex;
         advanceSourceTick(inputSourceTick);
+        observeGeometryChanges(field);
         long staticEpoch = this.direct.observedLiveStaticSourceEpoch();
         boolean staticHealthy = this.direct.liveStaticSourceObservationIsCurrent(
                 registry, field.world().dimensionId()
@@ -194,12 +319,46 @@ public final class GiLiveCoordinator implements AutoCloseable {
         // not to a newer raw descriptor which the attached direct field cannot yet serve.
         long environmentDigest = this.direct.observedLiveEnvironmentDigest();
         GiLiveGpuResources.Stats stats = this.resources.stats();
-        int retirementStatus = retirePendingBatch(stats);
+        if (this.recoveryPolicy.coolingDown(submitIndex)) {
+            publishFinalTelemetry(stats);
+            return STATUS_RECOVERY_COOLDOWN;
+        }
+        if (this.recoveryPolicy.finishCooldownIfDue(submitIndex)) {
+            this.completion.resetFailureStreak();
+        }
+        int retirementStatus = retirePendingBatch(stats, submitIndex);
         if (retirementStatus != GiLiveLayout.STATUS_OK) {
             publishFinalTelemetry(this.resources.stats());
             return retirementStatus;
         }
+        traceCoverageSnapshot(stats, "POST_RETIRE");
+        LightWorldToken lightWorld = dynamic.epoch().world();
+        long reductionEpoch = registry.blockLightReductionEpochForGi(lightWorld);
+        boolean reductionPending = reductionEpoch > 0L
+                && (!lightWorld.equals(this.handledReductionWorld)
+                || reductionEpoch > this.handledReductionEpoch);
+        boolean scopeReductionToPhysicalGrid = false;
+        if (reductionPending) {
+            // While G3 and an older atlas writer converge, suppress the spatial
+            // reach of reductions on the grids that terrain is actually sampling.
+            if (stats.buildInFlight() || !staticHealthy || staticEpoch < reductionEpoch
+                    || !this.direct.copyObservedLiveAffectedBrickMasks(
+                            field, staticEpoch, environmentDigest, dynamic.epoch().sourceEpoch(),
+                            dynamic.sourceHash(), this.reducedSourceMasks)) {
+                publishFinalTelemetry(stats);
+                return prepareReceiverReductionMasks(field, registry, lightWorld, stats.receiverVisibleMask())
+                        ? STATUS_RETAINED_HISTORY : STATUS_INPUT_NOT_READY;
+            }
+            for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+                this.reducedSourceMasks[cascade] = expandTransportHalo(this.reducedSourceMasks[cascade]);
+            }
+            if (!sameObservedOrigins(field) || !receiverOriginsMatch(field)) {
+                scopeReductionToPhysicalGrid = prepareReceiverReductionMasks(
+                        field, registry, lightWorld, stats.receiverVisibleMask());
+            }
+        }
         if (!sourceEnvironmentIdentityReady(environmentDigest)) {
+            traceCoverageSnapshot(stats, "G3_ENVIRONMENT_UNAVAILABLE");
             // A temporarily unavailable G3 identity cannot authorize new transport work.  A
             // same-world, same-grid atlas is nevertheless still a spatially valid last-proven
             // receiver history: keep it visible while recording a conservative full reset for
@@ -235,10 +394,10 @@ public final class GiLiveCoordinator implements AutoCloseable {
             clearDeferredObservation();
         }
         reconcileExactReadyMasks(stats);
-        boolean changed = observationChanged(
+        boolean changed = reductionPending || observationChanged(
                 field, dynamic, staticEpoch, staticHealthy, environmentDigest
         );
-        if (changed) {
+        if (changed && !reductionPending) {
             GiLiveUpdateClass pendingClass = classifyObservation(
                     field, dynamic, staticEpoch, staticHealthy, environmentDigest
             );
@@ -283,8 +442,13 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 ) ? STATUS_RETAINED_HISTORY : STATUS_INPUT_NOT_READY;
             }
             beginObservedUpdate(
-                    field, dynamic, staticEpoch, staticHealthy, environmentDigest, submitIndex
+                    field, dynamic, staticEpoch, staticHealthy, environmentDigest, submitIndex,
+                    reductionPending, scopeReductionToPhysicalGrid
             );
+            if (reductionPending) {
+                this.handledReductionWorld = lightWorld;
+                this.handledReductionEpoch = reductionEpoch;
+            }
             stats = this.resources.stats();
         } else {
             clearDeferredObservation();
@@ -295,11 +459,19 @@ public final class GiLiveCoordinator implements AutoCloseable {
         publishFinalTelemetry(stats);
         if (stats.buildInFlight()) return GiLiveLayout.STATUS_BUSY;
 
-        if (shouldEncodeProvisionalNearScrollRemap(
+        long dynamicEpoch = dynamic.epoch().sourceEpoch();
+        long dynamicHash = dynamic.sourceHash();
+        GiDirectSourceCoordinator.LiveSource available = staticHealthy
+                ? firstAvailableSource(
+                        commandBuffer, fence, dynamicEpoch, dynamicHash, inputSourceTick,
+                        submitIndex
+                ) : null;
+        boolean compatibleSource = available != null && sourceMatchesObservation(field, available, dynamic);
+        if (!compatibleSource && shouldEncodeProvisionalNearScrollRemap(
                 this.activeEpochAuthoritative,
                 this.activeUpdateClass,
                 this.scrollCascade[0],
-                this.cascadePrepared[0]
+                this.cascadePreparation.isPrepared(0)
         )) {
             GiLiveEpoch epoch = Objects.requireNonNull(this.activeEpoch, "activeEpoch");
             long dispatchBaseline = stats.transportDispatches();
@@ -308,11 +480,14 @@ public final class GiLiveCoordinator implements AutoCloseable {
                     commandBuffer, fence, inFlightSlot, epoch, field, 0,
                     this.requiredMasks[0]
             );
-            if (status != GiLiveLayout.STATUS_OK) return status;
+            if (!nativeSubmissionAccepted(status)) {
+                reportRejectedAdmission(status, epoch, 0, true, true, true);
+                return recoverRejectedAdmission(status, submitIndex);
+            }
             markFirstNearScrollRemap(submitIndex);
             this.workAdmissionOccurred = true;
             this.capturedBasisAvailable = false;
-            this.cascadePrepared[0] = true;
+            this.cascadePreparation.markAcceptedAdmission(0);
             advanceReceiverOrigin(epoch, 0);
             this.completion.admit(
                     0, 0, true, 0L, epoch.version(),
@@ -322,37 +497,26 @@ public final class GiLiveCoordinator implements AutoCloseable {
             return status;
         }
 
-        long dynamicEpoch = dynamic.epoch().sourceEpoch();
-        long dynamicHash = dynamic.sourceHash();
-        GiDirectSourceCoordinator.LiveSource available = staticHealthy
-                ? firstAvailableSource(
-                        commandBuffer, fence, dynamicEpoch, dynamicHash, inputSourceTick,
-                        submitIndex
-                ) : null;
         if (available == null) {
+            traceCoverageSnapshot(stats, "G3_SOURCE_UNAVAILABLE");
+            // G3 source availability authorizes new writes, while native's current receiver
+            // masks authorize retained draws. A transient source gap cannot zero an already
+            // authoritative compatible receiver tuple.
             return provisionalReceiverHistoryCanBind(
                     this.activeEpochAuthoritative, this.preserveExact,
-                    this.activeUpdateClass, this.cascadePrepared[0]
-            ) ? STATUS_NO_WORK : STATUS_INPUT_NOT_READY;
+                    this.activeUpdateClass, this.cascadePreparation.isPrepared(0)
+            ) ? STATUS_NO_WORK : unavailableAuthoritativeSourceStatus(
+                    false, stats.receiverVisibleMask()
+            );
         }
-        if (!sourceMatchesObservation(field, available, dynamic)) {
+        if (!compatibleSource) {
+            traceCoverageSnapshot(stats, "G3_SOURCE_IDENTITY_MISMATCH");
             return provisionalReceiverHistoryCanBind(
                     this.activeEpochAuthoritative, this.preserveExact,
-                    this.activeUpdateClass, this.cascadePrepared[0]
-            ) ? STATUS_NO_WORK : STATUS_INPUT_NOT_READY;
-        }
-        // The source query is deliberately near-to-far, but G3 can transiently expose only an
-        // outer cascade while C0 is still rebuilding after movement. Handing that source into
-        // the authoritative epoch would discard the completed provisional C0 remap, then fail
-        // the mandatory near plan and globally zero otherwise valid receiver history. Keep the
-        // provisional tuple until the current near source can own the handoff.
-        if (shouldDeferAuthoritativeScrollHandoffUntilNearSource(
-                this.activeEpochAuthoritative,
-                this.activeUpdateClass,
-                this.cascadePrepared[0],
-                available.cascade()
-        )) {
-            return STATUS_NO_WORK;
+                    this.activeUpdateClass, this.cascadePreparation.isPrepared(0)
+            ) ? STATUS_NO_WORK : unavailableAuthoritativeSourceStatus(
+                    false, stats.receiverVisibleMask()
+            );
         }
         if (!this.activeEpochAuthoritative
                 || !matchesAuthoritative(this.activeEpoch, field, available, dynamic)) {
@@ -361,21 +525,27 @@ public final class GiLiveCoordinator implements AutoCloseable {
             publishFinalTelemetry(stats);
         }
 
-        boolean authoritativeSourceUnavailable = false;
-        boolean authoritativePlanAvailable = hasAnyAuthoritativePlan();
-        do {
-            if (!prepareNextCascadePlan(
-                    commandBuffer, fence, dynamicEpoch, dynamicHash, inputSourceTick,
+        // A compatible handoff retains the provisional near remap. A coarser cascade with a
+        // proven source can refill its atlas while the near direct field is still converging.
+        int firstUnplanned = GiLiveLayout.CASCADE_COUNT;
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            if (this.authoritativeMask[cascade]) continue;
+            int planStatus = prepareCascadePlan(
+                    cascade, commandBuffer, fence, dynamicEpoch, dynamicHash, inputSourceTick,
                     submitIndex
-            )) {
-                authoritativeSourceUnavailable = true;
-                break;
+            );
+            if (planStatus == STATUS_INPUT_NOT_READY) {
+                traceCoverageSnapshot(stats, "G3_PLAN_UNAVAILABLE");
+                firstUnplanned = Math.min(firstUnplanned, cascade);
+                if (!this.preserveExact) break;
+                continue;
             }
-            authoritativePlanAvailable = true;
-            enqueueNextCascadeIfNeeded();
-        } while (shouldContinueAuthoritativePlanning(
-                this.scheduler.pendingCount(), this.nextCascadeToEnqueue
-        ));
+            if (planStatus != GiLiveLayout.STATUS_OK) {
+                return recoverRejectedAdmission(planStatus, submitIndex);
+            }
+            enqueueCascade(cascade);
+        }
+        this.nextCascadeToEnqueue = firstUnplanned;
         // Authoritative plan refinement is synchronous and may restore a fully exact near
         // cascade from the captured basis without dispatching a brick. Sample that final
         // end-of-submit identity; otherwise continuous children can provisional-zero near every
@@ -384,12 +554,12 @@ public final class GiLiveCoordinator implements AutoCloseable {
         reconcileExactReadyMasks(stats);
         observeCompletion(stats, submitIndex);
         publishFinalTelemetry(stats);
-        if (authoritativeSourceUnavailable && this.scheduler.pendingCount() == 0) {
+        if (firstUnplanned < GiLiveLayout.CASCADE_COUNT && this.scheduler.pendingCount() == 0) {
             // With no authoritative cascade, the provisional tuple cannot authorize this frame.
             // Once any current cascade is authoritative, unplanned outer cascades remain exact
             // zero/per-brick fail-closed and the restored near mask is safe to bind visibly.
             return unavailableAuthoritativeSourceStatus(
-                    authoritativePlanAvailable, stats.receiverVisibleMask()
+                    hasAnyAuthoritativePlan(), stats.receiverVisibleMask()
             );
         }
         if (this.scheduler.pendingCount() == 0) return STATUS_NO_WORK;
@@ -415,20 +585,22 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 commandBuffer, fence, inputSourceTick
         );
         if (source == null) {
+            traceCoverageSnapshot(stats, "G3_SOURCE_RETRY");
             this.scheduler.retryBatch(epoch, this.drainedBricks, count);
             // Source ownership can advance between planning and the bounded cascade submit. The
             // retry is safe, and a compatible prepared receiver history must not blink to zero
             // for that transient miss. An authoritative scroll handoff resets the Java prepared
             // bit even though native has already remapped all three current receiver masks, so
-            // use that actual native tuple as the stronger fallback proof.
+            // use the actual native per-cascade masks as the stronger fallback proof.
             stats = this.resources.stats();
             return retrySourceHistoryCanBind(
-                    this.preserveExact, this.activeUpdateClass, this.cascadePrepared[0]
-            ) || allCascadesHaveSampleableReceiverHistory(stats.receiverVisibleMask())
+                    this.preserveExact, this.activeUpdateClass,
+                    this.cascadePreparation.isPrepared(0)
+            ) || hasSampleableReceiverHistory(stats.receiverVisibleMask())
                     ? STATUS_RETAINED_HISTORY : STATUS_INPUT_NOT_READY;
         }
         if (cascade == 0) markFirstNearSource(submitIndex);
-        boolean prepare = !this.cascadePrepared[cascade];
+        boolean prepare = this.cascadePreparation.requiresPreparation(cascade);
         long dispatchBaseline = stats.transportDispatches();
         long rejectBaseline = stats.rejectedCount();
         int status = this.resources.encodeBricks(
@@ -436,19 +608,24 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 batchMask, count, prepare ? this.requiredMasks[cascade] : 0L,
                 prepare, this.preserveExact, prepare && this.scrollCascade[cascade]
         );
-        if (status != GiLiveLayout.STATUS_OK) {
+        if (!nativeSubmissionAccepted(status)) {
+            reportRejectedAdmission(status, epoch, cascade, prepare,
+                    prepare && this.scrollCascade[cascade], false);
             this.scheduler.retryBatch(epoch, this.drainedBricks, count);
             if (prepare) {
                 // Native may have rolled a failed prepared admission back to exact zero.
                 // Conservative Java truth must never retain more coverage than native.
                 this.exactMasks[cascade] = 0L;
             }
-            return status;
+            return recoverRejectedAdmission(status, submitIndex);
         }
-        if (cascade == 0) markFirstNearAdmission(submitIndex);
+        if (cascade == 0) {
+            if (prepare && this.scrollCascade[0]) markFirstNearScrollRemap(submitIndex);
+            markFirstNearAdmission(submitIndex);
+        }
         this.workAdmissionOccurred = true;
         this.capturedBasisAvailable = false;
-        this.cascadePrepared[cascade] = true;
+        this.cascadePreparation.markAcceptedAdmission(cascade);
         if (prepare) advanceReceiverOrigin(epoch, cascade);
         this.completion.admit(
                 count, cascade, prepare, batchMask, epoch.version(),
@@ -462,7 +639,68 @@ public final class GiLiveCoordinator implements AutoCloseable {
             final MemorySegment renderEncoder, final int inFlightSlot, final boolean carrierSafe
     ) {
         assertOwnerThread();
-        return this.resources.bindVertex(renderEncoder, inFlightSlot, carrierSafe);
+        return this.resources.bindVertex(renderEncoder, inFlightSlot, carrierSafe,
+                this.receiverReductionMasks[0], this.receiverReductionMasks[1], this.receiverReductionMasks[2]);
+    }
+
+    private boolean prepareReceiverReductionMasks(
+            final GiSemanticTransportFieldView field, final AdvancedLightRegistry registry,
+            final LightWorldToken lightWorld, final int visibleMask
+    ) {
+        if (!this.receiverOriginsKnown || !sameObservedStructuralRoot(field)
+                || !hasCompatibleReceiverCascade(field) || !hasSampleableReceiverHistory(visibleMask)) {
+            return false;
+        }
+        long afterEpoch = lightWorld.equals(this.handledReductionWorld) ? this.handledReductionEpoch : 0L;
+        int count = registry.copyBlockLightReductionSectionsForGi(lightWorld, afterEpoch, this.reductionSections);
+        if (count <= 0) return false;
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            int offset = cascade * 3;
+            long affected = 0L;
+            for (int index = 0; index < count; index++) {
+                affected |= reducedSourceSectionMask(cascade, this.receiverOrigins[offset],
+                        this.receiverOrigins[offset + 1], this.receiverOrigins[offset + 2],
+                        this.reductionSections[index]);
+            }
+            this.receiverReductionMasks[cascade] = expandTransportHalo(affected);
+        }
+        return true;
+    }
+
+    static long reducedSourceSectionMask(
+            final int cascade, final int originX, final int originY, final int originZ, final long section
+    ) {
+        int span = GiDirectSourceLayout.BRICK_EDGE_CELLS * GiDirectSourceLayout.cellSizeBlocks(cascade);
+        int x = SectionPos.x(section) << 4;
+        int y = SectionPos.y(section) << 4;
+        int z = SectionPos.z(section) << 4;
+        int firstX = firstReductionBrick(x, originX, span);
+        int firstY = firstReductionBrick(y, originY, span);
+        int firstZ = firstReductionBrick(z, originZ, span);
+        int lastX = lastReductionBrick(x, originX, span);
+        int lastY = lastReductionBrick(y, originY, span);
+        int lastZ = lastReductionBrick(z, originZ, span);
+        long mask = 0L;
+        for (int bz = firstZ; bz <= lastZ; bz++) {
+            for (int by = firstY; by <= lastY; by++) {
+                for (int bx = firstX; bx <= lastX; bx++) {
+                    int local = GiDirectSourceLayout.brickId(cascade, bx, by, bz)
+                            % GiDirectSourceLayout.BRICKS_PER_CASCADE;
+                    mask |= 1L << local;
+                }
+            }
+        }
+        return mask;
+    }
+
+    private static int firstReductionBrick(final int sectionBase, final int origin, final int brickSpan) {
+        // A source volume touching the brick boundary is included on both sides.
+        return Math.max(0, Math.floorDiv(sectionBase - BLOCK_SOURCE_SECTION_PAD - origin - 1, brickSpan));
+    }
+
+    private static int lastReductionBrick(final int sectionBase, final int origin, final int brickSpan) {
+        return Math.min(GiDirectSourceLayout.BRICKS_PER_AXIS - 1,
+                Math.floorDiv(sectionBase + 16 + BLOCK_SOURCE_SECTION_PAD - origin, brickSpan));
     }
 
     /** Ephemeral allocation-free telemetry view; consume primitive getters immediately. */
@@ -478,6 +716,75 @@ public final class GiLiveCoordinator implements AutoCloseable {
         long nativeBytes = this.resources.stats().allocatedBytes();
         return Math.addExact(G2_G3_ACCOUNTED_BYTES,
                 Math.addExact(nativeBytes, GiLiveLayout.JAVA_PACKET_BYTES));
+    }
+
+    /** Failure-only receipt carries the native guard even when NSLog is not retained. */
+    private void reportRejectedAdmission(
+            final int status, final GiLiveEpoch epoch, final int cascade,
+            final boolean preparing, final boolean scrolling, final boolean remapOnly
+    ) {
+        if (status != GiLiveLayout.STATUS_REJECTED) return;
+        int offset = cascade * 3;
+        GiLiveEpoch.Origin next = epoch.origin(cascade);
+        GiLiveGpuResources.Stats nativeStats = this.resources.stats();
+        Metallum.LOGGER.warn(
+                "[GI_G6] rejected admission: epoch={} cascade={} preparing={} scrolling={} "
+                        + "remap_only={} class={} preserve={} authoritative={} "
+                        + "next_origin=[{},{},{}] physical_origin=[{},{},{}] "
+                        + "required_mask={} prepared={} captured_basis={} work_admitted={} "
+                        + "native_reason={} native_reason_code={} recovery_kind={}",
+                epoch.version(), cascade, preparing, scrolling, remapOnly,
+                this.activeUpdateClass, this.preserveExact, this.activeEpochAuthoritative,
+                next.x(), next.y(), next.z(), this.receiverOrigins[offset],
+                this.receiverOrigins[offset + 1], this.receiverOrigins[offset + 2],
+                Long.toHexString(this.requiredMasks[cascade]),
+                this.cascadePreparation.isPrepared(cascade),
+                this.capturedBasisAvailable, this.workAdmissionOccurred,
+                GiLiveAdmissionRecovery.reasonName(nativeStats.lastFailureDomainKind(),
+                        nativeStats.lastFailureCode()),
+                nativeStats.lastFailureCode(), nativeStats.lastFailureRecoveryKind()
+        );
+    }
+
+    /** A refused pre-encode admission can rebuild; never retry an ambiguous accepted remap. */
+    private int recoverRejectedAdmission(final int status, final long submitIndex) {
+        GiLiveGpuResources.Stats stats = this.resources.stats();
+        if (!GiLiveAdmissionRecovery.canRebuild(status, stats.lastFailureDomainKind(),
+                stats.lastFailureCode(), stats.lastFailureRecoveryKind(), stats.buildInFlight())) {
+            return status;
+        }
+        return scheduleFreshEpochRebuild(stats, submitIndex, status);
+    }
+
+    private int scheduleFreshEpochRebuild(
+            final GiLiveGpuResources.Stats stats, final long submitIndex, final int terminalStatus
+    ) {
+        this.recoveryPolicy.observeFailedBatch();
+        int backoff = this.recoveryPolicy.schedule(submitIndex);
+        if (backoff < 0) return terminalStatus;
+        // A complete new observation transaction owns the next rebuild. Until then the caller
+        // binds exact zero during cooldown. It cannot retain a rejected or cross-world basis.
+        this.observed = false;
+        this.capturedBasisAvailable = false;
+        this.workAdmissionOccurred = false;
+        this.fullResetRootOpen = true;
+        this.fullResetStablePublicationSubmits = 0;
+        this.lastFullResetStableSubmit = -1L;
+        this.activeEpochAuthoritative = false;
+        this.completion.clearAccepted();
+        this.cascadePreparation.reset();
+        clearDeferredObservation();
+        Metallum.LOGGER.warn(
+                "[GI_G6] bounded fresh-epoch rebuild: reason={} reason_code={} domain={} "
+                        + "recovery_kind={} field={} source_tick={} backoff_submits={} attempt={}/{}",
+                GiLiveAdmissionRecovery.reasonName(stats.lastFailureDomainKind(),
+                        stats.lastFailureCode()),
+                stats.lastFailureCode(), stats.lastFailureDomainKind(),
+                stats.lastFailureRecoveryKind(), stats.fieldGeneration(), stats.sourceTick(), backoff,
+                this.recoveryPolicy.recoveryCount(), GiLiveRecoveryPolicy.MAX_RECOVERIES_PER_EPISODE
+        );
+        publishFinalTelemetry(stats);
+        return STATUS_RECOVERY_COOLDOWN;
     }
 
     /**
@@ -541,7 +848,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 + " exact=" + java.util.Arrays.toString(this.exactMasks)
                 + " required=" + java.util.Arrays.toString(this.requiredMasks)
                 + " base=" + java.util.Arrays.toString(this.authoritativeBaseExactMasks)
-                + " prepared=" + java.util.Arrays.toString(this.cascadePrepared)
+                + " prepared=" + this.cascadePreparation.debugSnapshot()
                 + " g3_queue={pending=" + directQueue.pending()
                 + ",in_flight=" + directQueue.inFlight()
                 + ",queued=" + directQueue.queued()
@@ -563,6 +870,13 @@ public final class GiLiveCoordinator implements AutoCloseable {
     @Override
     public void close() {
         assertOwnerThread();
+        if (COVERAGE_TRACE_ENABLED) {
+            GiLiveUpdateClass pending = this.latency.pendingClassification();
+            if (pending != null) {
+                finishCoverageTrace(pending, this.coverageTraceSubmitIndex,
+                        this.resources.stats(), "OWNER_CLOSED");
+            }
+        }
         this.resources.close();
         this.activeEpoch = null;
     }
@@ -573,7 +887,9 @@ public final class GiLiveCoordinator implements AutoCloseable {
             final long staticEpoch,
             final boolean staticHealthy,
             final long environmentDigest,
-            final long submitIndex
+            final long submitIndex,
+            final boolean reductionPending,
+            final boolean scopeReductionToPhysicalGrid
     ) {
         GiLiveUpdateClass observedUpdateClass = classifyObservation(
                 field, dynamic, staticEpoch, staticHealthy, environmentDigest
@@ -586,7 +902,14 @@ public final class GiLiveCoordinator implements AutoCloseable {
         observedUpdateClass = GiLiveUpdateClass.merge(
                 this.deferredUpdateClass, observedUpdateClass
         );
-        boolean compatibleEnvironmentSuccessor = compatibleEnvironmentSuccessor(
+        // G3's exact reduction mask is in the destination grid. Retained terrain
+        // can still sample the source grid until remap, including out-of-overlap slabs.
+        boolean reductionNeedsReset = reductionPending && !scopeReductionToPhysicalGrid
+                && (!sameObservedOrigins(field) || !receiverOriginsMatch(field));
+        if (reductionNeedsReset) observedUpdateClass = GiLiveUpdateClass.FULL_RESET;
+        boolean compatibleEnvironmentSuccessor = !reductionNeedsReset
+                && hasCompatibleReceiverCascade(field)
+                && compatibleEnvironmentSuccessor(
                 field, environmentDigest
         );
         boolean retainedFullResetRoot = shouldRetainOpenFullResetChild(
@@ -606,7 +929,20 @@ public final class GiLiveCoordinator implements AutoCloseable {
         boolean sourceIdentityChanged = sourceIdentityChanged(
                 dynamic, staticEpoch, staticHealthy, environmentDigest
         );
-        if (shouldRetainPendingBasis(
+        if (reductionPending
+                && (observedUpdateClass != GiLiveUpdateClass.FULL_RESET || compatibleEnvironmentSuccessor)) {
+            for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+                long mask = scopeReductionToPhysicalGrid
+                        ? this.receiverReductionMasks[cascade] : this.reducedSourceMasks[cascade];
+                if (mask == 0L) continue;
+                int status = this.resources.discardReceiverHistory(cascade, mask);
+                if (status != GiLiveLayout.STATUS_OK) throw new AdmissionFailure(status);
+            }
+        }
+        // The persistent mask now belongs to the native atlas. Never apply an
+        // old-grid draw mask after a remap, or revive a basis captured before removal.
+        java.util.Arrays.fill(this.receiverReductionMasks, 0L);
+        if (!scopeReductionToPhysicalGrid && shouldRetainPendingBasis(
                 this.activeUpdateClass,
                 this.capturedBasisAvailable,
                 observedUpdateClass,
@@ -614,7 +950,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
         )) {
             beginRetainedProvisionalOverlap(
                     field, dynamic, staticEpoch, staticHealthy, environmentDigest,
-                    observedUpdateClass, sourceIdentityChanged,
+                    observedUpdateClass, sourceIdentityChanged, reductionPending,
                     submitIndex, affectedSubmitIndex
             );
             clearDeferredObservation();
@@ -630,9 +966,11 @@ public final class GiLiveCoordinator implements AutoCloseable {
         boolean exactAffectedMasks = copyCombinedAffectedMasks(
                 field, dynamic, staticEpoch, staticHealthy, environmentDigest
         );
+        if (COVERAGE_TRACE_ENABLED) this.coverageTraceSourceMaskExact = exactAffectedMasks;
         for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
             long conservative = this.requiredMasks[cascade];
-            long retained = this.preserveExact ? this.exactMasks[cascade] : 0L;
+            long retained = this.preserveExact && (this.resetCascadeHistoryMask & (1 << cascade)) == 0
+                    ? this.exactMasks[cascade] : 0L;
             if (this.preserveExact && this.scrollCascade[cascade]) {
                 retained = scrollRetainedExactMask(
                         retained, cascade,
@@ -653,6 +991,11 @@ public final class GiLiveCoordinator implements AutoCloseable {
                     this.observedAffectedMasks[cascade], exactAffectedMasks,
                     sourceIdentityChanged
             );
+            if (reductionPending && this.preserveExact) {
+                stickyKnown |= this.reducedSourceMasks[cascade];
+                affected |= this.reducedSourceMasks[cascade];
+            }
+            affected |= unplannedGeometryMask(cascade);
             // Keep every transition relative to this newly captured G6 basis. G3 may advance
             // independently before G6 admits its first batch, so latest-only source dirt is not
             // sufficient for a later provisional handoff.
@@ -683,6 +1026,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
         this.workAdmissionOccurred = false;
         rememberObservation(field, dynamic, staticEpoch, staticHealthy, environmentDigest);
         clearDeferredObservation();
+        if (COVERAGE_TRACE_ENABLED) traceCoverageSnapshot(this.resources.stats(), "PROVISIONAL");
     }
 
     /**
@@ -698,6 +1042,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
             final long environmentDigest,
             final GiLiveUpdateClass observedUpdateClass,
             final boolean sourceIdentityChanged,
+            final boolean reductionPending,
             final long publicationSubmitIndex,
             final long affectedSubmitIndex
     ) {
@@ -708,6 +1053,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
         boolean exactAffectedMasks = copyCombinedAffectedMasks(
                 field, dynamic, staticEpoch, staticHealthy, environmentDigest
         );
+        if (COVERAGE_TRACE_ENABLED) this.coverageTraceSourceMaskExact = exactAffectedMasks;
         for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
             this.conservativeMasks[cascade] |= this.coalescedMasks[cascade];
             long stickyKnown = stickyKnownPhysicalDirt(
@@ -722,11 +1068,19 @@ public final class GiLiveCoordinator implements AutoCloseable {
                     exactAffectedMasks,
                     sourceIdentityChanged
             );
+            if (reductionPending) {
+                stickyKnown |= this.reducedSourceMasks[cascade];
+                affected |= this.reducedSourceMasks[cascade];
+            }
+            affected |= unplannedGeometryMask(cascade);
             // Sticky union is relative to G6's captured atlas, not merely G3's latest
             // direct-field epoch. A G3 brick may already have advanced A->B before B->C, while
             // the unprepared G6 receiver still contains A and therefore needs both transitions.
             this.conservativeMasks[cascade] = stickyKnown;
-            this.requiredMasks[cascade] = affected;
+            // Native may still hold the pre-plan basis when an accepted plan has
+            // not dispatched yet. Do not let its older exact bits reappear.
+            this.requiredMasks[cascade] = requiredToConverge(
+                    this.handoffRetainedMasks[cascade], affected);
             this.exactMasks[cascade] = this.scrollCascade[cascade]
                     ? 0L : this.handoffRetainedMasks[cascade] & ~affected;
         }
@@ -755,6 +1109,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
                         : EpochTransition.RETAINED_PROVISIONAL);
         resetProvisionalPlanState();
         rememberObservation(field, dynamic, staticEpoch, staticHealthy, environmentDigest);
+        if (COVERAGE_TRACE_ENABLED) traceCoverageSnapshot(this.resources.stats(), "PROVISIONAL_CHILD");
     }
 
     private void installAuthoritativeEpoch(
@@ -782,7 +1137,8 @@ public final class GiLiveCoordinator implements AutoCloseable {
             for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
                 this.handoffRetainedMasks[cascade] = this.exactMasks[cascade];
                 this.scrollCascade[cascade] = scrollRemapPendingAfterProvisionalRebase(
-                        this.scrollCascade[cascade], this.cascadePrepared[cascade]
+                        this.scrollCascade[cascade],
+                        this.cascadePreparation.isPrepared(cascade)
                 );
             }
         }
@@ -798,11 +1154,12 @@ public final class GiLiveCoordinator implements AutoCloseable {
             this.scheduler.rotateEpoch(authoritative);
         }
         this.nextCascadeToEnqueue = 0;
+        this.cascadePreparation.reset();
         for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
-            this.cascadePrepared[cascade] = false;
             this.authoritativeMask[cascade] = false;
             this.authoritativeSources[cascade] = null;
         }
+        if (COVERAGE_TRACE_ENABLED) traceCoverageSnapshot(this.resources.stats(), "AUTHORITATIVE_HANDOFF");
     }
 
     private void beginEpoch(
@@ -811,17 +1168,25 @@ public final class GiLiveCoordinator implements AutoCloseable {
             final long latencyFirstAffectedSubmitIndex,
             final EpochTransition transition
     ) {
+        GiLiveEpoch previousEpoch = this.activeEpoch;
         this.publication.beginEpoch(
                 epoch, this.activeUpdateClass, publicationSubmitIndex
         );
+        int resetHistoryMask = this.resetCascadeHistoryMask;
+        this.resetCascadeHistoryMask = 0;
         int status = this.resources.invalidatePlanned(
                 epoch, this.activeResetKind, this.logicalSourceTick,
                 this.preserveExact,
                 transition.retainCapturedBasis && this.preserveExact,
-                this.scrollCascade, this.requiredMasks
+                this.scrollCascade, this.requiredMasks, resetHistoryMask
         );
         if (status != GiLiveLayout.STATUS_OK) {
-            throw new IllegalStateException("Native G6 invalidation failed with status " + status);
+            throw new AdmissionFailure(status);
+        }
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            if ((resetHistoryMask & (1 << cascade)) != 0) {
+                advanceReceiverOrigin(epoch, cascade);
+            }
         }
         this.activeEpoch = epoch;
         this.completion.beginEpoch();
@@ -838,17 +1203,89 @@ public final class GiLiveCoordinator implements AutoCloseable {
             this.firstAffectedSubmitIndex = this.latency.pendingFirstAffectedSubmitIndex();
         }
         noteLatencyEpochTransition();
+        logReflectionMotionEpochTransition(previousEpoch, epoch, transition,
+                publicationSubmitIndex, latencyFirstAffectedSubmitIndex, status);
+    }
+
+    private void logReflectionMotionEpochTransition(
+            final @Nullable GiLiveEpoch previous,
+            final GiLiveEpoch next,
+            final EpochTransition transition,
+            final long publicationSubmitIndex,
+            final long affectedSubmitIndex,
+            final int invalidateStatus
+    ) {
+        if (!REFLECTION_MOTION_EPOCH_DIAGNOSTIC
+                || !"MEASURE".equals(reflectionMotionDiagnosticPhase)
+                || !tracksCurrentResetOrScrollLatency()) return;
+        Metallum.LOGGER.info(
+                "METALLUM_REFLECTION_GI_EPOCH phase={} phase_frame={} camera={},{},{} "
+                        + "class={} pending={} transition={} reset={} authoritative={} preserve_exact={} "
+                        + "submit={} affected={} first={} invalidation_status={} epoch_transitions={} "
+                        + "old_version={} new_version={} changed={} old_origin={} new_origin={} "
+                        + "old_sources={} new_sources={} "
+                        + "g3_near={} g6_admit={} ready={} queue={}/{} completion_pending={}",
+                reflectionMotionDiagnosticPhase, reflectionMotionDiagnosticPhaseFrame,
+                reflectionMotionDiagnosticCameraX, reflectionMotionDiagnosticCameraY,
+                reflectionMotionDiagnosticCameraZ,
+                this.activeUpdateClass, this.latencyDiagnosticClass, transition, this.activeResetKind,
+                this.activeEpochAuthoritative, this.preserveExact,
+                publicationSubmitIndex, affectedSubmitIndex,
+                this.latency.pendingFirstAffectedSubmitIndex(), invalidateStatus,
+                this.latencyDiagnosticEpochTransitions,
+                previous == null ? 0L : previous.version(), next.version(),
+                epochIdentityDelta(previous, next), epochOrigins(previous), epochOrigins(next),
+                epochSources(previous), epochSources(next),
+                this.latencyFirstNearSourceSubmitIndex, this.latencyFirstNearAdmissionSubmitIndex,
+                this.resources.stats().readyMask(), this.scheduler.pendingCount(),
+                this.scheduler.inFlightCount(), this.completion.pending());
+    }
+
+    private static String epochIdentityDelta(
+            final @Nullable GiLiveEpoch previous, final GiLiveEpoch next
+    ) {
+        if (previous == null) return "initial";
+        return "world=" + (!previous.sameWorld(next))
+                + ",resource=" + (previous.resourceEpoch() != next.resourceEpoch())
+                + ",material=" + (previous.materialEpoch() != next.materialEpoch())
+                + ",clipmap=" + (previous.clipmapGeneration() != next.clipmapGeneration())
+                + ",palette=" + (previous.paletteGeneration() != next.paletteGeneration())
+                + ",content=" + (previous.contentGeneration() != next.contentGeneration())
+                + ",static=" + (previous.staticSourceEpoch() != next.staticSourceEpoch())
+                + ",dynamic=" + (previous.dynamicSourceEpoch() != next.dynamicSourceEpoch())
+                + ",environment=" + (previous.environmentEpoch() != next.environmentEpoch())
+                + ",origin=" + (!previous.cascade0Origin().equals(next.cascade0Origin())
+                        || !previous.cascade1Origin().equals(next.cascade1Origin())
+                        || !previous.cascade2Origin().equals(next.cascade2Origin()));
+    }
+
+    private static String epochOrigins(final @Nullable GiLiveEpoch epoch) {
+        return epoch == null ? "none" : origin(epoch.cascade0Origin()) + ";"
+                + origin(epoch.cascade1Origin()) + ";" + origin(epoch.cascade2Origin());
+    }
+
+    private static String origin(final GiLiveEpoch.Origin origin) {
+        return origin.x() + "," + origin.y() + "," + origin.z();
+    }
+
+    private static String epochSources(final @Nullable GiLiveEpoch epoch) {
+        return epoch == null ? "none" : epoch.staticSourceEpoch() + "/"
+                + epoch.dynamicSourceEpoch() + "/" + epoch.environmentEpoch() + "/"
+                + epoch.contentGeneration();
     }
 
     private void resetProvisionalPlanState() {
         this.nextCascadeToEnqueue = 0;
+        this.cascadePreparation.reset();
         for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
-            this.cascadePrepared[cascade] = false;
             this.authoritativeMask[cascade] = false;
         }
     }
 
-    private int retirePendingBatch(final GiLiveGpuResources.Stats stats) {
+    private int retirePendingBatch(
+            final GiLiveGpuResources.Stats stats,
+            final long submitIndex
+    ) {
         GiLiveCompletionTracker.State state = this.completion.classify(
                 this.activeEpoch, stats.buildInFlight(), stats.fieldGeneration(),
                 stats.transportDispatches(), stats.rejectedCount()
@@ -882,13 +1319,30 @@ public final class GiLiveCoordinator implements AutoCloseable {
             if (this.completion.remapOnly()) {
                 this.exactMasks[cascade] = this.handoffRetainedMasks[cascade]
                         & ~this.requiredMasks[cascade];
+                // The exact current receipt proves that this atlas is now on its destination
+                // grid. A remap relocates the captured basis without adding transport energy;
+                // a compatible source child must not recapture the visibility-masked zero.
+                // Native refreshes the same strict basis from its old origin at the handoff.
+                this.scrollCascade[cascade] = false;
+                if (canReuseCompletedScrollRemapBasis(
+                        this.completion.remapOnly(), this.preserveExact,
+                        this.activeEpochAuthoritative, this.activeUpdateClass)) {
+                    this.capturedBasisAvailable = true;
+                    this.workAdmissionOccurred = false;
+                }
             } else if (this.completion.preparedCascade()) {
                 this.exactMasks[cascade] = this.authoritativeBaseExactMasks[cascade];
             }
+            this.scrollCascade[cascade] =
+                    GiLiveCascadePreparationState.pendingScrollAfterCurrentPreparation(
+                            this.scrollCascade[cascade], this.completion.preparedCascade());
             this.exactMasks[cascade] |= this.completion.batchMask();
+            traceCoverageSnapshot(stats, this.completion.remapOnly()
+                    ? "REMAP_COMPLETED" : "TRANSPORT_COMPLETED");
             acknowledgeFullyExactCascade(cascade);
             this.completion.clearAccepted();
             this.completion.recordSuccess();
+            this.recoveryPolicy.observeSuccessfulBatch();
             return GiLiveLayout.STATUS_OK;
         }
         if (state == GiLiveCompletionTracker.State.FAILED_CURRENT && epoch != null) {
@@ -903,15 +1357,42 @@ public final class GiLiveCoordinator implements AutoCloseable {
                     );
             failClosedPreparedBatch();
             this.completion.clearAccepted();
-            // An accepted scroll batch may already have published its atlas remap before the
-            // command buffer failed. Its queue ownership is restored for accounting, but this
-            // runtime must stop immediately: retrying would shift the physical atlas twice.
-            if (retryWouldRepeatScrollRemap
-                    || result != GiLiveDirtyScheduler.CompletionResult.COMPLETED) {
+            if (result != GiLiveDirtyScheduler.CompletionResult.COMPLETED) {
+                logAsyncFailure(stats, "terminal: retry ownership is not safe");
                 return STATUS_ASYNC_COMPLETION_FAILED;
             }
-            return this.completion.recordFailure()
-                    ? STATUS_ASYNC_COMPLETION_FAILED : GiLiveLayout.STATUS_OK;
+            // The failed command buffer may have applied part of a non-idempotent remap.
+            // Never retry that remap. Only an exact current completed, typed transient failure
+            // can discard its coverage and start a new zero-covered epoch after bounded backoff.
+            if (retryWouldRepeatScrollRemap) {
+                if (GiLiveAdmissionRecovery.canRebuildCompletedScroll(
+                        stats.lastFailureDomainKind(), stats.lastFailureRecoveryKind(),
+                        true, stats.buildInFlight())) {
+                    return scheduleFreshEpochRebuild(stats, submitIndex,
+                            STATUS_ASYNC_COMPLETION_FAILED);
+                }
+                logAsyncFailure(stats, "terminal: ambiguous/non-transient scroll failure");
+                return STATUS_ASYNC_COMPLETION_FAILED;
+            }
+            if (stats.lastFailureRecoveryKind() == GiLiveLayout.ERROR_RECOVERY_NONE) {
+                logAsyncFailure(stats, "terminal: native error is not allowlisted");
+                return STATUS_ASYNC_COMPLETION_FAILED;
+            }
+            this.recoveryPolicy.observeFailedBatch();
+            if (this.completion.recordFailure()) {
+                int backoff = this.recoveryPolicy.schedule(submitIndex);
+                if (backoff < 0) {
+                    logAsyncFailure(stats, "terminal: bounded recovery budget exhausted");
+                    return STATUS_ASYNC_COMPLETION_FAILED;
+                }
+                logAsyncFailure(stats, "retrying after " + backoff + " submits; recovery "
+                        + this.recoveryPolicy.recoveryCount() + "/"
+                        + GiLiveRecoveryPolicy.MAX_RECOVERIES_PER_EPISODE
+                        + " in this unhealthy episode");
+                return STATUS_RECOVERY_COOLDOWN;
+            }
+            logAsyncFailure(stats, "retrying the exact failed batch");
+            return GiLiveLayout.STATUS_OK;
         }
 
         // Unchanged, regressed, double-advanced or cross-counter receipts cannot prove whether
@@ -921,10 +1402,26 @@ public final class GiLiveCoordinator implements AutoCloseable {
         return STATUS_ASYNC_COMPLETION_FAILED;
     }
 
+    private static void logAsyncFailure(
+            final GiLiveGpuResources.Stats stats,
+            final String disposition
+    ) {
+        String domain = switch (stats.lastFailureDomainKind()) {
+            case GiLiveLayout.ERROR_DOMAIN_METAL_COMMAND_BUFFER -> "MTLCommandBufferErrorDomain";
+            case GiLiveLayout.ERROR_DOMAIN_OTHER -> "other native NSError domain";
+            default -> "missing NSError domain";
+        };
+        Metallum.LOGGER.warn(
+                "[GI_G6] async completion failed: domain={} code={} status={} recovery_kind={} disposition={}",
+                domain, stats.lastFailureCode(), stats.lastFailureStatus(),
+                stats.lastFailureRecoveryKind(), disposition
+        );
+    }
+
     private void failClosedPreparedBatch() {
         if (!this.completion.pending() || !this.completion.preparedCascade()) return;
         int cascade = this.completion.cascade();
-        this.cascadePrepared[cascade] = false;
+        this.cascadePreparation.markUnprepared(cascade);
         this.exactMasks[cascade] = 0L;
         this.resources.markCascadeUnprepared(cascade);
     }
@@ -937,7 +1434,8 @@ public final class GiLiveCoordinator implements AutoCloseable {
         }
     }
 
-    private boolean prepareNextCascadePlan(
+    private int prepareCascadePlan(
+            final int cascade,
             final MemorySegment commandBuffer,
             final MemorySegment fence,
             final long dynamicEpoch,
@@ -945,31 +1443,44 @@ public final class GiLiveCoordinator implements AutoCloseable {
             final long sourceTick,
             final long submitIndex
     ) {
-        if (this.nextCascadeToEnqueue >= GiLiveLayout.CASCADE_COUNT) return true;
-        int cascade = this.nextCascadeToEnqueue;
-        if (this.authoritativeMask[cascade]) return true;
         GiDirectSourceCoordinator.LiveSource source = this.direct.liveTransportSourceForSubmit(
                 cascade, dynamicEpoch, dynamicHash, commandBuffer, fence, sourceTick
         );
-        if (source == null) return false;
+        if (source == null) return STATUS_INPUT_NOT_READY;
         if (cascade == 0) markFirstNearSource(submitIndex);
         long affected = authoritativePlanAffectedMask(
                 this.conservativeMasks[cascade], source.affectedBrickMask()
         );
+        affected |= unplannedGeometryMask(cascade);
+        GiLiveEpoch.Origin target = Objects.requireNonNull(this.activeEpoch).origin(cascade);
+        int physicalOffset = cascade * 3;
+        boolean retainPrepared = this.cascadePreparation.canRefineResidentPlan(
+                cascade, this.preserveExact,
+                this.receiverOriginsKnown
+                        && this.receiverOrigins[physicalOffset] == target.x()
+                        && this.receiverOrigins[physicalOffset + 1] == target.y()
+                        && this.receiverOrigins[physicalOffset + 2] == target.z());
+        boolean pendingScroll = this.scrollCascade[cascade] && !retainPrepared;
         long baseExact = this.preserveExact
-                ? this.handoffRetainedMasks[cascade] & ~affected : 0L;
+                ? (retainPrepared ? this.exactMasks[cascade]
+                    : this.handoffRetainedMasks[cascade]) & ~affected : 0L;
         this.authoritativeBaseExactMasks[cascade] = baseExact;
         this.requiredMasks[cascade] = requiredToConverge(baseExact, affected);
-        this.exactMasks[cascade] = this.scrollCascade[cascade] ? 0L : baseExact;
+        this.exactMasks[cascade] = pendingScroll ? 0L : baseExact;
         this.authoritativeMask[cascade] = true;
         int status = this.resources.planCascade(
                 Objects.requireNonNull(this.activeEpoch, "activeEpoch"),
                 cascade,
-                this.preserveExact, this.scrollCascade[cascade], this.requiredMasks[cascade]
+                this.preserveExact, pendingScroll, retainPrepared, this.requiredMasks[cascade]
         );
         if (status != GiLiveLayout.STATUS_OK) {
-            throw new IllegalStateException("Native G6 cascade plan failed with status " + status);
+            reportRejectedAdmission(status, this.activeEpoch, cascade, !retainPrepared,
+                    pendingScroll, false);
+            return status;
         }
+        this.scrollCascade[cascade] = pendingScroll;
+        this.cascadePreparation.markAcceptedPlan(cascade, retainPrepared);
+        this.geometryPlanSerials[cascade] = this.geometryDebtSerials[cascade];
         this.authoritativeSources[cascade] = source;
         // The accepted native plan and fixed scheduler queue now own every non-exact brick.
         // Advance the retained basis at the same boundary before dropping sticky pre-plan dirt;
@@ -986,7 +1497,8 @@ public final class GiLiveCoordinator implements AutoCloseable {
         this.direct.transferLiveAffectedBrickMask(
                 cascade, source, commandBuffer, fence, sourceTick
         );
-        return true;
+        if (COVERAGE_TRACE_ENABLED) traceCoverageSnapshot(this.resources.stats(), "CASCADE_PLAN");
+        return GiLiveLayout.STATUS_OK;
     }
 
     /**
@@ -999,6 +1511,11 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 || this.exactMasks[cascade] != GiLiveLayout.ALL_BRICKS_MASK) {
             return;
         }
+        if ((this.pendingGeometryDebtCascadeMask & (1L << cascade)) != 0L
+                && !geometryDebtReceiptMayClear(
+                        this.geometryPlanSerials[cascade], this.geometryDebtSerials[cascade])) {
+            return;
+        }
         GiLiveEpoch epoch = this.activeEpoch;
         GiDirectSourceCoordinator.LiveSource source = this.authoritativeSources[cascade];
         if (epoch == null || source == null
@@ -1007,6 +1524,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
         }
         if (this.direct.acknowledgeLiveAffectedBrickMask(cascade, source)) {
             this.authoritativeSources[cascade] = null;
+            this.pendingGeometryDebtCascadeMask &= ~(1L << cascade);
         }
     }
 
@@ -1041,22 +1559,15 @@ public final class GiLiveCoordinator implements AutoCloseable {
         return true;
     }
 
-    private void enqueueNextCascadeIfNeeded() {
-        if (this.activeEpoch == null) return;
-        while (this.nextCascadeToEnqueue < GiLiveLayout.CASCADE_COUNT) {
-            int cascade = this.nextCascadeToEnqueue;
-            if (!this.authoritativeMask[cascade]) return;
-            this.nextCascadeToEnqueue++;
-            long mask = this.requiredMasks[cascade];
-            if (mask == 0L) continue;
-            int base = cascade * GiLiveLayout.BRICKS_PER_CASCADE;
-            for (int local = 0; local < GiLiveLayout.BRICKS_PER_CASCADE; local++) {
-                if ((mask & (1L << local)) != 0L) {
-                    this.scheduler.enqueue(this.activeEpoch, base + local,
-                            this.activeUpdateClass, this.logicalSourceTick);
-                }
+    private void enqueueCascade(final int cascade) {
+        GiLiveEpoch epoch = Objects.requireNonNull(this.activeEpoch);
+        long mask = this.requiredMasks[cascade];
+        int base = cascade * GiLiveLayout.BRICKS_PER_CASCADE;
+        for (int local = 0; local < GiLiveLayout.BRICKS_PER_CASCADE; local++) {
+            if ((mask & (1L << local)) != 0L) {
+                this.scheduler.enqueue(epoch, base + local,
+                        this.activeUpdateClass, this.logicalSourceTick);
             }
-            return;
         }
     }
 
@@ -1244,18 +1755,21 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 Metallum.LOGGER.warn(
                         "[GI_G6] receiver-visible {} SLA breach: submits={} first={} ready={} "
                                 + "field={} source_tick={} exact_near={} ready_mask={} "
+                                + "receiver_visible_mask={} "
                                 + "active_class={} reset_kind={} full_reset_root={} authoritative={} "
                                 + "queue_pending={} queue_in_flight={} next_cascade={}",
                         pending, recoverySubmits,
                         this.latency.pendingFirstAffectedSubmitIndex(),
                         submitIndex, stats.fieldGeneration(), stats.sourceTick(),
                         Long.toHexString(this.exactMasks[0]), stats.readyMask(),
+                        stats.receiverVisibleMask(),
                         this.activeUpdateClass, this.activeResetKind, this.fullResetRootOpen,
                         this.activeEpochAuthoritative, this.scheduler.pendingCount(),
                         this.scheduler.inFlightCount(), this.nextCascadeToEnqueue
                 );
             }
             logResetOrScrollLatencySample(pending, submitIndex, stats);
+            finishCoverageTrace(pending, submitIndex, stats, "RECOVERED");
             this.latency.recordPendingReady(submitIndex);
             clearLatencyDiagnostic();
         }
@@ -1301,6 +1815,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
     }
 
     private void publishFinalTelemetry(final GiLiveGpuResources.Stats stats) {
+        traceCoverageSnapshot(stats, "PUBLICATION");
         long accounted = Math.addExact(G2_G3_ACCOUNTED_BYTES,
                 Math.addExact(stats.allocatedBytes(), GiLiveLayout.JAVA_PACKET_BYTES));
         GiLiveRuntime.publishFinalTelemetry(
@@ -1329,6 +1844,91 @@ public final class GiLiveCoordinator implements AutoCloseable {
         );
     }
 
+    /** Diagnostic-only CPU state trace. It never claims per-brick GPU history or pixel readiness. */
+    private void traceCoverageSnapshot(final GiLiveGpuResources.Stats live, final String stage) {
+        if (!COVERAGE_TRACE_ENABLED) return;
+        GiLiveUpdateClass pending = this.latency.pendingClassification();
+        if (pending != GiLiveUpdateClass.SCROLL && pending != GiLiveUpdateClass.FULL_RESET) return;
+        long first = this.latency.pendingFirstAffectedSubmitIndex();
+        if (first != this.coverageTraceFirstAffected) {
+            this.coverageTraceFirstAffected = first;
+            this.coverageTraceRows = 0;
+            this.coverageTraceDropped = 0L;
+        }
+        // Reserve the final row for an explicit end/dropped count even under prolonged churn.
+        if (!coverageTraceSnapshotFits(this.coverageTraceRows)) {
+            this.coverageTraceDropped++;
+            return;
+        }
+        this.coverageTraceRows++;
+        var directQueue = this.direct.queueTelemetry();
+        var directNative = this.direct.nativeStats();
+        long footprint = COVERAGE_TRACE_RECEIVER == null || !this.receiverOriginsKnown ? 0L
+                : COVERAGE_TRACE_RECEIVER.footprint(this.receiverOrigins[0],
+                        this.receiverOrigins[1], this.receiverOrigins[2]);
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=GI_G6_COVERAGE_TRACE evidence=CPU_EXACT_MASK "
+                        + "stage={} class={} first={} submit={} row={} dropped={} "
+                        + "field={} source_tick={} observed_world={} observed_content={} "
+                        + "observed_clipmap={} observed_static={} observed_dynamic={} "
+                        + "observed_environment={} c0_origin={},{},{} exact_near={} "
+                        + "ready_mask={} receiver_visible_mask={} receiver_configured={} "
+                        + "receiver_point={},{},{} receiver_face={} "
+                        + "receiver_footprint={} receiver_exact={} captured_basis={} "
+                        + "work_admitted={} authoritative={} active_class={} source_mask_unknown={} "
+                        + "provisional_source_mask_exact={} required_near={} conservative_near={} "
+                        + "basis_near={} c0_prepared={} c0_scroll={} "
+                        + "g3_pending={} g3_in_flight={} g3_completed={} g3_dispatches={} "
+                        + "g6_pending={} g6_in_flight={} next_cascade={}",
+                stage, pending, first, this.coverageTraceSubmitIndex,
+                this.coverageTraceRows, this.coverageTraceDropped,
+                live.fieldGeneration(), live.sourceTick(), this.observedWorld, this.observedContent,
+                this.observedClipmap, this.observedStatic, this.observedDynamic,
+                this.observedEnvironmentDigest, this.receiverOrigins[0], this.receiverOrigins[1],
+                this.receiverOrigins[2], Long.toHexString(this.exactMasks[0]),
+                live.readyMask(), live.receiverVisibleMask(), COVERAGE_TRACE_RECEIVER != null,
+                COVERAGE_TRACE_RECEIVER == null ? null : COVERAGE_TRACE_RECEIVER.x(),
+                COVERAGE_TRACE_RECEIVER == null ? null : COVERAGE_TRACE_RECEIVER.y(),
+                COVERAGE_TRACE_RECEIVER == null ? null : COVERAGE_TRACE_RECEIVER.z(),
+                COVERAGE_TRACE_RECEIVER == null ? 0 : COVERAGE_TRACE_RECEIVER.faceCode(),
+                Long.toHexString(footprint), exactReceiverFootprintCovered(this.exactMasks[0], footprint),
+                this.capturedBasisAvailable, this.workAdmissionOccurred, this.activeEpochAuthoritative,
+                this.activeUpdateClass, this.deferredSourceMaskUnknown,
+                this.coverageTraceSourceMaskExact, Long.toHexString(this.requiredMasks[0]),
+                Long.toHexString(this.conservativeMasks[0]), Long.toHexString(this.handoffRetainedMasks[0]),
+                this.cascadePreparation.isPrepared(0), this.scrollCascade[0],
+                directQueue.pending(), directQueue.inFlight(), directQueue.completed(),
+                directNative == null ? -1L : directNative.directInjectDispatches(),
+                this.scheduler.pendingCount(), this.scheduler.inFlightCount(), this.nextCascadeToEnqueue
+        );
+    }
+
+    private void finishCoverageTrace(final GiLiveUpdateClass pending, final long submit,
+                                     final GiLiveGpuResources.Stats live, final String reason) {
+        if (!COVERAGE_TRACE_ENABLED || (pending != GiLiveUpdateClass.SCROLL
+                && pending != GiLiveUpdateClass.FULL_RESET)) return;
+        traceCoverageSnapshot(live, reason);
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=GI_G6_COVERAGE_TRACE_END evidence=CPU_EXACT_MASK "
+                        + "reason={} class={} first={} submit={} rows={} dropped={} ready_mask={} "
+                        + "receiver_visible_mask={}",
+                reason, pending, this.coverageTraceFirstAffected, submit,
+                this.coverageTraceRows + 1, this.coverageTraceDropped,
+                live.readyMask(), live.receiverVisibleMask());
+    }
+
+    static boolean coverageTraceSnapshotFits(final int rows) {
+        return rows >= 0 && rows < COVERAGE_TRACE_MAX_ROWS - 1;
+    }
+
+    static boolean coverageTraceEnabled(final boolean benchmark, final @Nullable String trace) {
+        return benchmark && "1".equals(trace);
+    }
+
+    static boolean exactReceiverFootprintCovered(final long exactMask, final long footprint) {
+        return footprint != 0L && (exactMask & footprint) == footprint;
+    }
+
     private void computeProvisionalMasks(final GiSemanticTransportFieldView field) {
         for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
             this.scrollCascade[cascade] = false;
@@ -1341,6 +1941,12 @@ public final class GiLiveCoordinator implements AutoCloseable {
             for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
                 this.requiredMasks[cascade] = GiLiveLayout.ALL_BRICKS_MASK;
             }
+            // A compatible environment successor rebuilds every direct/transport brick but
+            // preserves the existing receiver history. Outer cascades may still occupy an
+            // earlier physical grid even when the latest two observations share their origins.
+            // Keep their physical remap plan: preserved non-scrolling preparation requires
+            // identical retained origins in native, including an empty strict exact mask.
+            if (this.observed && this.preserveExact) computePhysicalScrollPlan(field);
             return;
         }
         // Event attribution stays tied to the newly observed semantic/source mutation. A
@@ -1365,6 +1971,11 @@ public final class GiLiveCoordinator implements AutoCloseable {
 
     private void computePhysicalScrollPlan(final GiSemanticTransportFieldView field) {
         for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            if (!physicalScrollBasisCompatible(field, cascade)) {
+                this.resetCascadeHistoryMask |= 1 << cascade;
+                this.requiredMasks[cascade] = GiLiveLayout.ALL_BRICKS_MASK;
+                continue;
+            }
             int offset = cascade * 3;
             int dx = field.originComponent(offset) - this.receiverOrigins[offset];
             int dy = field.originComponent(offset + 1) - this.receiverOrigins[offset + 1];
@@ -1417,6 +2028,99 @@ public final class GiLiveCoordinator implements AutoCloseable {
         for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
             destination[cascade] = expandTransportHalo(destination[cascade]);
         }
+    }
+
+    /**
+     * Captures G2 occlusion changes before G3's source identity can catch up. G3 may still be
+     * retiring a previous accepted batch and return BUSY before it inspects this field. Each
+     * changed geometry brick creates replay debt for its entire cascade because a changed
+     * occluder can affect rays originating outside the changed brick's local halo. Keep this
+     * debt separate from the receiver history, which the current geometry can sample until
+     * the compatible atlas bricks are replaced.
+     */
+    private void observeGeometryChanges(final GiSemanticTransportFieldView field) {
+        long changedCascades = 0L;
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            long stamp = field.geometryMutationGeneration(cascade);
+            if (this.geometryStampBaselineValid
+                    && stamp != this.observedGeometryMutations[cascade]) {
+                changedCascades |= 1L << cascade;
+            }
+            this.observedGeometryMutations[cascade] = stamp;
+        }
+        this.geometryStampBaselineValid = true;
+        if (changedCascades == 0L) return;
+        this.pendingGeometryDebtCascadeMask = mergeGeometryDebtCascadeMask(
+                this.pendingGeometryDebtCascadeMask, changedCascades
+        );
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            if ((changedCascades & (1L << cascade)) != 0L) {
+                this.geometryDebtSerials[cascade]++;
+            }
+        }
+    }
+
+    static long changedGeometryCascadeMask(
+            final long[] previous,
+            final long[] next
+    ) {
+        Objects.requireNonNull(previous, "previous");
+        Objects.requireNonNull(next, "next");
+        if (previous.length != GiLiveLayout.CASCADE_COUNT
+                || next.length != GiLiveLayout.CASCADE_COUNT) {
+            throw new IllegalArgumentException("G6 geometry generations do not match cascade topology");
+        }
+        long changed = 0L;
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            if (previous[cascade] != next[cascade]) {
+                changed |= 1L << cascade;
+            }
+        }
+        return changed;
+    }
+
+    static long mergeGeometryDebtCascadeMask(
+            final long pendingMask,
+            final long newlyChangedMask
+    ) {
+        long validMask = (1L << GiLiveLayout.CASCADE_COUNT) - 1L;
+        if ((pendingMask & ~validMask) != 0L || (newlyChangedMask & ~validMask) != 0L) {
+            throw new IllegalArgumentException("G6 geometry debt cascade mask is invalid");
+        }
+        return pendingMask | newlyChangedMask;
+    }
+
+    private long unplannedGeometryMask(final int cascade) {
+        return unplannedGeometryMask(this.pendingGeometryDebtCascadeMask, cascade,
+                this.geometryPlanSerials[cascade], this.geometryDebtSerials[cascade]);
+    }
+
+    /**
+     * A new occluder invalidates the whole cascade once. After plan admission the
+     * native required mask and the retained exact basis already exclude every
+     * unfinished brick. Reapplying ALL on each unrelated source epoch would
+     * erase completed batches faster than the cascade could converge. Keep the
+     * debt pending for acknowledgment and fence newer geometry even while BUSY.
+     */
+    static long unplannedGeometryMask(final long cascadeMask, final int cascade,
+                                      final long plannedSerial, final long currentSerial) {
+        return plannedSerial == currentSerial ? 0L : geometryDebtBrickMask(cascadeMask, cascade);
+    }
+
+    static long geometryDebtBrickMask(final long cascadeMask, final int cascade) {
+        if (cascade < 0 || cascade >= GiLiveLayout.CASCADE_COUNT
+                || (cascadeMask & ~((1L << GiLiveLayout.CASCADE_COUNT) - 1L)) != 0L) {
+            throw new IllegalArgumentException("G6 geometry debt query is invalid");
+        }
+        return (cascadeMask & (1L << cascade)) != 0L
+                ? GiLiveLayout.ALL_BRICKS_MASK : 0L;
+    }
+
+    static boolean geometryDebtReceiptMayClear(
+            final long plannedSerial,
+            final long currentDebtSerial
+    ) {
+        return plannedSerial == currentDebtSerial;
     }
 
     private void mergeChangedBlockMasks(
@@ -1561,18 +2265,35 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 : conservativeMask;
     }
 
-    /** A captured provisional basis is reusable only until the first GPU batch is admitted. */
+    /**
+     * Admitted work blocks reuse while in flight. A confirmed remap-only completion can reopen
+     * the relocated basis; physical transport completion can never reopen that captured basis.
+     */
     static boolean shouldRetainPendingBasis(
             final GiLiveUpdateClass activeUpdateClass,
             final boolean capturedBasisAvailable,
             final GiLiveUpdateClass observedUpdateClass,
             final boolean workAdmissionOccurred
     ) {
+        // A compatible environment reset can preserve receiver history for display,
+        // but all its bricks still need new lighting. Recapture the strict masks
+        // and physical scroll instead of promoting the pre-reset basis to exact.
         return activeUpdateClass != null
+                && activeUpdateClass != GiLiveUpdateClass.FULL_RESET
                 && capturedBasisAvailable
                 && (observedUpdateClass == GiLiveUpdateClass.BLOCK
                 || observedUpdateClass == GiLiveUpdateClass.STATIC_SOURCE)
                 && !workAdmissionOccurred;
+    }
+
+    static boolean canReuseCompletedScrollRemapBasis(
+            final boolean remapOnly,
+            final boolean preserveExact,
+            final boolean activeEpochAuthoritative,
+            final GiLiveUpdateClass activeUpdateClass
+    ) {
+        return remapOnly && preserveExact && !activeEpochAuthoritative
+                && activeUpdateClass == GiLiveUpdateClass.SCROLL;
     }
 
     /**
@@ -1623,17 +2344,6 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 || pendingClass == GiLiveUpdateClass.STATIC_SOURCE);
     }
 
-    static boolean shouldContinueAuthoritativePlanning(
-            final int pendingBricks,
-            final int nextCascade
-    ) {
-        if (pendingBricks < 0 || nextCascade < 0
-                || nextCascade > GiLiveLayout.CASCADE_COUNT) {
-            throw new IllegalArgumentException("Invalid G6 authoritative planning state");
-        }
-        return nextCascade < GiLiveLayout.CASCADE_COUNT;
-    }
-
     static boolean shouldRebasePendingScheduler(
             final @Nullable GiLiveEpoch queuedEpoch,
             final GiLiveEpoch authoritative,
@@ -1670,6 +2380,11 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 && !nearPrepared;
     }
 
+    /** Only a native OK submission may become an asynchronous completion receipt. */
+    static boolean nativeSubmissionAccepted(final int status) {
+        return status == GiLiveLayout.STATUS_OK;
+    }
+
     /** A provisional near remap cannot silently consume pending outer-cascade scrolls. */
     static boolean scrollRemapPendingAfterProvisionalRebase(
             final boolean scrolling,
@@ -1700,34 +2415,22 @@ public final class GiLiveCoordinator implements AutoCloseable {
             final boolean authoritativePlanAvailable,
             final int receiverVisibleMask
     ) {
-        if (!allCascadesHaveSampleableReceiverHistory(receiverVisibleMask)) {
+        if (!hasSampleableReceiverHistory(receiverVisibleMask)) {
             return STATUS_INPUT_NOT_READY;
         }
         return authoritativePlanAvailable ? STATUS_NO_WORK : STATUS_RETAINED_HISTORY;
     }
 
-    /** Native-owned proof that each current cascade still has some sampleable receiver history. */
-    static boolean allCascadesHaveSampleableReceiverHistory(final int receiverVisibleMask) {
+    /**
+     * Native proves sampleability independently per cascade and per brick. An unavailable outer
+     * source cannot veto a current near footprint; the vertex receiver rejects every uncovered
+     * footprint itself. Full-cascade ready bits remain a separate convergence contract.
+     */
+    static boolean hasSampleableReceiverHistory(final int receiverVisibleMask) {
         if ((receiverVisibleMask & ~GiLiveLayout.READY_MASK_ALL) != 0) {
             throw new IllegalArgumentException("G6 receiver-visible mask is out of range");
         }
-        return receiverVisibleMask == GiLiveLayout.READY_MASK_ALL;
-    }
-
-    static boolean shouldDeferAuthoritativeScrollHandoffUntilNearSource(
-            final boolean activeEpochAuthoritative,
-            final GiLiveUpdateClass updateClass,
-            final boolean nearRemapPrepared,
-            final int availableCascade
-    ) {
-        Objects.requireNonNull(updateClass, "updateClass");
-        if (availableCascade < 0 || availableCascade >= GiLiveLayout.CASCADE_COUNT) {
-            throw new IllegalArgumentException("G6 available source cascade is out of range");
-        }
-        return !activeEpochAuthoritative
-                && updateClass == GiLiveUpdateClass.SCROLL
-                && nearRemapPrepared
-                && availableCascade != 0;
+        return receiverVisibleMask != 0;
     }
 
     /** Includes unfinished work inherited from a superseded epoch, not only its latest dirt. */
@@ -2057,20 +2760,19 @@ public final class GiLiveCoordinator implements AutoCloseable {
                 || this.observedPalette != field.paletteGeneration()) {
             return GiLiveUpdateClass.FULL_RESET;
         }
-        boolean originsChanged = false, boundedScroll = true;
+        // The three physical grids advance independently. A lagging cascade may lose the
+        // overlap even during a small camera step, while other cascades still cover the scene.
+        if (!hasCompatibleReceiverCascade(field)) return GiLiveUpdateClass.FULL_RESET;
+        boolean originsChanged = false;
         for (int index = 0; index < this.observedOrigins.length; index++) {
             int next = field.originComponent(index);
             if (next == this.observedOrigins[index]) continue;
             originsChanged = true;
-            int cascade = index / 3;
-            int maximumStep = GiDirectSourceLayout.BRICK_EDGE_CELLS
-                    * GiDirectSourceLayout.cellSizeBlocks(cascade);
-            if (Math.abs((long) next - this.observedOrigins[index]) > maximumStep) {
-                boundedScroll = false;
-            }
         }
         if (originsChanged || this.observedClipmap != field.clipmapGeneration()) {
-            return boundedScroll ? GiLiveUpdateClass.SCROLL : GiLiveUpdateClass.FULL_RESET;
+            // Native remaps the physical 32-cell volume, including multi-brick overlap.
+            // Cascades without physical overlap receive their own reset in the scroll plan.
+            return GiLiveUpdateClass.SCROLL;
         }
         boolean contentChanged = this.observedContent != field.contentGeneration();
         boolean environmentChanged = this.observedEnvironmentDigest != environmentDigest;
@@ -2085,6 +2787,43 @@ public final class GiLiveCoordinator implements AutoCloseable {
             );
         }
         return GiLiveUpdateClass.BLOCK;
+    }
+
+    private boolean hasCompatibleReceiverCascade(final GiSemanticTransportFieldView field) {
+        if (!this.receiverOriginsKnown) return true;
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            if (physicalScrollBasisCompatible(field, cascade)) return true;
+        }
+        return false;
+    }
+
+    private boolean physicalScrollBasisCompatible(
+            final GiSemanticTransportFieldView field,
+            final int cascade
+    ) {
+        int offset = cascade * 3;
+        for (int index = offset; index < offset + 3; index++) {
+            if (!physicalScrollComponentCompatible(
+                    cascade, field.originComponent(index), this.receiverOrigins[index])) return false;
+        }
+        return true;
+    }
+
+    private boolean receiverOriginsMatch(final GiSemanticTransportFieldView field) {
+        if (!this.receiverOriginsKnown) return false;
+        for (int index = 0; index < this.receiverOrigins.length; index++) {
+            if (field.originComponent(index) != this.receiverOrigins[index]) return false;
+        }
+        return true;
+    }
+
+    /** Native scroll alignment/range admission mirrored without overflowing block deltas. */
+    static boolean physicalScrollComponentCompatible(
+            final int cascade, final int nextOrigin, final int physicalOrigin
+    ) {
+        int cellSize = GiDirectSourceLayout.cellSizeBlocks(cascade);
+        long delta = (long) nextOrigin - physicalOrigin;
+        return delta % cellSize == 0 && Math.abs(delta / cellSize) < 32L;
     }
 
     /** Environment irradiance changes every direct-field brick and keeps the global SLA class. */
@@ -2148,6 +2887,10 @@ public final class GiLiveCoordinator implements AutoCloseable {
         for (int brick = 0; brick < this.observedBrickStamps.length; brick++) {
             this.observedBrickStamps[brick] = field.brickContentStamp(brick);
         }
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            this.observedGeometryMutations[cascade] = field.geometryMutationGeneration(cascade);
+        }
+        this.geometryStampBaselineValid = true;
     }
 
     private void resetReceiverOrigins(final GiSemanticTransportFieldView field) {
@@ -2276,7 +3019,8 @@ public final class GiLiveCoordinator implements AutoCloseable {
     ) {
         return deferredHistoryCanBind(
                 updateClass, this.observed, sameObservedStructuralRoot(field),
-                compatibleEnvironmentSuccessor(field, environmentDigest)
+                hasCompatibleReceiverCascade(field)
+                        && compatibleEnvironmentSuccessor(field, environmentDigest)
         );
     }
     static boolean deferredHistoryCanBind(

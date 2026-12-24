@@ -2,9 +2,13 @@ package com.metallum.client.metal.render;
 
 import com.metallum.Metallum;
 import com.metallum.client.lighting.reflection.WaterReflectionConfig;
+import com.metallum.client.lighting.reflection.geometry.GeometryReflectionRuntime;
+import com.metallum.client.lighting.reflection.geometry.GeometryReflectionShader;
+import com.metallum.client.lighting.reflection.geometry.GeometryWaterRefractionShader;
 import com.metallum.client.lighting.shader.AdvancedDirectLightingShaderPatcher;
 import com.metallum.client.lighting.shader.PlanarReflectionBindingAbi;
 import com.metallum.client.metal.render.mtl.MTLRenderCommandEncoder;
+import com.metallum.client.renderer.style.VisualStyleRuntime;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.pipeline.TextureTarget;
@@ -16,6 +20,9 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.OptionalDouble;
 
+import com.metallum.client.lighting.shader.GlassOpticsShader;
+import com.metallum.client.metal.render.bridge.MetalNativeBridge;
+
 /**
  * Encapsulates GPU resources and opaque scene acquisition for Screen-Space Reflections (SSR).
  *
@@ -25,6 +32,9 @@ import java.util.OptionalDouble;
  */
 public final class ScreenSpaceReflectionRenderer {
     public static final String PROPERTY_CAPTURE_ONLY = "metallum.ssr.capture_only";
+    /** Dedicated fragment-only inputs for the opaque water scene snapshot. */
+    public static final int REFRACTION_COLOR_SLOT = 6;
+    public static final int REFRACTION_DEPTH_SLOT = 7;
 
     private static TextureTarget target;
     private static int targetWidth;
@@ -32,9 +42,11 @@ public final class ScreenSpaceReflectionRenderer {
     private static GpuFormat targetFormat;
     private static boolean capturedThisFrame;
     private static boolean captureValidThisFrame;
+    private static boolean waterSceneCaptureValidThisFrame;
     private static String lastAdmissionSignature;
 
     private static MetalGpuTexture fallbackDepthTexture;
+    private static MetalGpuTexture fallbackColorTexture;
     private static MetalGpuSampler linearClampSampler;
     private static MetalGpuSampler pointClampSampler;
 
@@ -42,7 +54,48 @@ public final class ScreenSpaceReflectionRenderer {
     }
 
     public static boolean shouldCapture() {
-        return isTraceRequested() || Boolean.getBoolean(PROPERTY_CAPTURE_ONLY);
+        MetalDevice device = MetalDevice.getInstance();
+        if (device == null) {
+            return shouldCapture(isTraceRequested() && !WaterHiZReflectionRenderer.requested(),
+                    isGeometryContinuationRequested(), isWaterRefractionRequested(),
+                    Boolean.getBoolean(PROPERTY_CAPTURE_ONLY));
+        }
+        if (Boolean.getBoolean(PROPERTY_CAPTURE_ONLY)
+                || isTraceRequested() && !WaterHiZReflectionRenderer.requested()) return true;
+        if (!device.isAdvancedLightingWorldPassActive() || PlanarReflectionRenderer.isRendering()) return false;
+        return isGeometryContinuationRequested() || needsGlassScene()
+                || isWaterRefractionRequested() && (WaterHiZReflectionRenderer.needsRefractionBackground()
+                        || !WaterHiZReflectionRenderer.requested() && cloudContactDepthRequested());
+    }
+
+    private static boolean needsGlassScene() {
+        return WaterHiZReflectionRenderer.hasVisibleGlass() || WaterHiZReflectionRenderer.wantsGlassScene();
+    }
+
+    private static boolean cloudContactDepthRequested() {
+        var minecraft = net.minecraft.client.Minecraft.getInstance();
+        if (minecraft == null || minecraft.gameRenderer == null) return true;
+        var state = minecraft.gameRenderer.gameRenderState();
+        return state.optionsRenderState.cloudStatus != net.minecraft.client.CloudStatus.OFF
+                && net.minecraft.util.ARGB.alpha(state.levelRenderState.cloudColor) > 0;
+    }
+
+    static boolean shouldCapture(
+            final boolean screenSpaceRequested,
+            final boolean geometryContinuationRequested,
+            final boolean waterRefractionRequested,
+            final boolean captureOnly
+    ) {
+        return screenSpaceRequested || geometryContinuationRequested || waterRefractionRequested || captureOnly;
+    }
+
+    static boolean isWaterRefractionRequested() {
+        var water = VisualStyleRuntime.activeWater();
+        return GeometryWaterRefractionShader.transmissionEnabled() && water.enhanced() && water.displacementStrength() > 0.0f;
+    }
+
+    static boolean isGeometryContinuationRequested() {
+        return GeometryReflectionRuntime.active() && GeometryReflectionShader.distantSsrEnabled();
     }
 
     /**
@@ -56,13 +109,18 @@ public final class ScreenSpaceReflectionRenderer {
     public static void beginFrame() {
         capturedThisFrame = false;
         captureValidThisFrame = false;
+        waterSceneCaptureValidThisFrame = false;
     }
 
     public static void captureOpaqueScene(@Nullable final RenderTarget source) {
+        MetalDevice device = MetalDevice.getInstance();
+        boolean advanced = device != null && device.isAdvancedLightingWorldPassActive();
         if (!shouldCapture()) {
             reportAdmission(null, "capture_not_requested");
             return;
         }
+        boolean glassSceneRequested = advanced && needsGlassScene();
+        boolean waterRefractionRequested = advanced && isWaterRefractionRequested();
         if (capturedThisFrame) {
             return;
         }
@@ -87,9 +145,31 @@ public final class ScreenSpaceReflectionRenderer {
         }
 
         GpuFormat format = colorSource.getFormat();
-        MetalDevice device = MetalDevice.getInstance();
         if (device == null) {
             reportAdmission(null, "metal_device_missing");
+            return;
+        }
+        // Generic texture reads cancel the signed Metal Lab scene before HDR correction.
+        // Apply the read guard to the shared water scene inputs. Standalone SSR keeps its capture policy.
+        boolean traceRequested = isTraceRequested() && !WaterHiZReflectionRenderer.requested();
+        boolean geometryContinuationRequested = advanced && isGeometryContinuationRequested();
+        boolean waterSceneRequested = geometryContinuationRequested || waterRefractionRequested || glassSceneRequested;
+        if (!traceRequested && !waterSceneRequested && !Boolean.getBoolean(PROPERTY_CAPTURE_ONLY)) return;
+        if (waterSceneRequested && !traceRequested) {
+            // An already-refused frame has no signed output to preserve. Retire it before
+            // checking the live frame; a merely installed generation is not a read hazard.
+            device.commandEncoder.detachRefusedSignedMetalLabFrame();
+            if (shouldRefuseRefractionCapture(device.commandEncoder.hasSignedMetalLabFrame())) {
+                reportAdmission(device, geometryContinuationRequested
+                        ? "signed_metal_lab_geometry_continuation_refused"
+                        : "signed_metal_lab_scene_refraction_refused");
+                return;
+            }
+        }
+        // Reflection targets are not the current camera's opaque scene. Never publish them as
+        // the same-frame background for water refraction.
+        if (PlanarReflectionRenderer.isRendering()) {
+            reportAdmission(device, "reflected_pass_refused");
             return;
         }
         TextureTarget currentTarget = getOrCreateTarget(device, width, height, format);
@@ -104,7 +184,15 @@ public final class ScreenSpaceReflectionRenderer {
 
         capturedThisFrame = true;
         captureValidThisFrame = true;
-        reportAdmission(device, isTracingEnabled() ? "ready" : "capture_only");
+        waterSceneCaptureValidThisFrame = waterSceneRequested;
+        reportAdmission(device, isTracingEnabled() ? "ready"
+                : geometryContinuationRequested ? "geometry_continuation_ready"
+                : waterRefractionRequested ? "water_refraction_ready"
+                : glassSceneRequested ? "glass_scene_ready" : "capture_only");
+    }
+
+    static boolean shouldRefuseRefractionCapture(final boolean signedFrame) {
+        return signedFrame;
     }
 
     private static TextureTarget getOrCreateTarget(
@@ -166,12 +254,24 @@ public final class ScreenSpaceReflectionRenderer {
             );
             device.commandEncoder.clearDepthTexture(fallbackDepthTexture, 0.0);
         }
+        if (fallbackColorTexture == null || fallbackColorTexture.isClosed()) {
+            fallbackColorTexture = (MetalGpuTexture) device.createTexture(
+                    "Metallum refraction fallback color",
+                    GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING,
+                    GpuFormat.RGBA8_UNORM,
+                    1,
+                    1,
+                    1,
+                    1
+            );
+            // The shader checks the 1x1 extent before any texture read. Do not upload here:
+            // bind() already owns a live render encoder and an upload would end it.
+        }
     }
 
     /**
-     * Binds SSR color and depth textures to the active render encoder during the translucent pass.
-     * When SSR capture is active, binds color to slot 11 and depth to slot 9. When inactive, binds
-     * fallback depth to slot 9 so shader validation succeeds.
+     * Binds the SSR opaque scene at the existing slot 11 and depth at slot 9. A transparent
+     * cloud-only capture, when active, is bound separately at the texture-only slot 23.
      */
     public static void bind(final MTLRenderCommandEncoder encoder) {
         MetalDevice device = MetalDevice.getInstance();
@@ -179,6 +279,29 @@ public final class ScreenSpaceReflectionRenderer {
             return;
         }
         ensureStaticResources(device);
+
+        // These are independently reserved sampled-image slots and must never shadow GI's
+        // vertex-stage texture 6/7 resources. Metal's stage masks provide per-stage namespaces.
+        boolean waterSceneReady = !PlanarReflectionRenderer.isRendering()
+                && waterSceneCaptureValidThisFrame && isCaptureValid();
+        MetalGpuTexture refractionColor = waterSceneReady
+                ? (MetalGpuTexture) target.getColorTexture() : fallbackColorTexture;
+        MetalGpuTexture refractionDepth = waterSceneReady
+                ? (MetalGpuTexture) target.getDepthTexture() : fallbackDepthTexture;
+        if (WaterHiZReflectionRenderer.requested() && fallbackColorTexture != null) {
+            var pyramid = WaterHiZReflectionRenderer.depthPyramidForCurrentFrame();
+            encoder.setTexture(MetalNativeBridge.isNullHandle(pyramid)
+                            ? fallbackColorTexture.nativeHandle() : pyramid,
+                    GlassOpticsShader.PYRAMID_SLOT, MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+        }
+        if (refractionColor != null && !refractionColor.isClosed()) {
+            encoder.setTextureAndSampler(refractionColor.nativeHandle(), linearClampSampler.nativeHandle(),
+                    REFRACTION_COLOR_SLOT, MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+        }
+        if (refractionDepth != null && !refractionDepth.isClosed()) {
+            encoder.setTextureAndSampler(refractionDepth.nativeHandle(), pointClampSampler.nativeHandle(),
+                    REFRACTION_DEPTH_SLOT, MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+        }
 
         if (isTracingEnabled() && target != null) {
             MetalGpuTexture color = (MetalGpuTexture) target.getColorTexture();
@@ -221,7 +344,7 @@ public final class ScreenSpaceReflectionRenderer {
      * honest: a 1x1 fallback depth stays bound and the shader takes its analytic fallback path.
      */
     public static boolean isTracingEnabled() {
-        return isTraceRequested() && isCaptureValid();
+        return isTraceRequested() && !WaterHiZReflectionRenderer.requested() && isCaptureValid();
     }
 
     /** @deprecated Use {@link #isCaptureValid()} or {@link #isTracingEnabled()} explicitly. */
@@ -262,6 +385,10 @@ public final class ScreenSpaceReflectionRenderer {
             fallbackDepthTexture.close();
             fallbackDepthTexture = null;
         }
+        if (fallbackColorTexture != null) {
+            fallbackColorTexture.close();
+            fallbackColorTexture = null;
+        }
         if (linearClampSampler != null) {
             linearClampSampler.close();
             linearClampSampler = null;
@@ -272,6 +399,7 @@ public final class ScreenSpaceReflectionRenderer {
         }
         capturedThisFrame = false;
         captureValidThisFrame = false;
+        waterSceneCaptureValidThisFrame = false;
         lastAdmissionSignature = null;
     }
 

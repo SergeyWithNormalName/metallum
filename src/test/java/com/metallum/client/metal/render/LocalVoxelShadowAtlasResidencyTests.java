@@ -9,7 +9,9 @@ import com.metallum.client.renderer.LightingPreset;
 import com.metallum.client.renderer.LocalVoxelShadowAtlasLayout;
 import com.metallum.client.renderer.LocalVoxelShadowLayout;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Random;
 import java.util.List;
 import java.util.Set;
 
@@ -28,13 +30,23 @@ public final class LocalVoxelShadowAtlasResidencyTests {
         testPresetAdmissionCaps();
         testHeldAdmissionAndHysteresis();
         testDuplicateStableIdCoalescesHeldProxy();
+        testReusableCandidateCoalescerAgainstLegacy();
+        testReusableCandidateCoalescerBoundAndLifetime();
+        testReusableTrackedIndexAgainstLinearOracle();
+        testReusableTrackedIndexDenseFramesAndLifetime();
         reportStaticAdmissionAllocation();
         testStableResidencyAndLease();
         testReplacementDefersOldPageRetirement();
         testSameEdgeReplacementNeverOverwritesInFlightPage();
         testAbandonedReplacementKeepsOldPageActive();
         testFullAtlasRejectsSameEdgeOverwrite();
+        testFrameGeometryMemo();
+        testRetainedLightScratch();
         testCapacityRecoveryWaitsForFence();
+        testCapacityRecoveryPreparesBeforeRetirement();
+        testCapacityRecoveryPreparationExclusions();
+        testCapacityRecoveryNearTiePressure();
+        testCapacityRecoveryContinuityExclusions();
         testAbsentPageRetiresBehindSubmitFence();
         testFragmentedAtlasRejectsStagingAdmission();
         testApproximateDirectOverflow();
@@ -70,9 +82,9 @@ public final class LocalVoxelShadowAtlasResidencyTests {
     }
 
     private static void testDynamicSuffixLayout() {
-        long[] expectedDynamicBytes = {147_456L, 1_179_648L, 2_359_296L};
-        int[] expectedSlots = {1, 2, 4};
-        int[] expectedEdges = {16, 32, 32};
+        long[] expectedDynamicBytes = {147_456L, 1_179_648L, 2_359_296L, 1_179_648L};
+        int[] expectedSlots = {1, 2, 4, 2};
+        int[] expectedEdges = {16, 32, 32, 32};
         LightingPreset[] presets = LightingPreset.values();
         for (int preset = 0; preset < presets.length; preset++) {
             LocalVoxelShadowLayout.Budget budget = LocalVoxelShadowLayout.forPreset(
@@ -330,6 +342,371 @@ public final class LocalVoxelShadowAtlasResidencyTests {
                                 body, selected, claimed
                         ) == -1,
                 "dynamic atlas hero-slot ownership changed with duplicate insertion order");
+    }
+
+    private static void testReusableTrackedIndexAgainstLinearOracle() {
+        LocalVoxelShadowLayout.DynamicShadowBudget budget =
+                LocalVoxelShadowLayout.forPreset(LightingPreset.BALANCED).dynamicShadows();
+        AdvancedLight held = light(211L, 12.0, -100, LocalShadowSourceClass.CAMERA_HELD);
+        AdvancedLight body = light(211L, 1.0, 100, LocalShadowSourceClass.ENTITY_DYNAMIC);
+        AdvancedLight remote = light(212L, 3.0, 10, LocalShadowSourceClass.ENTITY_DYNAMIC);
+        DynamicShadowAdmission admission = new DynamicShadowAdmission();
+        DynamicShadowAdmission.Result coalesced = admission.select(
+                List.of(
+                        new DynamicShadowAdmission.Candidate(held, false, false),
+                        new DynamicShadowAdmission.Candidate(body, true, true),
+                        candidate(remote, false)
+                ),
+                budget, 0.0, 0.0, 0.0
+        );
+        DynamicShadowAdmission.TrackedIndex index = new DynamicShadowAdmission.TrackedIndex();
+        index.rebuild(coalesced.tracked());
+        for (DynamicShadowAdmission.TrackedCandidate value : coalesced.tracked()) {
+            require(index.get(value.candidate().light().stableId())
+                            == trackedLinearOracle(coalesced.tracked(),
+                                    value.candidate().light().stableId()),
+                    "reusable index disagreed with the linear oracle for held/body coalescing");
+        }
+        require(index.get(211L).candidate().light().shadowSourceClass()
+                        == LocalShadowSourceClass.CAMERA_HELD
+                        && index.get(211L).phase() == DynamicShadowAdmission.Phase.CAMERA_HELD
+                        && !index.get(211L).staticBuildAllowed()
+                        && coalesced.selected(211L).heroSlot() == 0
+                        && coalesced.selected(212L).heroSlot() == 1
+                        && coalesced.selected().size() == 2
+                        && coalesced.candidates() == 2
+                        && coalesced.dropped() == 0
+                        && coalesced.heldAdmitted()
+                        && coalesced.staticToDynamicTransitions() == 2
+                        && coalesced.dynamicToStaticTransitions() == 0,
+                "indexed lookup changed held phase, static-build permission, slot, or accounting");
+
+        DynamicShadowAdmission.TrackedCandidate duplicateFirst = new DynamicShadowAdmission.TrackedCandidate(
+                candidate(light(701L, 1.0, 1, LocalShadowSourceClass.ENTITY_DYNAMIC), false),
+                DynamicShadowAdmission.Phase.MOVING,
+                false
+        );
+        DynamicShadowAdmission.TrackedCandidate duplicateSecond = new DynamicShadowAdmission.TrackedCandidate(
+                candidate(light(701L, 2.0, 2, LocalShadowSourceClass.CAMERA_HELD), false),
+                DynamicShadowAdmission.Phase.CAMERA_HELD,
+                false
+        );
+        DynamicShadowAdmission.Result handBuilt = new DynamicShadowAdmission.Result(
+                List.of(duplicateFirst, duplicateSecond), List.of(), 0, 0,
+                false, 0, 0
+        );
+        index.rebuild(handBuilt.tracked());
+        require(index.get(701L) == trackedLinearOracle(handBuilt.tracked(), 701L)
+                        && index.get(701L) == duplicateFirst,
+                "index did not preserve linear first-match behavior for duplicate IDs");
+
+        List<DynamicShadowAdmission.TrackedCandidate> extremeIds = List.of(
+                tracked(Long.MIN_VALUE), tracked(-1L), tracked(1L), tracked(Long.MAX_VALUE)
+        );
+        index.rebuild(extremeIds);
+        for (DynamicShadowAdmission.TrackedCandidate value : extremeIds) {
+            long stableId = value.candidate().light().stableId();
+            require(index.get(stableId) == trackedLinearOracle(extremeIds, stableId),
+                    "index mishandled an allowed stable-ID extreme");
+        }
+        require(index.get(0L) == trackedLinearOracle(extremeIds, 0L)
+                        && index.get(7_777L) == trackedLinearOracle(extremeIds, 7_777L),
+                "index disagreed with the oracle for absent or reserved IDs");
+
+        index.rebuild(coalesced.tracked());
+        require(index.get(Long.MIN_VALUE) == null && index.get(211L) != null,
+                "frame replacement retained a prior frame's tracked ID");
+        index.clear();
+        DynamicShadowAdmission.Result staticReset = admission.resetForStaticOnlyFrame();
+        require(index.get(211L) == null && index.get(212L) == null
+                        && staticReset == DynamicShadowAdmission.emptyResult()
+                        && staticReset.tracked().isEmpty(),
+                "static-only reset left indexed IDs or tracked values reachable");
+        index.rebuild(extremeIds);
+        index.clear();
+        require(index.get(Long.MIN_VALUE) == null && index.get(Long.MAX_VALUE) == null,
+                "close-style clear left indexed IDs or tracked values reachable");
+    }
+
+    private static void testReusableTrackedIndexDenseFramesAndLifetime() {
+        DynamicShadowAdmission.TrackedIndex index = new DynamicShadowAdmission.TrackedIndex();
+        Random random = new Random(0x61D4_2026L);
+        List<DynamicShadowAdmission.TrackedCandidate> dense = new ArrayList<>();
+        for (int ordinal = 0; ordinal < AdvancedLightingLayout.MAX_GPU_CANDIDATE_LIGHTS;
+                ordinal++) {
+            long stableId;
+            do {
+                stableId = random.nextLong();
+            } while (stableId == 0L);
+            // Keep both objects: the oracle must resolve duplicates to the first object.
+            if (ordinal > 0 && ordinal % 7 == 0) {
+                stableId = dense.get(ordinal - 1).candidate().light().stableId();
+            }
+            dense.add(tracked(stableId));
+        }
+        index.rebuild(dense);
+        assertTrackedIndexMatchesOracle(index, dense);
+        long[] highWaterIds = indexStableIds(index);
+        DynamicShadowAdmission.TrackedCandidate[] highWaterValues = indexValues(index);
+        require(highWaterIds.length == 8_192 && highWaterValues.length == 8_192,
+                "bounded maximum tracked population changed the declared index memory census");
+
+        List<DynamicShadowAdmission.TrackedCandidate> replacements = new ArrayList<>();
+        for (int ordinal = 0; ordinal < 512; ordinal++) {
+            long stableId = dense.get(ordinal).candidate().light().stableId();
+            replacements.add(new DynamicShadowAdmission.TrackedCandidate(
+                    candidate(light(stableId, ordinal, ordinal,
+                            LocalShadowSourceClass.ENTITY_DYNAMIC), true),
+                    DynamicShadowAdmission.Phase.PROMOTING,
+                    true
+            ));
+        }
+        Set<DynamicShadowAdmission.TrackedCandidate> replacementObjects =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        replacementObjects.addAll(replacements);
+        for (int frame = 0; frame < 8; frame++) {
+            index.rebuild(replacements);
+            assertTrackedIndexMatchesOracle(index, replacements);
+            require(indexStableIds(index) == highWaterIds && indexValues(index) == highWaterValues,
+                    "same or smaller frames allocated new index backing arrays");
+            for (DynamicShadowAdmission.TrackedCandidate value : highWaterValues) {
+                require(value == null || replacementObjects.contains(value),
+                        "rebuild retained a prior frame's tracked object");
+            }
+        }
+        long removedId = dense.get(dense.size() - 1).candidate().light().stableId();
+        require(index.get(removedId) == trackedLinearOracle(replacements, removedId),
+                "smaller replacement frame retained an absent ID");
+        index.rebuild(List.of());
+        require(index.get(dense.get(0).candidate().light().stableId()) == null,
+                "empty rebuild left an indexed candidate reachable");
+        assertIndexCleared(highWaterIds, highWaterValues);
+        index.rebuild(dense);
+        index.clear();
+        assertIndexCleared(highWaterIds, highWaterValues);
+        require(indexStableIds(index) == highWaterIds && indexValues(index) == highWaterValues,
+                "clear discarded the high-water backing arrays");
+    }
+
+    private static void assertTrackedIndexMatchesOracle(
+            final DynamicShadowAdmission.TrackedIndex index,
+            final List<DynamicShadowAdmission.TrackedCandidate> tracked
+    ) {
+        for (DynamicShadowAdmission.TrackedCandidate value : tracked) {
+            long stableId = value.candidate().light().stableId();
+            require(index.get(stableId) == trackedLinearOracle(tracked, stableId),
+                    "dense/replacement index changed linear first-match object identity");
+        }
+        require(index.get(0L) == trackedLinearOracle(tracked, 0L)
+                        && index.get(Long.MIN_VALUE) == trackedLinearOracle(tracked, Long.MIN_VALUE)
+                        && index.get(Long.MAX_VALUE) == trackedLinearOracle(tracked, Long.MAX_VALUE),
+                "dense/replacement index changed absent or reserved ID lookup");
+    }
+
+    private static void assertIndexCleared(
+            final long[] stableIds,
+            final DynamicShadowAdmission.TrackedCandidate[] values
+    ) {
+        for (int slot = 0; slot < stableIds.length; slot++) {
+            require(stableIds[slot] == 0L && values[slot] == null,
+                    "clear retained a stable ID or strong candidate reference");
+        }
+    }
+
+    private static long[] indexStableIds(final DynamicShadowAdmission.TrackedIndex index) {
+        return (long[]) indexField(index, "stableIds");
+    }
+
+    private static DynamicShadowAdmission.TrackedCandidate[] indexValues(
+            final DynamicShadowAdmission.TrackedIndex index
+    ) {
+        return (DynamicShadowAdmission.TrackedCandidate[]) indexField(index, "values");
+    }
+
+    private static Object indexField(
+            final DynamicShadowAdmission.TrackedIndex index,
+            final String name
+    ) {
+        try {
+            java.lang.reflect.Field field = DynamicShadowAdmission.TrackedIndex.class
+                    .getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(index);
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError("Cannot inspect index backing lifetime", failure);
+        }
+    }
+
+    /** Independent pre-change map oracle: preserves insertion order and exact duplicate rules. */
+    private static List<DynamicShadowAdmission.Candidate> legacyCandidateCoalescing(
+            final List<DynamicShadowAdmission.Candidate> input,
+            final double x, final double y, final double z
+    ) {
+        var relevance = com.metallum.client.lighting.FrameLightOrder.directComparator(x, y, z);
+        var byId = new java.util.LinkedHashMap<Long, DynamicShadowAdmission.Candidate>();
+        for (var next : input) {
+            java.util.Objects.requireNonNull(next, "input contains null");
+            long id = next.light().stableId();
+            var prior = byId.get(id);
+            if (prior == null) {
+                byId.put(id, next);
+            } else {
+                var preferred = relevance.compare(prior.light(), next.light()) <= 0 ? prior : next;
+                byId.put(id, !prior.light().equals(next.light()) ? preferred
+                        : new DynamicShadowAdmission.Candidate(preferred.light(),
+                                prior.cacheCovered() || next.cacheCovered(),
+                                prior.exactStaticReady() || next.exactStaticReady()));
+            }
+        }
+        return new ArrayList<>(byId.values());
+    }
+
+    private static void requireCoalescingParity(
+            final DynamicShadowAdmission.CandidateCoalescer owner,
+            final List<DynamicShadowAdmission.Candidate> input,
+            final double x, final double y, final double z
+    ) {
+        var expected = legacyCandidateCoalescing(input, x, y, z);
+        var actual = owner.coalesce(input, x, y, z);
+        require(actual.equals(expected), "primitive coalescing changed ordering/readiness/photometry");
+        for (int index = 0; index < expected.size(); index++) {
+            require(actual.get(index).light() == expected.get(index).light(),
+                    "primitive coalescing changed the exact winning source object/payload");
+            require(java.util.Arrays.equals(coalescingSourceBytes(actual.get(index)),
+                            coalescingSourceBytes(expected.get(index))),
+                    "coalescing source identity/photometry bytes differ");
+        }
+        requireCoalescerCleared(owner);
+    }
+
+    private static byte[] coalescingSourceBytes(final DynamicShadowAdmission.Candidate candidate) {
+        var light = candidate.light();
+        var bytes = java.nio.ByteBuffer.allocate(80).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bytes.putLong(light.stableId()).putLong(light.generation());
+        bytes.putDouble(light.x()).putDouble(light.y()).putDouble(light.z());
+        bytes.putFloat(light.radius()).putFloat(light.red()).putFloat(light.green())
+                .putFloat(light.blue()).putFloat(light.intensity());
+        bytes.putInt(light.priority()).putInt(light.kind().ordinal())
+                .putInt(light.shadowSourceClass().ordinal());
+        bytes.put((byte) (candidate.cacheCovered() ? 1 : 0))
+                .put((byte) (candidate.exactStaticReady() ? 1 : 0))
+                .put((byte) (light.denseCellEligible() ? 1 : 0));
+        return bytes.array();
+    }
+
+    private static Object coalescerField(
+            final DynamicShadowAdmission.CandidateCoalescer owner, final String name
+    ) {
+        try {
+            var field = DynamicShadowAdmission.CandidateCoalescer.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(owner);
+        } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+    }
+
+    private static void requireCoalescerCleared(final DynamicShadowAdmission.CandidateCoalescer owner) {
+        for (Object value : (Object[]) coalescerField(owner, "values"))
+            require(value == null, "candidate owner retained a previous frame source reference");
+        for (long id : (long[]) coalescerField(owner, "stableIds"))
+            require(id == 0L, "candidate owner retained a previous frame identity");
+    }
+
+    private static void testReusableCandidateCoalescerAgainstLegacy() {
+        var owner = new DynamicShadowAdmission.CandidateCoalescer();
+        AdvancedLight held = light(211L, 0.25, 3, LocalShadowSourceClass.CAMERA_HELD);
+        AdvancedLight body = light(211L, 0.0, 99, LocalShadowSourceClass.ENTITY_DYNAMIC);
+        var sameLightA = new DynamicShadowAdmission.Candidate(held, false, false);
+        var sameLightB = new DynamicShadowAdmission.Candidate(held, true, true);
+        for (var input : List.of(List.of(sameLightA, candidate(body, true), sameLightB),
+                List.of(candidate(body, true), sameLightB, sameLightA))) {
+            requireCoalescingParity(owner, input, 0.0, 0.0, 0.0);
+            requireCoalescingParity(owner, input, 128.0, -16.0, 64.0);
+        }
+        requireCoalescingParity(owner, List.of(candidate(light(Long.MIN_VALUE, 1.0, 0,
+                        LocalShadowSourceClass.ENTITY_DYNAMIC), false),
+                candidate(light(Long.MAX_VALUE, 2.0, 0, LocalShadowSourceClass.STATIC_CACHE), true),
+                sameLightA, sameLightB), 0.0, 0.0, 0.0);
+        List<DynamicShadowAdmission.Candidate> collisions = new ArrayList<>();
+        for (long id = 1L; collisions.size() < 24; id++) {
+            long mixed = id; mixed ^= mixed >>> 33; mixed *= 0xff51afd7ed558ccdL;
+            mixed ^= mixed >>> 33; mixed *= 0xc4ceb9fe1a85ec53L; mixed ^= mixed >>> 33;
+            if (((int) mixed & 63) == 0) collisions.add(candidate(light(id, id % 8, 0,
+                    LocalShadowSourceClass.ENTITY_DYNAMIC), false));
+        }
+        requireCoalescingParity(new DynamicShadowAdmission.CandidateCoalescer(), collisions, 0.0, 0.0, 0.0);
+        var random = new Random(0xC0A1E5CE);
+        for (int frame = 0; frame < 32; frame++) {
+            List<DynamicShadowAdmission.Candidate> input = new ArrayList<>();
+            for (int index = 0; index < 128; index++) {
+                long id = 1L + random.nextInt(48);
+                var kind = LocalShadowSourceClass.values()[random.nextInt(3)];
+                var light = light(id, random.nextInt(64) / 8.0, random.nextInt(16), kind);
+                input.add(new DynamicShadowAdmission.Candidate(light, random.nextBoolean(), random.nextBoolean()));
+            }
+            requireCoalescingParity(owner, input, frame - 16.0, 5.0, -3.0);
+        }
+        boolean zeroRejected = false;
+        try { light(0L, 0.0, 0, LocalShadowSourceClass.ENTITY_DYNAMIC); }
+        catch (IllegalArgumentException expected) { zeroRejected = true; }
+        require(zeroRejected, "coalescer lost the original reserved-zero source contract");
+    }
+
+    private static void testReusableCandidateCoalescerBoundAndLifetime() {
+        var owner = new DynamicShadowAdmission.CandidateCoalescer();
+        List<DynamicShadowAdmission.Candidate> dense = new ArrayList<>();
+        int maximum = com.metallum.client.lighting.AdvancedLightRegistry.MAX_FRAME_LIGHTS;
+        for (int index = 0; index < maximum; index++)
+            dense.add(candidate(light(index + 1L, index / 8.0, index % 16,
+                    LocalShadowSourceClass.ENTITY_DYNAMIC), false));
+        requireCoalescingParity(owner, dense, 0.0, 0.0, 0.0);
+        Object keys = coalescerField(owner, "stableIds"), values = coalescerField(owner, "values");
+        Object order = coalescerField(owner, "insertionSlots");
+        require(((long[]) keys).length == maximum * 2 && ((int[]) order).length == maximum,
+                "candidate coalescer exceeded the actual input high-water bound");
+        var retainedFrame = owner.coalesce(dense, 0.0, 0.0, 0.0);
+        var retainedCopy = List.copyOf(retainedFrame);
+        for (var next : List.of(dense.subList(0, 1), dense.subList(0, maximum / 2),
+                List.<DynamicShadowAdmission.Candidate>of())) {
+            requireCoalescingParity(owner, next, 0.0, 0.0, 0.0);
+            require(coalescerField(owner, "stableIds") == keys
+                            && coalescerField(owner, "values") == values
+                            && coalescerField(owner, "insertionSlots") == order,
+                    "candidate coalescer reallocated its backing below high-water capacity");
+            require(retainedFrame.equals(retainedCopy), "new coalescing aliased a retained frame result");
+        }
+        List<DynamicShadowAdmission.Candidate> oversized = new ArrayList<>(dense);
+        oversized.add(dense.get(0));
+        requireCoalescingParity(owner, oversized, 0.0, 0.0, 0.0);
+        require(coalescerField(owner, "stableIds") == keys,
+                "out-of-caller-bound compatibility fallback enlarged production owner storage");
+        boolean rejected = false;
+        try { owner.coalesce(java.util.Arrays.asList(dense.get(0), null), 0.0, 0.0, 0.0); }
+        catch (NullPointerException expected) { rejected = true; }
+        require(rejected, "candidate coalescer accepted a null frame candidate");
+        requireCoalescerCleared(owner);
+        requireCoalescingParity(owner, dense.subList(1, 4), 0.0, 0.0, 0.0);
+        owner.clear(); requireCoalescerCleared(owner);
+    }
+
+    private static DynamicShadowAdmission.TrackedCandidate tracked(final long stableId) {
+        return new DynamicShadowAdmission.TrackedCandidate(
+                candidate(light(stableId, 0.0, 0, LocalShadowSourceClass.ENTITY_DYNAMIC), false),
+                DynamicShadowAdmission.Phase.MOVING,
+                false
+        );
+    }
+
+    /** Independent retained implementation of the pre-index lookup contract. */
+    private static DynamicShadowAdmission.TrackedCandidate trackedLinearOracle(
+            final List<DynamicShadowAdmission.TrackedCandidate> tracked,
+            final long stableId
+    ) {
+        for (DynamicShadowAdmission.TrackedCandidate value : tracked) {
+            if (value.candidate().light().stableId() == stableId) {
+                return value;
+            }
+        }
+        return null;
     }
 
     private static void testSubThresholdMotionAccumulates() {
@@ -628,6 +1005,408 @@ public final class LocalVoxelShadowAtlasResidencyTests {
                         && residency.activePage(52L) == null
                         && residency.retiredPageCount() == 1,
                 "capacity recovery did not atomically publish and fence-retire the target");
+    }
+
+    /** Exercise the actual scheduler admission and victim-selection methods without a GPU. */
+    private static void testCapacityRecoveryPreparesBeforeRetirement() {
+        try (RecoveryCpuFixture fixture = new RecoveryCpuFixture()) {
+            long beforeBytes = fixture.residency.usedBytes();
+            int beforePages = fixture.residency.activePageCount();
+            Object budget = fixture.schedule(0L, fixture.pageBytes);
+            require(fixture.admit(budget).equals("PREPARE_PAYLOAD")
+                            && fixture.residency.usedBytes() == beforeBytes
+                            && fixture.residency.activePageCount() == beforePages
+                            && fixture.residency.retiredPageCount() == 0,
+                    "foreground CPU preparation retired a visible page before a payload existed");
+            // An insufficient existing CPU byte budget must fail without touching residency.
+            require(!(boolean) fixture.call("tryScheduleBuild", fixture.target, fixture.mirror,
+                            64, true, 2L, fixture.schedule(0L, fixture.pageBytes - 1L), true)
+                            && fixture.residency.activePageCount() == beforePages
+                            && fixture.residency.retiredPageCount() == 0,
+                    "CPU preparation bypassed the byte cap or evicted on byte-budget rejection");
+            // Drive the real executor rejection branch, not a model of its outcome.
+            fixture.refreshWorkers.shutdownNow();
+            require(!(boolean) fixture.call("tryScheduleBuild", fixture.target, fixture.mirror,
+                            64, true, 2L, budget, true)
+                            && fixture.map("builds").isEmpty()
+                            && fixture.residency.activePageCount() == beforePages
+                            && fixture.residency.usedBytes() == beforeBytes
+                            && fixture.residency.retiredPageCount() == 0,
+                    "rejected foreground task removed its predecessor or retained a build ticket");
+            // A complete payload exercises the existing upload-time capacity-recovery path.
+            fixture.putCompleteUpload();
+            fixture.call("scheduleCapacityRecoveryEviction", fixture.target, fixture.lights,
+                    fixture.mirror, fixture.pageBytes, 2L);
+            require(fixture.residency.activePageCount() == beforePages - 1
+                            && fixture.residency.activePage(fixture.victimId) == null
+                            && fixture.residency.retiredPageCount() == 1
+                            && fixture.residency.usedBytes() == beforeBytes
+                            && fixture.residency.releaseCompleted(4L) == 0
+                            && !LocalVoxelShadowGpuResources.atlasCapacityAllows(
+                            fixture.residency.freeBytes(), 0L, fixture.pageBytes, true),
+                    "completed-payload recovery skipped victim selection or the in-flight range fence");
+            require(fixture.residency.releaseCompleted(5L) == 1
+                            && fixture.residency.canAcquireReplacement(fixture.targetId, 64)
+                            && LocalVoxelShadowGpuResources.atlasCapacityAllows(
+                            fixture.residency.freeBytes(), 0L, fixture.pageBytes, true),
+                    "prepared payload did not regain real capacity at the exact submit fence");
+            var replacement = fixture.residency.reserveReplacement(
+                    fixture.targetId, 64, 6L, 120L, 9L);
+            require(replacement != null && fixture.residency.activePage(fixture.targetId) == null,
+                    "prepared payload became resident before encoded replacement commit");
+            fixture.residency.commitReplacement(replacement);
+            require(fixture.residency.activePageCount() == beforePages
+                            && fixture.residency.usedBytes() == beforeBytes,
+                    "prepared-payload handoff changed the atlas capacity or lost atomic publication");
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError("CPU-only recovery fixture API changed", failure);
+        }
+    }
+
+    private static void testCapacityRecoveryPreparationExclusions() {
+        for (LocalShadowSourceClass sourceClass : LocalShadowSourceClass.values()) {
+            require(LocalVoxelShadowGpuResources.capacityRecoveryPreparationAllowed(
+                            0L, 0, true, sourceClass, true)
+                            == (sourceClass == LocalShadowSourceClass.STATIC_CACHE),
+                    "CPU-only recovery preparation changed held/dynamic source admission");
+        }
+        require(!LocalVoxelShadowGpuResources.capacityRecoveryPreparationAllowed(
+                        1L, 0, true, LocalShadowSourceClass.STATIC_CACHE, true)
+                        && !LocalVoxelShadowGpuResources.capacityRecoveryPreparationAllowed(
+                        0L, 1, true, LocalShadowSourceClass.STATIC_CACHE, true)
+                        && !LocalVoxelShadowGpuResources.capacityRecoveryPreparationAllowed(
+                        0L, 0, false, LocalShadowSourceClass.STATIC_CACHE, true)
+                        && !LocalVoxelShadowGpuResources.capacityRecoveryPreparationAllowed(
+                        0L, 0, true, LocalShadowSourceClass.STATIC_CACHE, false),
+                "CPU recovery preparation admitted multiple payloads, a retired range, background or own refresh");
+        try (RecoveryCpuFixture fixture = new RecoveryCpuFixture()) {
+            long before = fixture.residency.usedBytes();
+            require(fixture.admit(fixture.schedule(fixture.pageBytes, fixture.pageBytes * 2L))
+                            .equals("BLOCKED") && fixture.residency.usedBytes() == before
+                            && fixture.residency.retiredPageCount() == 0,
+                    "an existing pending payload did not block speculative capacity preparation");
+            // A current equal-quality victim less than one cell farther remains protected.
+            Object tied = fixture.frame(light(fixture.targetId, 0.0, 0,
+                    LocalShadowSourceClass.STATIC_CACHE), fixture.victimDistance - 0.5);
+            require(fixture.admit(tied, List.of(tied, fixture.victim), fixture.schedule(0L, fixture.pageBytes))
+                            .equals("BLOCKED") && fixture.residency.retiredPageCount() == 0,
+                    "CPU preparation bypassed the current resident's one-cell continuity margin");
+            // Obsolete ready CPU data is discarded while its predecessor remains resident.
+            fixture.putCompleteUpload();
+            Object moved = fixture.frame(light(fixture.targetId, 1.0, 0,
+                    LocalShadowSourceClass.STATIC_CACHE), 1.0);
+            fixture.call("discardObsoletePending", List.of(moved, fixture.victim), fixture.mirror);
+            require(fixture.map("uploads").isEmpty()
+                            && fixture.residency.activePage(fixture.victimId) != null
+                            && fixture.residency.retiredPageCount() == 0
+                            && fixture.residency.usedBytes() == before,
+                    "obsolete prepared source data evicted a resident or survived identity invalidation");
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError("CPU-only recovery fixture API changed", failure);
+        }
+    }
+
+    /** Null GPU handles are never used: only CPU scheduling/residency methods are invoked. */
+    private static void testFrameGeometryMemo() {
+        try (RecoveryCpuFixture fixture = new RecoveryCpuFixture()) {
+            Object resident = fixture.map("residents").get(fixture.victimId);
+            var memoMirror = LocalVoxelShadowGpuResources.class.getDeclaredField("frameGeometryMirror");
+            memoMirror.setAccessible(true);
+            boolean oracle = (boolean) fixture.call("residentGeometryCurrent", resident, fixture.victim, fixture.mirror);
+            memoMirror.set(fixture.owner, fixture.mirror);
+            require((boolean) fixture.call("residentGeometryCurrent", resident, fixture.victim, fixture.mirror) == oracle,
+                    "frame geometry memo disagrees with uncached oracle");
+            require((boolean) fixture.call("residentGeometryCurrent", resident, fixture.victim, fixture.mirror) == oracle,
+                    "frame geometry memo hit changed result");
+            var stale = new com.metallum.client.voxel.VoxelShadowCacheMirror.Snapshot(
+                    fixture.mirror.clipmap(), 2L, fixture.mirror.bricks(), false);
+            require(!(boolean) fixture.call("residentGeometryCurrent", resident, fixture.victim, stale),
+                    "stale mirror reused memo");
+            var missing = new com.metallum.client.voxel.VoxelShadowCacheMirror.Snapshot(
+                    fixture.mirror.clipmap(), 3L, java.util.Map.of(), true);
+            require(!(boolean) fixture.call("residentGeometryCurrent", resident, fixture.victim, missing),
+                    "missing geometry reused memo");
+            var otherWorldClipmap = new com.metallum.client.voxel.VoxelClipmapSnapshot(
+                    new com.metallum.client.voxel.VoxelWorldToken(2L, "test:other"), 1L,
+                    fixture.mirror.clipmap().levels());
+            var otherWorld = new com.metallum.client.voxel.VoxelShadowCacheMirror.Snapshot(
+                    otherWorldClipmap, 4L, fixture.mirror.bricks(), true);
+            require(!(boolean) fixture.call("residentGeometryCurrent", resident, fixture.victim, otherWorld),
+                    "changed world reused memo");
+            var changedTags = new java.util.HashMap<>(fixture.mirror.bricks());
+            var tagKey = changedTags.keySet().iterator().next();
+            var brickConstructor = com.metallum.client.voxel.VoxelShadowCacheMirror.Brick.class
+                    .getDeclaredConstructors()[0];
+            brickConstructor.setAccessible(true);
+            int cells = 32 * 32 * 32;
+            var wrongTag = (com.metallum.client.voxel.VoxelShadowCacheMirror.Brick)
+                    brickConstructor.newInstance(100, 100, 100, 1, new int[32 * 32],
+                            new byte[cells], new byte[cells / 2], new short[cells]);
+            changedTags.put(tagKey, wrongTag);
+            var changed = new com.metallum.client.voxel.VoxelShadowCacheMirror.Snapshot(
+                    fixture.mirror.clipmap(), 5L, changedTags, true);
+            boolean changedOracle = (boolean) fixture.call("residentGeometryCurrent", resident, fixture.victim, changed);
+            require(!changedOracle, "changed toroidal tag must fail closed");
+            var residentConstructor = fixture.nested("ResidentPage").getDeclaredConstructors()[0];
+            residentConstructor.setAccessible(true);
+            var page = fixture.residency.activePage(fixture.victimId);
+            var differentResident = residentConstructor.newInstance(
+                    LocalVoxelShadowGpuResources.CacheLightKey.of(light(fixture.victimId, 0.0, 0,
+                            LocalShadowSourceClass.STATIC_CACHE)), changed, page, 0);
+            require(!(boolean) fixture.call("residentGeometryCurrent", differentResident, fixture.victim, fixture.mirror),
+                    "different resident identity reused memo");
+            require(!(boolean) fixture.call("residentGeometryCurrent", resident, fixture.target, fixture.mirror),
+                    "changed light key reused memo");
+            require(fixture.call("resident", -123L) == null, "missing resident must fail closed");
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static void testRetainedLightScratch() {
+        try (RecoveryCpuFixture fixture = new RecoveryCpuFixture()) {
+            AdvancedLight retained = light(fixture.victimId, 0.0, 0, LocalShadowSourceClass.STATIC_CACHE);
+            fixture.call("cancelBuildsOutsideSnapshot", List.of(retained, retained), 2L);
+            require(fixture.residency.activePage(fixture.victimId) != null,
+                    "duplicate retained stable ID must keep its page");
+            var scratch = (it.unimi.dsi.fastutil.longs.LongOpenHashSet) fixture.field("retainedLightIds");
+            require(scratch.isEmpty(), "retained scratch must not survive a frame");
+            fixture.call("cancelBuildsOutsideSnapshot", List.of(), 3L);
+            require(fixture.residency.activePage(fixture.victimId) == null,
+                    "subsequent empty snapshot must retire its old page");
+            require(scratch.isEmpty(), "empty snapshot must clear retained scratch");
+            try {
+                fixture.call("cancelBuildsOutsideSnapshot", java.util.Arrays.asList(retained, null), 4L);
+                throw new AssertionError("invalid light should fail");
+            } catch (java.lang.reflect.InvocationTargetException expected) {
+                require(expected.getCause() instanceof NullPointerException, "unexpected failure");
+                require(scratch.isEmpty(), "exception must clear retained scratch");
+            }
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static final class RecoveryCpuFixture implements AutoCloseable {
+        private final LocalVoxelShadowGpuResources owner;
+        private final LocalVoxelShadowAtlasResidency residency;
+        private final java.util.concurrent.ThreadPoolExecutor refreshWorkers;
+        private final com.metallum.client.voxel.VoxelShadowCacheMirror.Snapshot mirror;
+        private final Object target;
+        private final Object victim;
+        private final List<Object> lights;
+        private final long targetId = 11L;
+        private final long victimId = 51L;
+        private final double victimDistance = 20.0;
+        private final long pageBytes = LocalVoxelShadowAtlasLayout.pageAllocationBytes(64);
+
+        private RecoveryCpuFixture() throws ReflectiveOperationException {
+            var constructor = LocalVoxelShadowGpuResources.class.getDeclaredConstructors()[0];
+            constructor.setAccessible(true);
+            owner = (LocalVoxelShadowGpuResources) constructor.newInstance(
+                    1L, LocalVoxelShadowLayout.forPreset(LightingPreset.PERFORMANCE),
+                    null, null, null, null, null);
+            residency = (LocalVoxelShadowAtlasResidency) field("residency");
+            refreshWorkers = (java.util.concurrent.ThreadPoolExecutor) field("cacheRefreshWorkers");
+            var clipmap = new com.metallum.client.voxel.VoxelClipmapSnapshot(
+                    new com.metallum.client.voxel.VoxelWorldToken(1L, "test:recovery"), 1L,
+                    List.of(new com.metallum.client.voxel.VoxelClipmapSnapshot.Level(
+                            0, 1, 256, -4L, -4L, -4L, 8)));
+            // Known AIR bricks provide real current-geometry proof; missing data is not READY.
+            var bricks = new java.util.HashMap<com.metallum.client.voxel.VoxelShadowCacheMirror.Key,
+                    com.metallum.client.voxel.VoxelShadowCacheMirror.Brick>();
+            var brickConstructor = com.metallum.client.voxel.VoxelShadowCacheMirror.Brick.class
+                    .getDeclaredConstructors()[0];
+            brickConstructor.setAccessible(true);
+            int cells = 32 * 32 * 32;
+            for (int x : new int[] {-1, 0}) for (int y : new int[] {-1, 0}) {
+                for (int z : new int[] {-1, 0}) {
+                    var brick = (com.metallum.client.voxel.VoxelShadowCacheMirror.Brick)
+                            brickConstructor.newInstance(x, y, z, 1, new int[32 * 32],
+                            new byte[cells], new byte[cells / 2], new short[cells]);
+                    bricks.put(new com.metallum.client.voxel.VoxelShadowCacheMirror.Key(
+                            0, Math.floorMod(x, 8), Math.floorMod(y, 8), Math.floorMod(z, 8)), brick);
+                }
+            }
+            mirror = new com.metallum.client.voxel.VoxelShadowCacheMirror.Snapshot(
+                    clipmap, 1L, bricks, true);
+            AdvancedLight victimLight = light(victimId, 0.0, 0, LocalShadowSourceClass.STATIC_CACHE);
+            target = frame(light(targetId, 0.0, 0, LocalShadowSourceClass.STATIC_CACHE), 1.0);
+            victim = frame(victimLight, victimDistance);
+            lights = List.of(target, victim);
+            // Pressure includes the actual replacement reserve, not invented free GPU bytes.
+            for (long id = victimId; residency.freeBytes() >= pageBytes * 2L; id++) {
+                var page = residency.acquire(id, 64, 1L, 120L, 1L).page();
+                require(page != null, "CPU recovery pressure fixture could not fill its atlas");
+                if (id == victimId) {
+                    var residentConstructor = nested("ResidentPage").getDeclaredConstructors()[0];
+                    residentConstructor.setAccessible(true);
+                    map("residents").put(id, residentConstructor.newInstance(
+                            LocalVoxelShadowGpuResources.CacheLightKey.of(victimLight), mirror, page, 0));
+                }
+            }
+        }
+
+        private Object frame(AdvancedLight light, double distance) throws ReflectiveOperationException {
+            var constructor = nested("FrameLight").getDeclaredConstructors()[0];
+            constructor.setAccessible(true);
+            return constructor.newInstance(0, light, LocalVoxelShadowGpuResources.CacheLightKey.of(light),
+                    64, distance, 64, 0, true, mirror.clipmap(), true,
+                    DynamicShadowAdmission.Phase.STATIC, -1, false, true);
+        }
+
+        private Object schedule(long pending, long cap) throws ReflectiveOperationException {
+            var constructor = nested("BuildScheduleBudget").getDeclaredConstructors()[0];
+            constructor.setAccessible(true);
+            return constructor.newInstance(pending == 0L ? 0 : 1, pending == 0L ? 0 : 1,
+                    0, pending, cap, 1, 1);
+        }
+
+        private String admit(Object schedule) throws ReflectiveOperationException {
+            return admit(target, lights, schedule);
+        }
+
+        private String admit(Object source, List<Object> frameLights, Object schedule)
+                throws ReflectiveOperationException {
+            return call("foregroundCapacityAdmission", source, frameLights, mirror, 64,
+                    2L, schedule, null, true).toString();
+        }
+
+        private void putCompleteUpload() throws ReflectiveOperationException {
+            var request = new LocalVoxelShadowGpuResources.BuildRequest(
+                    LocalVoxelShadowGpuResources.CacheLightKey.of(light(targetId, 0.0, 0,
+                            LocalShadowSourceClass.STATIC_CACHE)), 1L, 1L, 1L,
+                    64, 64, 0, true, List.of(new LocalVoxelShadowGpuResources.CacheLevelKey(
+                            0, 1, 256, 8)));
+            var result = new com.metallum.client.voxel.VoxelShadowCacheBuilder.PageResult(
+                    new byte[Math.toIntExact(pageBytes)], 64, 0, 6 * 64 * 64, 0, true);
+            var constructor = nested("AtlasUpload").getDeclaredConstructors()[0];
+            constructor.setAccessible(true);
+            map("uploads").put(targetId, constructor.newInstance(request, mirror, result, 0L));
+        }
+
+        private Class<?> nested(String name) throws ClassNotFoundException {
+            return Class.forName(LocalVoxelShadowGpuResources.class.getName() + "$" + name);
+        }
+
+        private Object call(String name, Object... arguments) throws ReflectiveOperationException {
+            for (var method : LocalVoxelShadowGpuResources.class.getDeclaredMethods()) {
+                if (method.getName().equals(name) && method.getParameterCount() == arguments.length) {
+                    method.setAccessible(true);
+                    return method.invoke(owner, arguments);
+                }
+            }
+            throw new NoSuchMethodException(name);
+        }
+
+        private Object field(String name) throws ReflectiveOperationException {
+            var field = LocalVoxelShadowGpuResources.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(owner);
+        }
+
+        @SuppressWarnings("unchecked")
+        private java.util.Map<Long, Object> map(String name) throws ReflectiveOperationException {
+            return (java.util.Map<Long, Object>) field(name);
+        }
+
+        @Override public void close() {
+            // No GPU close or worker execution; release the two unused CPU executors only.
+            refreshWorkers.shutdownNow();
+            try {
+                ((java.util.concurrent.ThreadPoolExecutor) field("cacheWorkers")).shutdownNow();
+            } catch (ReflectiveOperationException failure) {
+                throw new AssertionError(failure);
+            }
+        }
+    }
+
+    private static void testCapacityRecoveryNearTiePressure() {
+        long bytes = LocalVoxelShadowAtlasLayout.pageAllocationBytes(8);
+        for (int subdivision : new int[] {1, 2, 4}) {
+            LocalVoxelShadowAtlasResidency residency = new LocalVoxelShadowAtlasResidency(bytes * 2L);
+            LocalVoxelShadowAtlasResidency.Page old = residency.acquire(51L, 8, 1L, 120L, 1L).page();
+            residency.acquire(52L, 8, 1L, 120L, 1L);
+            double cell = 1.0 / subdivision;
+            for (double gap : new double[] {0.0, cell / 2.0, cell - 0.000001}) {
+                require(!LocalVoxelShadowGpuResources.retireCapacityRecoveryVictim(
+                                residency, 11L, 51L, bytes, 5L,
+                                LocalShadowSourceClass.STATIC_CACHE, LocalShadowSourceClass.STATIC_CACHE,
+                                true, true, false, subdivision, 10.0, 10.0 + gap)
+                                && residency.activePage(51L).allocationId() == old.allocationId()
+                                && residency.activePageCount() == 2 && residency.retiredPageCount() == 0
+                                && residency.usedBytes() == bytes * 2L
+                                && !residency.canAcquireReplacement(11L, 8),
+                        "full atlas swapped a current equal-quality shadow at a distance/unsigned-ID tie");
+            }
+            require(LocalVoxelShadowGpuResources.retireCapacityRecoveryVictim(
+                            residency, 11L, 51L, bytes, 5L,
+                            LocalShadowSourceClass.STATIC_CACHE, LocalShadowSourceClass.STATIC_CACHE,
+                            true, true, false, subdivision, 10.0, 10.0 + cell)
+                            && residency.activePage(51L) == null
+                            && residency.releaseCompleted(4L) == 0
+                            && !residency.canAcquireReplacement(11L, 8),
+                    "materially nearer hero recovery skipped continuity bound or GPU fence");
+            require(residency.releaseCompleted(5L) == 1 && residency.canAcquireReplacement(11L, 8),
+                    "materially nearer source did not regain capacity at the exact fence");
+            var replacement = residency.reserveReplacement(11L, 8, 6L, 120L, 9L);
+            require(replacement != null && residency.activePage(11L) == null,
+                    "nearer source became resident before its encoded replacement committed");
+            residency.commitReplacement(replacement);
+            require(residency.activePage(11L) != null && residency.activePage(52L) != null
+                            && residency.usedBytes() == bytes * 2L,
+                    "nearer source lost atomic admission or changed the atlas capacity");
+        }
+    }
+
+    private static void testCapacityRecoveryContinuityExclusions() {
+        long bytes = LocalVoxelShadowAtlasLayout.pageAllocationBytes(8);
+        // Dirty/incompatible proof, stronger quality/priority and dynamic/held classes bypass
+        // the near-tie policy. These exercise the same real retirement boundary as production.
+        for (int scenario = 0; scenario < 6; scenario++) {
+            LocalVoxelShadowAtlasResidency residency = new LocalVoxelShadowAtlasResidency(bytes);
+            residency.acquire(51L, 8, 1L, 120L, 1L);
+            LocalShadowSourceClass targetClass = scenario == 2 ? LocalShadowSourceClass.CAMERA_HELD
+                    : scenario == 3 ? LocalShadowSourceClass.ENTITY_DYNAMIC : LocalShadowSourceClass.STATIC_CACHE;
+            LocalShadowSourceClass victimClass = scenario == 4 ? LocalShadowSourceClass.CAMERA_HELD
+                    : scenario == 5 ? LocalShadowSourceClass.ENTITY_DYNAMIC : LocalShadowSourceClass.STATIC_CACHE;
+            require(LocalVoxelShadowGpuResources.retireCapacityRecoveryVictim(
+                            residency, 11L, 51L, bytes, 5L, targetClass, victimClass,
+                            scenario != 0, scenario != 1, false, 4, 10.0, 10.0)
+                            && residency.retiredPageCount() == 1 && residency.releaseCompleted(4L) == 0,
+                    "continuity margin blocked dirty/incompatible/stronger/dynamic coverage recovery");
+        }
+        LocalVoxelShadowAtlasResidency farther = new LocalVoxelShadowAtlasResidency(bytes);
+        farther.acquire(51L, 8, 1L, 120L, 1L);
+        require(LocalVoxelShadowGpuResources.retireCapacityRecoveryVictim(
+                        farther, 11L, 51L, bytes, 5L,
+                        LocalShadowSourceClass.STATIC_CACHE, LocalShadowSourceClass.STATIC_CACHE,
+                        true, true, false, 4, 10.0, 10.250001),
+                "strictly beyond-cell hero admission was suppressed");
+        LocalVoxelShadowAtlasResidency own = new LocalVoxelShadowAtlasResidency(bytes);
+        own.acquire(51L, 8, 1L, 120L, 1L);
+        require(LocalVoxelShadowGpuResources.retireCapacityRecoveryVictim(
+                        own, 51L, 51L, bytes, 5L,
+                        LocalShadowSourceClass.STATIC_CACHE, LocalShadowSourceClass.STATIC_CACHE,
+                        true, true, true, 4, 10.0, 10.0),
+                "own predecessor refresh was blocked by new-source hysteresis or its own pending upload");
+        LocalVoxelShadowAtlasResidency pending = new LocalVoxelShadowAtlasResidency(bytes);
+        var old = pending.acquire(51L, 8, 1L, 120L, 1L).page();
+        require(!LocalVoxelShadowGpuResources.retireCapacityRecoveryVictim(
+                        pending, 11L, 51L, bytes, 5L,
+                        LocalShadowSourceClass.STATIC_CACHE, LocalShadowSourceClass.STATIC_CACHE,
+                        false, false, true, 4, 10.0, 11.0)
+                        && pending.activePage(51L).allocationId() == old.allocationId(),
+                "foreground recovery retired another source with unfinished build/upload work");
+        // Nonvisible retirement remains independent and cannot be delayed by the new margin.
+        require(pending.retire(51L, 5L) && pending.releaseCompleted(4L) == 0,
+                "nonvisible retirement lost its existing GPU fence");
+        require(!LocalVoxelShadowGpuResources.retireCapacityRecoveryVictim(
+                        pending, 11L, 51L, bytes, 5L,
+                        LocalShadowSourceClass.STATIC_CACHE, LocalShadowSourceClass.STATIC_CACHE,
+                        false, false, false, 4, 10.0, 11.0)
+                        && pending.releaseCompleted(5L) == 1,
+                "recovery bypassed an outstanding retirement fence");
     }
 
     private static void testAbsentPageRetiresBehindSubmitFence() {

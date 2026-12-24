@@ -10,7 +10,7 @@ package com.metallum.client.gi.live;
  * non-blocking blit.</p>
  */
 public final class GiLiveDebugProbeLayout {
-    public static final int ABI_VERSION = 1;
+    public static final int ABI_VERSION = 2;
     public static final int LAYOUT_BYTES = 64;
     public static final int MAX_SAMPLES = 7;
     public static final int READBACK_BYTES = 7_168;
@@ -56,10 +56,12 @@ public final class GiLiveDebugProbeLayout {
     public static final int RESULT_SAMPLE_LOCAL_Y_OFFSET = 20;
     public static final int RESULT_SAMPLE_LOCAL_Z_OFFSET = 24;
     public static final int RESULT_SAMPLE_FLAGS_OFFSET = 28;
-    /** Twelve little-endian floats: R/G/B each contain the four L1 SH coefficients. */
-    public static final int RESULT_SAMPLE_SH_COEFFICIENTS_OFFSET = 32;
+    /** Six little-endian RGB9E5 words, in -X,+X,-Y,+Y,-Z,+Z order. */
+    public static final int RESULT_SAMPLE_PACKED_FACES_OFFSET = 32;
     public static final int RESULT_SAMPLE_CONFIDENCE_OFFSET = 80;
-    public static final int RESULT_SAMPLE_SURFACE_COVERAGE_OFFSET = 81;
+    public static final int RESULT_SAMPLE_FACE_SUPPORT_MASK_OFFSET = 81;
+    /** Legacy byte-offset alias; ABI 2 stores a six-bit face support mask here. */
+    public static final int RESULT_SAMPLE_SURFACE_COVERAGE_OFFSET = RESULT_SAMPLE_FACE_SUPPORT_MASK_OFFSET;
 
     public static final int STATUS_OK = GiLiveLayout.STATUS_OK;
     public static final int STATUS_INVALID = GiLiveLayout.STATUS_INVALID;
@@ -88,7 +90,7 @@ public final class GiLiveDebugProbeLayout {
     public static void validateJavaLayouts() {
         if (REQUEST_SAMPLES_OFFSET + MAX_SAMPLES * REQUEST_SAMPLE_BYTES != REQUEST_BYTES
                 || RESULT_SAMPLES_OFFSET + MAX_SAMPLES * RESULT_SAMPLE_BYTES != RESULT_BYTES
-                || RESULT_SAMPLE_CONFIDENCE_OFFSET != RESULT_SAMPLE_SH_COEFFICIENTS_OFFSET
+                || RESULT_SAMPLE_CONFIDENCE_OFFSET != RESULT_SAMPLE_PACKED_FACES_OFFSET
                 + 12 * Float.BYTES) {
             throw new IllegalStateException("G6 debug probe Java layout drift");
         }

@@ -245,7 +245,7 @@ def verify(root: Path) -> None:
     if "TextureAtlasSprite" in candidate_source or "NativeImage" in candidate_source:
         raise ContractError("G2 immutable candidate retains an atlas/image object")
 
-    upload = source(root, "src/main/java/com/metallum/mixin/gi/GiSemanticUploadMixin.java")
+    upload = source(root, "src/main/java/com/metallum/client/compat/sodium/mixin/gi/GiSemanticUploadMixin.java")
     if "uploadResults" not in upload or "at = @At(\"RETURN\")" not in upload:
         raise ContractError("G2 publication moved away from accepted Sodium upload RETURN")
     field_wrapper = source(root, "src/main/java/com/metallum/client/gi/field/GiSemanticFieldGpuResources.java")
@@ -260,7 +260,7 @@ def verify(root: Path) -> None:
     ):
         if token not in metal:
             raise ContractError(f"G2 conditional/fallback mip contract is missing: {token}")
-    native = source(root, "src/main/native/MetallumNative.swift")
+    native = source(root, "src/main/native/gi/GiSemantic.swift")
     for token in (
             "MetallumGiSemanticContextV1", ".rgba16Unorm", ".rgba16Float", ".rgba8Uint",
             ".r16Uint", "descriptor.storageMode = .private", "metallum_gi_semantic_capture_slice_once_v1",
@@ -268,9 +268,12 @@ def verify(root: Path) -> None:
         if token not in native:
             raise ContractError(f"G2 native private seven-plane contract is missing: {token}")
 
+    shader_dir = root / "src/main/java/com/metallum/client/lighting/shader"
     for production_path in (
-            "src/main/java/com/metallum/client/metal/render/MetalCommandEncoder.java",
-            "src/main/java/com/metallum/client/lighting/shader/AdvancedDirectLightingShaderPatcher.java",
+        "src/main/java/com/metallum/client/metal/render/MetalCommandEncoder.java",
+        "src/main/java/com/metallum/client/lighting/shader/AdvancedDirectLightingShaderPatcher.java",
+        *(str(path.relative_to(root)) for path in sorted(shader_dir.glob("*.java"))
+          if path.name != "AdvancedDirectLightingShaderPatcher.java"),
     ):
         production = source(root, production_path)
         if any(token in production for token in (

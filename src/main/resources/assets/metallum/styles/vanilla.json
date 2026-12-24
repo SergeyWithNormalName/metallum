@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "id": "metallum:vanilla",
+  "name": "Vanilla",
+  "nameKey": "metallum.style.vanilla",
+  "celestial": {
+    "normalSunColor": [1.0, 0.93, 0.78],
+    "horizonSunColor": [1.0, 0.93, 0.78],
+    "sunTransitionMinAltitude": 0.015,
+    "sunTransitionMaxAltitude": 0.16,
+    "sunIntensityScale": 1.65,
+    "moonColor": [0.5, 0.62, 0.9],
+    "moonIntensityScale": 0.13,
+    "moonPhaseFloor": 0.18,
+    "moonPhaseResponse": 0.82,
+    "daySkyTint": [1.0, 1.0, 1.0],
+    "sunsetSkyTint": [1.0, 1.0, 1.0],
+    "nightSkyTint": [1.0, 1.0, 1.0],
+    "skyIntensityScale": 1.0,
+    "dayAmbientTint": [1.0, 1.0, 1.0],
+    "nightAmbientTint": [1.0, 1.0, 1.0],
+    "ambientIntensityScale": 1.0
+  },
+  "atmosphere": {
+    "fogDistanceStartRatio": 1.0,
+    "sunsetAtmosphereWeight": 0.0,
+    "nightCoolWeight": 0.0,
+    "rainDistanceScale": 0.0,
+    "thunderDistanceScale": 0.0,
+    "weatherDarkeningScale": 0.0,
+    "dayAtmosphereWeight": 0.0,
+    "dayAtmosphereTint": [1.0, 1.0, 1.0]
+  },
+  "clouds": {
+    "thickness": 0.0,
+    "softness": 0.0,
+    "rim": 0.0
+  },
+  "water": {
+    "enhanced": false,
+    "preservesPreReflectionAppearance": false,
+    "waveStrength": 0.0,
+    "displacementStrength": 0.0,
+    "reflectionStrength": 0.0,
+    "skyReflectionStrength": 0.0,
+    "refractionStrength": 0.0,
+    "reflectionBodyStrength": 0.0,
+    "causticStrength": 0.0,
+    "roughness": 0.075,
+    "transmission": 0.0,
+    "opticalDepth": 0.0,
+    "absorption": [0.0, 0.0, 0.0]
+  },
+  "lighting": {
+    "giDiffuseStrength": 0.85,
+    "thinSssStrength": 1.0,
+    "localGodRayStrength": 0.8
+  },
+  "postProcess": {
+    "hdrStrength": 1.0,
+    "bloomStrength": 0.22,
+    "godRayIntensity": 0.3,
+    "sunsetWarmth": 1.0,
+    "thinSssUserStrength": 1.0
+  }
+}

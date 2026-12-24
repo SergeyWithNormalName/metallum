@@ -26,7 +26,18 @@ public final class GiReceiverCompatibility {
     ) {
         return MINECRAFT_VERSION.equals(minecraftVersion)
                 && SODIUM_VERSION.equals(sodiumVersion)
-                && MIXIN_EXTRAS_VERSION.equals(mixinExtrasVersion);
+                && supportsMixinExtras(mixinExtrasVersion);
+    }
+
+    private static boolean supportsMixinExtras(final String version) {
+        // Loader 0.19.3 and 0.20.1 supply different MixinExtras for the same
+        // 26.2 Sodium layout. Never widen either port to the older injector.
+        return MIXIN_EXTRAS_VERSION.equals(version)
+                || ("26.2".equals(MINECRAFT_VERSION) && "0.5.5".equals(version));
+    }
+
+    static String expectedMixinExtras() {
+        return "26.2".equals(MINECRAFT_VERSION) ? "0.5.4 or 0.5.5" : MIXIN_EXTRAS_VERSION;
     }
 
     /** Unit-test override; production admission always uses Fabric Loader metadata. */
@@ -36,23 +47,17 @@ public final class GiReceiverCompatibility {
 
     private static boolean detectInstalledSupport() {
         FabricLoader loader = FabricLoader.getInstance();
-        return hasExactVersion(loader, "minecraft", MINECRAFT_VERSION)
-                && hasExactVersion(loader, "sodium", SODIUM_VERSION)
-                && hasExactVersion(loader, "mixinextras", MIXIN_EXTRAS_VERSION);
+        return supportsExactVersions(installedVersion(loader, "minecraft"),
+                installedVersion(loader, "sodium"), installedVersion(loader, "mixinextras"));
     }
 
-    private static boolean hasExactVersion(
-            final FabricLoader loader,
-            final String modId,
-            final String expectedVersion
-    ) {
+    private static String installedVersion(final FabricLoader loader, final String modId) {
         try {
             return loader.getModContainer(modId)
                     .map(container -> container.getMetadata().getVersion().getFriendlyString())
-                    .filter(expectedVersion::equals)
-                    .isPresent();
-        } catch (Throwable ignored) {
-            return false;
+                    .orElse(null);
+        } catch (RuntimeException | LinkageError unavailable) {
+            return null;
         }
     }
 }

@@ -14,8 +14,19 @@ public record CelestialLightingProfile(
         LinearColor moonColor,
         float moonIntensityScale,
         float moonPhaseFloor,
-        float moonPhaseResponse
+        float moonPhaseResponse,
+        LinearColor daySkyTint,
+        LinearColor sunsetSkyTint,
+        LinearColor nightSkyTint,
+        float skyIntensityScale,
+        LinearColor dayAmbientTint,
+        LinearColor nightAmbientTint,
+        float ambientIntensityScale,
+        float sunPathRotation
 ) {
+    public static final float MIN_SUN_PATH_ROTATION = -90.0f;
+    public static final float MAX_SUN_PATH_ROTATION = 90.0f;
+
     public CelestialLightingProfile {
         Objects.requireNonNull(normalSunColor, "normalSunColor");
         Objects.requireNonNull(horizonSunColor, "horizonSunColor");
@@ -32,6 +43,106 @@ public record CelestialLightingProfile(
         requireNonNegative(moonIntensityScale, "moonIntensityScale");
         requireUnitRange(moonPhaseFloor, "moonPhaseFloor");
         requireNonNegative(moonPhaseResponse, "moonPhaseResponse");
+        Objects.requireNonNull(daySkyTint, "daySkyTint");
+        Objects.requireNonNull(sunsetSkyTint, "sunsetSkyTint");
+        Objects.requireNonNull(nightSkyTint, "nightSkyTint");
+        requireNonNegative(skyIntensityScale, "skyIntensityScale");
+        Objects.requireNonNull(dayAmbientTint, "dayAmbientTint");
+        Objects.requireNonNull(nightAmbientTint, "nightAmbientTint");
+        requireNonNegative(ambientIntensityScale, "ambientIntensityScale");
+        requireFinite(sunPathRotation, "sunPathRotation");
+        if (sunPathRotation < MIN_SUN_PATH_ROTATION || sunPathRotation > MAX_SUN_PATH_ROTATION) {
+            throw new IllegalArgumentException("sunPathRotation must be within [-90.0, 90.0]");
+        }
+    }
+
+    /**
+     * Backward-compatible 16-parameter constructor defaulting {@code sunPathRotation} to {@code 0.0}.
+     */
+    public CelestialLightingProfile(
+            final LinearColor normalSunColor,
+            final LinearColor horizonSunColor,
+            final float sunTransitionMinAltitude,
+            final float sunTransitionMaxAltitude,
+            final float sunIntensityScale,
+            final LinearColor moonColor,
+            final float moonIntensityScale,
+            final float moonPhaseFloor,
+            final float moonPhaseResponse,
+            final LinearColor daySkyTint,
+            final LinearColor sunsetSkyTint,
+            final LinearColor nightSkyTint,
+            final float skyIntensityScale,
+            final LinearColor dayAmbientTint,
+            final LinearColor nightAmbientTint,
+            final float ambientIntensityScale
+    ) {
+        this(
+                normalSunColor,
+                horizonSunColor,
+                sunTransitionMinAltitude,
+                sunTransitionMaxAltitude,
+                sunIntensityScale,
+                moonColor,
+                moonIntensityScale,
+                moonPhaseFloor,
+                moonPhaseResponse,
+                daySkyTint,
+                sunsetSkyTint,
+                nightSkyTint,
+                skyIntensityScale,
+                dayAmbientTint,
+                nightAmbientTint,
+                ambientIntensityScale,
+                0.0f
+        );
+    }
+
+    /**
+     * Backward-compatible 9-parameter constructor defaulting sky and ambient modulations to identity.
+     */
+    public CelestialLightingProfile(
+            final LinearColor normalSunColor,
+            final LinearColor horizonSunColor,
+            final float sunTransitionMinAltitude,
+            final float sunTransitionMaxAltitude,
+            final float sunIntensityScale,
+            final LinearColor moonColor,
+            final float moonIntensityScale,
+            final float moonPhaseFloor,
+            final float moonPhaseResponse
+    ) {
+        this(
+                normalSunColor,
+                horizonSunColor,
+                sunTransitionMinAltitude,
+                sunTransitionMaxAltitude,
+                sunIntensityScale,
+                moonColor,
+                moonIntensityScale,
+                moonPhaseFloor,
+                moonPhaseResponse,
+                LinearColor.WHITE,
+                LinearColor.WHITE,
+                LinearColor.WHITE,
+                1.0f,
+                LinearColor.WHITE,
+                LinearColor.WHITE,
+                1.0f,
+                0.0f
+        );
+    }
+
+    public CelestialLightingProfile withSunPathRotation(final float rotationDeg) {
+        float clamped = Float.isFinite(rotationDeg)
+                ? Math.clamp(rotationDeg, MIN_SUN_PATH_ROTATION, MAX_SUN_PATH_ROTATION)
+                : 0.0f;
+        return new CelestialLightingProfile(
+                normalSunColor, horizonSunColor, sunTransitionMinAltitude, sunTransitionMaxAltitude, sunIntensityScale,
+                moonColor, moonIntensityScale, moonPhaseFloor, moonPhaseResponse,
+                daySkyTint, sunsetSkyTint, nightSkyTint, skyIntensityScale,
+                dayAmbientTint, nightAmbientTint, ambientIntensityScale, clamped
+        );
     }
 
     /**
@@ -58,6 +169,30 @@ public record CelestialLightingProfile(
     public float evaluateMoonPhaseScale(final float moonPhaseBrightness) {
         float safePhase = Math.clamp(moonPhaseBrightness, 0.0f, 1.0f);
         return this.moonPhaseFloor + this.moonPhaseResponse * safePhase;
+    }
+
+    /**
+     * Evaluates the style-specific sky irradiance modulation (color tint scaled by intensity).
+     */
+    public LinearColor evaluateSkyModulation(final float altitude, final boolean moon) {
+        if (moon) {
+            return this.nightSkyTint.scale(this.skyIntensityScale);
+        }
+        if (this.daySkyTint.equals(this.sunsetSkyTint)) {
+            return this.daySkyTint.scale(this.skyIntensityScale);
+        }
+        float clampedAltitude = Math.max(altitude, 0.0f);
+        float warmth = 1.0f - smoothstep(this.sunTransitionMinAltitude, this.sunTransitionMaxAltitude, clampedAltitude);
+        LinearColor blended = LinearColor.lerp(this.daySkyTint, this.sunsetSkyTint, warmth);
+        return blended.scale(this.skyIntensityScale);
+    }
+
+    /**
+     * Evaluates the style-specific ambient radiance modulation (color tint scaled by intensity).
+     */
+    public LinearColor evaluateAmbientModulation(final float altitude, final boolean moon) {
+        LinearColor tint = moon ? this.nightAmbientTint : this.dayAmbientTint;
+        return tint.scale(this.ambientIntensityScale);
     }
 
     private static float smoothstep(final float low, final float high, final float value) {

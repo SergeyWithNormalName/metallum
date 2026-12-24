@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "nether-lava-pregenerated-v1",
+  "fixture": {
+    "id": "nether-lava-pregenerated-v1",
+    "sha256": "5b5d961887c7e892937a904ffd44b0c0300bebbf23f774d088d5587e5d2edc99"
+  },
+  "player": {
+    "name": "MetallumBench",
+    "uuid": "b07a402a-d8ea-354f-9398-aaf208a798b9"
+  },
+  "dimension": "minecraft:the_nether",
+  "position": [
+    0.0,
+    32.0,
+    0.0
+  ],
+  "rotation": {
+    "yaw": 0.0,
+    "pitch": 15.0
+  },
+  "camera": "FIRST_PERSON",
+  "clock": {
+    "total_ticks": 181406,
+    "paused": true
+  },
+  "weather": {
+    "mode": "clear",
+    "frozen": true,
+    "clear_duration_ticks": 6000
+  },
+  "simulation": {
+    "frozen": true
+  },
+  "readiness": {
+    "stable_frames": 120,
+    "timeout_frames": 6000,
+    "position_epsilon": 0.0001,
+    "angle_epsilon": 0.001
+  }
+}

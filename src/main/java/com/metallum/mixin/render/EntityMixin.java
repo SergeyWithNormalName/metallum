@@ -1,5 +1,6 @@
 package com.metallum.mixin.render;
 
+import com.metallum.client.lighting.reflection.geometry.GeometryReflectionModelCapture;
 import com.metallum.client.renderer.temporal.EntityAccessor;
 import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
@@ -42,5 +43,11 @@ public class EntityMixin implements EntityAccessor {
     @Inject(method = "teleportRelative", at = @At("HEAD"), require = 0)
     private void metallum$onTeleportRelative(CallbackInfo ci) {
         this.metallum$explicitTeleport = true;
+    }
+
+    @Inject(method = "remove", at = @At("HEAD"), require = 0)
+    private void metallum$retireReflectionModel(net.minecraft.world.entity.Entity.RemovalReason reason,
+            CallbackInfo ci) {
+        GeometryReflectionModelCapture.invalidateEntity((Entity) (Object) this);
     }
 }

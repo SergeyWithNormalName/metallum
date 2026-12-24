@@ -1,6 +1,8 @@
 package com.metallum.client.hdr;
 
+import com.metallum.client.lighting.cloud.CloudAppearanceShader;
 import com.metallum.client.lighting.shader.AdvancedDirectLightingShaderTests;
+import com.metallum.client.renderer.style.CloudStyleProfile;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -22,6 +24,7 @@ public final class MetallumMaterialContractTests {
         Map<MetallumMaterialPreflightGate.ShaderKey, String> sources = loadRequiredSources();
         testActualShaderCoverageAndMappings(sources);
         testVanillaLinearMaterialAdapters(sources);
+        testCloudAppearanceContract(sources);
         testSodiumLinearMaterialAdapter(sources);
         testPostProcessingContracts(sources);
         testNumericMaterialContracts();
@@ -101,6 +104,31 @@ public final class MetallumMaterialContractTests {
         }
         assertPatchable(sources, "sodium", SODIUM_SHADER, MetallumMaterialShaderPatcher.Stage.VERTEX);
         assertPatchable(sources, "sodium", SODIUM_SHADER, MetallumMaterialShaderPatcher.Stage.FRAGMENT);
+    }
+
+    private static void testCloudAppearanceContract(
+            final Map<MetallumMaterialPreflightGate.ShaderKey, String> sources
+    ) {
+        String path = HdrPipelinePolicy.requiredVanillaRasterVertexShaders().stream()
+                .filter(CloudAppearanceShader::isSkyShader).findFirst().orElseThrow();
+        String clouds = patched(sources, "minecraft", path, MetallumMaterialShaderPatcher.Stage.VERTEX);
+        require(clouds.contains("readonly buffer MetallumCloudSkyAppearance")
+                        && clouds.contains("metallumCloudSky.faceRadiance["),
+                "The cloud raster must use the current scene palette");
+        if ("core/rendertype_clouds".equals(path)) {
+            String fragments = patched(sources, "minecraft", path, MetallumMaterialShaderPatcher.Stage.FRAGMENT);
+            require(clouds.contains("texelFetch(CloudFaces, index + 3)")
+                            && clouds.contains("vertexColor.a = 1.0")
+                            && fragments.contains("float throughBody = (0.72 - 0.255 * depth)")
+                            && fragments.contains("metallumCloudRimRadiance.rgb * ((scattering + rim) * horizonFade)")
+                            && fragments.contains("if (wet < metallumCloudOvercastCutoff)")
+                            && fragments.contains("texelFetch(metallumCloudTerrainDepth")
+                            && fragments.contains("color.a *= horizonFade * nearFade;"),
+                    "The stepped clouds need depth-dependent RGB scattering and continuous opaque coverage");
+        }
+        require(CloudAppearanceShader.pack(CloudStyleProfile.IDENTITY) == 0
+                        && CloudAppearanceShader.pack(new CloudStyleProfile(1.0f, 0.5f, 0.25f)) == 0x4080ff,
+                "Cloud appearance bytes must match the reflected-water shader's offsets");
     }
 
     private static void testVanillaLinearMaterialAdapters(
@@ -236,6 +264,9 @@ public final class MetallumMaterialContractTests {
                 "Sodium exact emission lost its full radiance range");
         require(fragment.contains(": 1.75 * metallumEmissionStrength"),
                 "Sodium block emission does not scale from black");
+        require(fragment.contains("metallumMaterial == 0x37u ? 2.65 : 3.85")
+                && fragment.contains("metallumMaterial == 0x3fu"),
+                "Scene-linear Sodium fallback must recognize both HDR flame codes");
         require(fragment.contains("color.rgb = max(color.rgb, metallumAuthoredRadiance)"),
                 "Sodium emission no longer preserves the lit surface as a floor");
         require(!fragment.contains("color.rgb + metallumAuthoredRadiance"),
@@ -354,8 +385,19 @@ public final class MetallumMaterialContractTests {
                 "upscaled GUI target adopted the reduced render width instead of the display width");
         require(HdrUiRenderTarget.uiTargetDimension(true, 1265, 1898) == 1898,
                 "upscaled GUI target adopted the reduced render height instead of the display height");
-        require(HdrUiRenderTarget.uiTargetDimension(false, 2016, 3024) == 2016,
+        require(HdrUiRenderTarget.uiTargetDimension(false, 2016, 3024) == 3024,
                 "native-resolution GUI target no longer follows its main target");
+        require(HdrUiRenderTarget.requiresDisplaySizedUi(false, 2117, 1329, 3024, 1898),
+                "Sodium Apply must retain display UI while the previous scaled world survives");
+        require(HdrUiRenderTarget.uiTargetDimension(false, 1329, 1898) >= 22 + 1752,
+                "actual Temporal Apply crash scissor must fit despite Native standby policy");
+        require(!HdrUiRenderTarget.requiresDisplaySizedUi(false, 3024, 1898, 3024, 1898),
+                "Native equal extents must retain the existing unscaled UI policy");
+        require(HdrUiRenderTarget.requiresDisplaySizedUi(false, 1280, 1080, 1920, 1080)
+                        && HdrUiRenderTarget.requiresDisplaySizedUi(false, 1920, 720, 1920, 1080),
+                "a single scaled dimension still requires display-sized UI");
+        require(HdrUiRenderTarget.uiTargetDimension(false, 1920, 0) == 1920,
+                "minimized display must retain a valid existing extent");
         require(HdrUiRenderTarget.shouldRetainFullResolutionUiTargetAfterScalingFailure(true, true),
                 "a rejected upscaler can send display-coordinate scissors to a reduced MainTarget");
         require(!HdrUiRenderTarget.shouldRetainFullResolutionUiTargetAfterScalingFailure(true, false),
@@ -389,8 +431,18 @@ public final class MetallumMaterialContractTests {
                 "unrequested material generation activated");
         require(!MetallumMaterialPreflightGate.evaluate(sources, true, true, true).active(),
                 "Iris material generation activated without an adapter");
-        require(!MetallumMaterialPreflightGate.evaluate(sources, true, false, false).active(),
-                "material generation activated without Sodium terrain coverage");
+        Map<MetallumMaterialPreflightGate.ShaderKey, String> vanillaSources = new HashMap<>(sources);
+        for (var stage : MetallumMaterialShaderPatcher.Stage.values()) {
+            vanillaSources.remove(key("sodium", "blocks/block_layer_opaque", stage));
+        }
+        require(MetallumMaterialPreflightGate.evaluate(vanillaSources, true, false, false).active(),
+                "vanilla terrain material generation rejected a complete Minecraft contract");
+        require(!MetallumMaterialPreflightGate.evaluate(vanillaSources, true, false, true).active(),
+                "material generation accepted an installed Sodium renderer with missing shaders");
+        vanillaSources.remove(key("minecraft", "core/terrain", MetallumMaterialShaderPatcher.Stage.VERTEX));
+        var missingTerrain = MetallumMaterialPreflightGate.evaluate(vanillaSources, true, false, false);
+        require(!missingTerrain.active() && missingTerrain.reason().contains("core/terrain VERTEX"),
+                "vanilla material generation accepted a missing terrain vertex");
 
         Map<MetallumMaterialPreflightGate.ShaderKey, String> missingScreenquad = new HashMap<>(sources);
         missingScreenquad.remove(key("minecraft", "core/screenquad",

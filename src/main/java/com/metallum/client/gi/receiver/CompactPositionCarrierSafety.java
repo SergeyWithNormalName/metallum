@@ -8,6 +8,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 public final class CompactPositionCarrierSafety {
     private static final AtomicReference<String> CONFLICT_REASON = new AtomicReference<>();
     private static final AtomicLong REVISION = new AtomicLong();
+    private static final AtomicLong CARRIER_WRITES = new AtomicLong();
     /**
      * A mesh worker reports a collision before publishing the affected compact mesh. A carrier
      * consumer holds the read side from its last safety-dependent bind through the native draw,
@@ -51,6 +52,14 @@ public final class CompactPositionCarrierSafety {
         } finally {
             DRAW_GATE.writeLock().unlock();
         }
+    }
+
+    public static void recordCarrierWrite() {
+        CARRIER_WRITES.incrementAndGet();
+    }
+
+    public static long carrierWriteCount() {
+        return CARRIER_WRITES.get();
     }
 
     public static String conflictReason() {

@@ -1,10 +1,10 @@
 package com.metallum.client.gi.receiver;
 
 import com.metallum.client.hdr.HdrEmissionVertex;
-import com.metallum.client.hdr.SodiumHdrSemantic;
+import com.metallum.client.compat.sodium.SodiumHdrSemantic;
 import com.metallum.client.lighting.reflection.VertexReflectionExperiment;
 import com.metallum.client.lighting.reflection.VoxelReflectionFace;
-import com.metallum.client.sodium.SodiumG5CarrierMetadata;
+import com.metallum.client.compat.sodium.SodiumG5CarrierMetadata;
 import net.caffeinemc.mods.sodium.api.memory.MemoryIntrinsics;
 import net.caffeinemc.mods.sodium.client.model.quad.properties.ModelQuadFacing;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.DefaultMaterials;
@@ -49,6 +49,8 @@ public final class GiReceiverCarrierCoexistenceTests {
                     "carrier test emitted G5 codes before exact-version admission");
             testExactG5CodesThroughRealCompactEncoder();
             testL8DominantFaceClass();
+            testCrossPlantCarrier();
+            testFlameMaterialCarrier();
             testBspSplitThroughRealWriteExternal();
             testFinalizedLiveBspCarrierCensus();
             testAuthoredColorAndLightRemainByteExact();
@@ -98,6 +100,27 @@ public final class GiReceiverCarrierCoexistenceTests {
                         && (code & SodiumHdrSemantic.POSITION_CARRIER_G5_BIT) == 0,
                 "dominant L8 approximation was mislabeled as an exact G5 axis");
         verifyRealEncoderRoundTrip(vertices, material, code);
+    }
+
+    private static void testCrossPlantCarrier() {
+        ChunkVertexEncoder.Vertex[] vertices = quad(0xff80a0c0, 0x00f000a0);
+        SodiumHdrSemantic.tagQuad(vertices, 0, false, SodiumHdrSemantic.SURFACE_CLASS_NONE,
+                false, 0, VoxelReflectionFace.POS_X, 0);
+        int before = SodiumHdrSemantic.packMaterialBits(0, vertices);
+        SodiumHdrSemantic.markCrossPlant(vertices);
+        require(SodiumHdrSemantic.hasCrossPlant(vertices), "plant marker missing");
+        require(SodiumHdrSemantic.compactPositionCarrierCode(vertices) == 7, "plant carrier collision");
+        require(SodiumHdrSemantic.packMaterialBits(0, vertices) == before, "plant changed material");
+        verifyRealEncoderRoundTrip(vertices, before, 7);
+        for (int plant : new int[]{8, 15}) {
+            SodiumHdrSemantic.markCrossPlant(vertices, plant);
+            require(SodiumHdrSemantic.compactPositionCarrierCode(vertices) == plant
+                    && !SodiumHdrSemantic.isStrictAxisCarrier(plant)
+                    && SodiumHdrSemantic.packMaterialBits(0, vertices) == before, "plant metadata conflict");
+            verifyRealEncoderRoundTrip(vertices, before, plant);
+        }
+        ((HdrEmissionVertex) vertices[0]).metallum$setHdrSemantic(0);
+        require(!SodiumHdrSemantic.hasCrossPlant(vertices), "partial marker admitted");
     }
 
     private static void testBspSplitThroughRealWriteExternal() throws Exception {
@@ -363,8 +386,8 @@ public final class GiReceiverCarrierCoexistenceTests {
     private static void testAllCarrierCodesAndLayoutConflicts() {
         ChunkVertexEncoder.Vertex[] vertices = quad(0xffabcdef, 0x00f000f0);
         int material = SodiumHdrSemantic.packMaterialBits(0, vertices);
-        for (int code = 0; code < 16; code++) {
-            boolean valid = code == 0 || ((code & 7) >= 1 && (code & 7) <= 6);
+        for (int code = 0; code <= 16; code++) {
+            boolean valid = code < 16;
             long pointer = MemoryUtil.nmemCalloc(1, QUAD_BYTES);
             try {
                 long end = new CompactChunkVertex().getEncoder().write(
@@ -538,6 +561,46 @@ public final class GiReceiverCarrierCoexistenceTests {
         vertex.color = color;
         vertex.light = light;
         return vertex;
+    }
+
+    private static void testFlameMaterialCarrier() {
+        var vertices = taggedQuad(0xffba4020, 0x00f000f0);
+        SodiumHdrSemantic.tagQuad(vertices, 0, false, 0, false, 0);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) == 5, "ordinary cutout became a cave vine");
+        SodiumHdrSemantic.markLuminousCutout(vertices);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) == 0x2f, "missing cave vine");
+        SodiumHdrSemantic.tagQuad(vertices, 13, true, 0, false, 0);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) == 0xed, "ordinary level-13 mask became a berry");
+        SodiumHdrSemantic.markLuminousCutout(vertices);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) == 0xef, "missing berry mask");
+        require(SodiumHdrSemantic.packMaterialBits(3, vertices) != 0xef, "translucent material became a berry");
+        SodiumHdrSemantic.tagQuad(vertices, 7, false, 0, false, 0);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) == 0x3d,
+                "unmarked seven-emission cutout collided with the flame marker");
+        SodiumHdrSemantic.markLuminousCutout(vertices);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) == 0x3f,
+                "marked flame did not retain the reserved encoding");
+        require(SodiumHdrSemantic.packMaterialBits(1, vertices) != 0x3f,
+                "flame marker must not change other material cutoffs");
+        require(SodiumHdrSemantic.packMaterialBits(3, vertices) != 0x3f,
+                "flame marker must not replace translucent material");
+        SodiumHdrSemantic.tagQuad(vertices, 6, false, 0, false, 0);
+        SodiumHdrSemantic.markLuminousCutout(vertices);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) == 0x37,
+                "soul fire must use the lower radiance carrier");
+        SodiumHdrSemantic.tagQuad(vertices, 7, true, 0, false, 0);
+        SodiumHdrSemantic.markLuminousCutout(vertices);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) != 0x3f,
+                "authored exact emission must remain intact");
+        SodiumHdrSemantic.tagQuad(vertices, 7, false, 0, true, 3);
+        SodiumHdrSemantic.markLuminousCutout(vertices);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) != 0x3f,
+                "submerged data must remain intact");
+        SodiumHdrSemantic.tagQuad(vertices, 7, false, 0, false, 0);
+        SodiumHdrSemantic.markLuminousCutout(vertices);
+        ((HdrEmissionVertex) vertices[0]).metallum$setHdrSemantic(7);
+        require(SodiumHdrSemantic.packMaterialBits(5, vertices) != 0x3f,
+                "a partially marked quad must fail closed");
     }
 
     private static void require(final boolean condition, final String message) {

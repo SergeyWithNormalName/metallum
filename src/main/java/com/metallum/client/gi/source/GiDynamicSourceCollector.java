@@ -24,6 +24,13 @@ import java.util.UUID;
  */
 public final class GiDynamicSourceCollector {
     public static final int MAX_CAPACITY = 512;
+    /** Diagnostic startup opt-in; direct entity/held lights and their shadows use other owners. */
+    private static final boolean DYNAMIC_EMITTERS = Boolean.getBoolean("metallum.gi.dynamic_emitters");
+
+    public static boolean dynamicEmittersRequested() {
+        return DYNAMIC_EMITTERS;
+    }
+
     /** Dynamic GI source motion is quantized to the one-block C0 field resolution. */
     static final int POSITION_QUANTUM_BLOCKS = GiDirectSourceLayout.cellSizeBlocks(0);
 
@@ -205,7 +212,7 @@ public final class GiDynamicSourceCollector {
                 x, y, z, source.radius(),
                 source.red(), source.green(), source.blue(), source.intensity(),
                 source.priority(), source.denseCellEligible(),
-                source.shadowEmitterFootprint(), source.shadowSourceClass()
+                source.shadowEmitterFootprint(), source.shadowSourceClass(), source.emitterShape()
         );
     }
 

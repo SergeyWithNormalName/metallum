@@ -29,12 +29,17 @@ freeze simulation without starving live convergence, while MetalFX-generated
 presentations cannot accelerate it. At most one G3 batch and one near-to-far G6
 cascade are submitted for one renderer submit. Static block/material/source
 changes, clipmap movement, dynamic source movement/expiry and full reset produce
-a new field epoch. An incompatible prior field is masked to zero in the first
-submit; it cannot remain visible while a new epoch is built. A cascade's
+a new field epoch. Block edits keep the last sampleable irradiance on the
+compatible grid until rebuilt bricks overwrite it. When a placed light is
+removed or reduced, the receiver drops the old lighting in the affected bricks
+and their transport halo until fresh results are available. Geometry edits still queue
+full replay of each affected cascade when occluders can influence distant rays.
+A newer edit keeps that replay pending even if an older GPU batch completes.
+An incompatible prior field is masked to zero in the first submit. A cascade's
 full-ready bit is published only from the successful command-buffer completion
-handler after all 64 of its bricks are exact. Partial masks are allowed during
-a bounded transition, and the vertex receiver admits each exact trilinear
-footprint while blending fine coverage into the compatible coarser cascade.
+handler after all 64 of its bricks are exact. During a bounded transition the
+vertex receiver samples complete trilinear footprints of the sampleable atlas
+and blends fine coverage into the compatible coarser cascade.
 
 The fixed release SLA is:
 
@@ -67,6 +72,14 @@ source-affected bricks near-to-far. This preserves the per-brick exact contract
 while preventing unrelated G3 convergence or source churn from turning a
 one-brick scroll into a long zero-coverage interval.
 
+During gameplay each cascade stays on its current world grid while the camera
+is inside the middle half of the volume. Recentering then uses the existing
+cell-aligned origin. This gives pending direct and bounce work time to complete
+between camera updates. If motion outpaces one cascade and its old grid no
+longer overlaps, only that cascade starts with empty receiver history.
+An overlapping cascade can publish fresh bounce as soon as its own direct
+field is ready, including while a finer cascade is still catching up.
+
 There are no steady-state CPU allocations, CPU texture readbacks, queue waits or
 frame-count-driven rebuilds in the G6 path. The shared G2+G3+G6 accounting must
 remain at or below `25,165,824` bytes. With the current G3 B16 packet/staging
@@ -87,6 +100,12 @@ even below the fallback in every individual channel, while G6 cannot make any
 channel darker than GI-off merely because coverage, occlusion or a cascade
 changes. The Sodium four-bit position sideband and its fail-closed carrier
 rules remain the G5 contract.
+
+Diffuse bounce uses the rendered block sprite and its applied tint, including
+materials supplied by mods or resource packs on the supported terrain path.
+An unavailable sprite uses the block's standard texture or map color when
+available. Colored reflectors under warm broadband light use a luminance-preserving
+approximation to retain their hue, while neutral reflectors retain the light tint.
 
 ## Automated live route
 

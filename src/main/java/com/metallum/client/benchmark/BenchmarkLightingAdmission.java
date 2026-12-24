@@ -47,6 +47,30 @@ public final class BenchmarkLightingAdmission {
     private BenchmarkLightingAdmission() {
     }
 
+    /**
+     * A previously passing Advanced workload may briefly lose per-frame health
+     * telemetry when a renderer generation is replaced. Only that exact
+     * observation gap can be requalified; configuration, admission, blocker,
+     * fallback, partial-level, and measured-generation failures stay fatal.
+     */
+    public static boolean isAdvancedFrameHealthRequalificationPending(
+            final Decision decision,
+            final boolean previouslyQualified
+    ) {
+        Objects.requireNonNull(decision, "decision");
+        return previouslyQualified
+                && decision.required() == RequiredModel.ADVANCED
+                && !decision.valid()
+                && !decision.defaultsUsed()
+                && "advanced".equals(decision.requested())
+                && "advanced".equals(decision.resolved())
+                && decision.generationId() < 0L
+                && !decision.l3Active()
+                && !decision.l5Active()
+                && !decision.l6Active()
+                && "Advanced frame health was not observed".equals(decision.reason());
+    }
+
     public static Decision evaluate(
             final RequiredModel required,
             final RendererConfig.LoadStatus config,
@@ -67,6 +91,11 @@ public final class BenchmarkLightingAdmission {
         } else if (!required.name().equalsIgnoreCase(resolved)) {
             reason = "resolved lighting model is " + resolved + ", expected "
                     + required.name().toLowerCase() + ": " + runtime.blocker();
+        } else if (!runtime.benchmarkBlocker().isEmpty()) {
+            reason = runtime.benchmarkBlocker();
+        } else if (required == RequiredModel.ADVANCED && !runtime.admission().ready()) {
+            reason = runtime.admission().blocker().isEmpty()
+                    ? "Advanced lighting admission is not ready" : runtime.admission().blocker();
         } else if (required == RequiredModel.ADVANCED && !runtime.frame().observed()) {
             reason = "Advanced frame health was not observed";
         } else if (required == RequiredModel.ADVANCED
@@ -74,8 +103,6 @@ public final class BenchmarkLightingAdmission {
                 || !runtime.frame().l5Active()
                 || !runtime.frame().l6Active())) {
             reason = "Advanced frame health is incomplete";
-        } else if (!runtime.benchmarkBlocker().isEmpty()) {
-            reason = runtime.benchmarkBlocker();
         }
         return new Decision(
                 required,

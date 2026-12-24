@@ -76,6 +76,10 @@ public final class GiLiveGpuResources implements AutoCloseable {
         private long resetSource;
         private long resetExplicit;
         private long resetDevice;
+        private int lastFailureStatus;
+        private int lastFailureDomainKind;
+        private int lastFailureCode;
+        private int lastFailureRecoveryKind;
 
         private Stats() {
         }
@@ -96,7 +100,17 @@ public final class GiLiveGpuResources implements AutoCloseable {
                     || rejectedCount < 0L || bindCount < 0L || zeroBindings < 0L
                     || fieldBindings < 0L || resetWorld < 0L || resetTeleport < 0L
                     || resetScroll < 0L || resetSource < 0L || resetExplicit < 0L
-                    || resetDevice < 0L) {
+                    || resetDevice < 0L
+                    || lastFailureDomainKind < GiLiveLayout.ERROR_DOMAIN_NONE
+                    || lastFailureDomainKind > GiLiveLayout.ERROR_DOMAIN_ADMISSION
+                    || lastFailureRecoveryKind < GiLiveLayout.ERROR_RECOVERY_NONE
+                    || lastFailureRecoveryKind > GiLiveLayout.ERROR_RECOVERY_ADMISSION_REBUILD
+                    || (lastFailureRecoveryKind == GiLiveLayout.ERROR_RECOVERY_TIMEOUT
+                        || lastFailureRecoveryKind == GiLiveLayout.ERROR_RECOVERY_OUT_OF_MEMORY)
+                        && lastFailureDomainKind != GiLiveLayout.ERROR_DOMAIN_METAL_COMMAND_BUFFER
+                    || lastFailureRecoveryKind == GiLiveLayout.ERROR_RECOVERY_ADMISSION_REBUILD
+                        && !GiLiveAdmissionRecovery.canRebuild(lastFailureStatus,
+                            lastFailureDomainKind, lastFailureCode, lastFailureRecoveryKind, false)) {
                 throw new IllegalArgumentException("Invalid native G6 live statistics");
             }
             long expectedAllocated = Math.addExact(
@@ -156,6 +170,10 @@ public final class GiLiveGpuResources implements AutoCloseable {
         public long resetSource() { return this.resetSource; }
         public long resetExplicit() { return this.resetExplicit; }
         public long resetDevice() { return this.resetDevice; }
+        public int lastFailureStatus() { return this.lastFailureStatus; }
+        public int lastFailureDomainKind() { return this.lastFailureDomainKind; }
+        public int lastFailureCode() { return this.lastFailureCode; }
+        public int lastFailureRecoveryKind() { return this.lastFailureRecoveryKind; }
 
         public boolean allCascadesReady() {
             return this.readyMask == GiLiveLayout.READY_MASK_ALL;
@@ -172,7 +190,7 @@ public final class GiLiveGpuResources implements AutoCloseable {
             int localY,
             int localZ,
             int flags,
-            float[] shCoefficients,
+            float[] faceIrradiance,
             int confidence,
             int surfaceCoverage
     ) {
@@ -181,37 +199,40 @@ public final class GiLiveGpuResources implements AutoCloseable {
                     || localX < 0 || localX >= GiLiveLayout.EDGE
                     || localY < 0 || localY >= GiLiveLayout.EDGE
                     || localZ < 0 || localZ >= GiLiveLayout.EDGE
-                    || shCoefficients == null || shCoefficients.length != 12
+                    || faceIrradiance == null || faceIrradiance.length != 18
                     || confidence < 0 || confidence > 255
-                    || surfaceCoverage < 0 || surfaceCoverage > 255) {
+                    || surfaceCoverage < 0 || surfaceCoverage > 63) {
                 throw new IllegalArgumentException("Invalid G6 debug-probe sample");
             }
-            shCoefficients = shCoefficients.clone();
-            for (float coefficient : shCoefficients) {
+            faceIrradiance = faceIrradiance.clone();
+            for (float coefficient : faceIrradiance) {
                 if (!Float.isFinite(coefficient)) {
-                    throw new IllegalArgumentException("Non-finite G6 debug-probe SH coefficient");
+                    throw new IllegalArgumentException("Non-finite G6 debug-probe face irradiance");
                 }
             }
         }
 
         @Override
-        public float[] shCoefficients() {
-            return this.shCoefficients.clone();
+        public float[] faceIrradiance() {
+            return this.faceIrradiance.clone();
         }
 
-        public float shRed0() { return this.shCoefficients[0]; }
-        public float shRed1() { return this.shCoefficients[1]; }
-        public float shRed2() { return this.shCoefficients[2]; }
-        public float shRed3() { return this.shCoefficients[3]; }
-        public float shGreen0() { return this.shCoefficients[4]; }
-        public float shGreen1() { return this.shCoefficients[5]; }
-        public float shGreen2() { return this.shCoefficients[6]; }
-        public float shGreen3() { return this.shCoefficients[7]; }
-        public float shBlue0() { return this.shCoefficients[8]; }
-        public float shBlue1() { return this.shCoefficients[9]; }
-        public float shBlue2() { return this.shCoefficients[10]; }
-        public float shBlue3() { return this.shCoefficients[11]; }
-        public int coverage() { return this.surfaceCoverage; }
+        public float faceChannel(final int face, final int channel) {
+            if (face < 0 || face >= 6 || channel < 0 || channel >= 3) {
+                throw new IllegalArgumentException("G6 face/channel outside fixed topology");
+            }
+            return this.faceIrradiance[face * 3 + channel];
+        }
+
+        public float meanFaceChannel(final int channel) {
+            float sum = 0.0F;
+            for (int face = 0; face < 6; face++) sum += faceChannel(face, channel);
+            return sum / 6.0F;
+        }
+        /** Probe ABI 2 stores six support bits at the legacy coverage byte offset. */
+        public int faceSupportMask() { return this.surfaceCoverage; }
+        /** Compatibility alias for existing diagnostic callers; this is a mask, not UNorm coverage. */
+        public int coverage() { return faceSupportMask(); }
     }
 
     /**
@@ -293,9 +314,10 @@ public final class GiLiveGpuResources implements AutoCloseable {
     private final Arena arena;
     private final MemorySegment[] headers = new MemorySegment[GiLiveLayout.IN_FLIGHT_SLOTS];
     private final MemorySegment[] cells = new MemorySegment[GiLiveLayout.IN_FLIGHT_SLOTS];
-    private final long[] preparedCellGeneration = new long[GiLiveLayout.CASCADE_COUNT];
-    private final int[] preparedValidSurfaces = new int[GiLiveLayout.CASCADE_COUNT];
-    private final int[] preparedUnknownCells = new int[GiLiveLayout.CASCADE_COUNT];
+    /** Native preparation receipts and Java packet freshness are independent per cascade. */
+    private final SemanticPacketState[] semanticPackets = {
+            new SemanticPacketState(), new SemanticPacketState(), new SemanticPacketState()
+    };
     private final MemorySegment statsPacket;
     /** Null unless the process explicitly requested the benchmark-only debug route. */
     private final MemorySegment debugProbeRequest;
@@ -511,7 +533,7 @@ public final class GiLiveGpuResources implements AutoCloseable {
             this.activeEpoch = epoch;
             this.activeResetKind = resetKind;
             this.activeSourceTick = sourceTick;
-            java.util.Arrays.fill(this.preparedCellGeneration, 0L);
+            for (SemanticPacketState packet : this.semanticPackets) packet.clearPreparation();
         }
         return status;
     }
@@ -526,6 +548,20 @@ public final class GiLiveGpuResources implements AutoCloseable {
             final boolean[] scrollCascades,
             final long[] requiredMasks
     ) {
+        return invalidatePlanned(epoch, resetKind, sourceTick, preserveExact, retainCapturedBasis,
+                scrollCascades, requiredMasks, 0);
+    }
+
+    public int invalidatePlanned(
+            final GiLiveEpoch epoch,
+            final GiLiveLayout.ResetKind resetKind,
+            final long sourceTick,
+            final boolean preserveExact,
+            final boolean retainCapturedBasis,
+            final boolean[] scrollCascades,
+            final long[] requiredMasks,
+            final int resetCascadeHistoryMask
+    ) {
         assertUsable();
         Objects.requireNonNull(epoch, "epoch");
         Objects.requireNonNull(resetKind, "resetKind");
@@ -533,8 +569,15 @@ public final class GiLiveGpuResources implements AutoCloseable {
         Objects.requireNonNull(requiredMasks, "requiredMasks");
         if (scrollCascades.length != GiLiveLayout.CASCADE_COUNT
                 || requiredMasks.length != GiLiveLayout.CASCADE_COUNT
-                || retainCapturedBasis && !preserveExact) {
+                || (resetCascadeHistoryMask & ~GiLiveLayout.READY_MASK_ALL) != 0
+                || !preserveExact && (retainCapturedBasis || resetCascadeHistoryMask != 0)) {
             throw new IllegalArgumentException("Invalid G6 cascade plan topology");
+        }
+        for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
+            if ((resetCascadeHistoryMask & (1 << cascade)) != 0
+                    && (scrollCascades[cascade] || requiredMasks[cascade] != GiLiveLayout.ALL_BRICKS_MASK)) {
+                throw new IllegalArgumentException("Reset G6 cascade must rebuild its whole grid");
+            }
         }
         requirePublicationTransition(this.activeEpoch, this.activeSourceTick, epoch, sourceTick);
         for (int cascade = 0; cascade < GiLiveLayout.CASCADE_COUNT; cascade++) {
@@ -543,6 +586,9 @@ public final class GiLiveGpuResources implements AutoCloseable {
             if (preserveExact) flags |= GiLiveLayout.FLAG_PRESERVE_EXACT;
             if (retainCapturedBasis) flags |= GiLiveLayout.FLAG_RETAIN_CAPTURED_BASIS;
             if (scrollCascades[cascade]) flags |= GiLiveLayout.FLAG_SCROLL_REMAP;
+            if ((resetCascadeHistoryMask & (1 << cascade)) != 0) {
+                flags |= GiLiveLayout.FLAG_RESET_CASCADE_HISTORY;
+            }
             writeHeader(this.headers[cascade], epoch, cascade, 0, 0,
                     epochSourceStamp(epoch), sourceTick, resetKind,
                     flags, 0, 0L, requiredMasks[cascade]);
@@ -554,8 +600,15 @@ public final class GiLiveGpuResources implements AutoCloseable {
         this.activeEpoch = epoch;
         this.activeResetKind = resetKind;
         this.activeSourceTick = sourceTick;
-        java.util.Arrays.fill(this.preparedCellGeneration, 0L);
+        for (SemanticPacketState packet : this.semanticPackets) packet.clearPreparation();
         return GiLiveLayout.STATUS_OK;
+    }
+
+    int discardReceiverHistory(final int cascade, final long mask) {
+        assertUsable();
+        return MetalNativeBridge.metallum_gi_live_discard_receiver_history_v1(
+                this.context, cascade, mask
+        );
     }
 
     /** Refines one provisional cascade plan with G3's authoritative affected-source mask. */
@@ -564,6 +617,7 @@ public final class GiLiveGpuResources implements AutoCloseable {
             final int cascade,
             final boolean preserveExact,
             final boolean scrollRemap,
+            final boolean retainPrepared,
             final long requiredMask
     ) {
         assertUsable();
@@ -575,6 +629,12 @@ public final class GiLiveGpuResources implements AutoCloseable {
                 | GiLiveLayout.FLAG_PREPARE_CASCADE;
         if (preserveExact) flags |= GiLiveLayout.FLAG_PRESERVE_EXACT;
         if (scrollRemap) flags |= GiLiveLayout.FLAG_SCROLL_REMAP;
+        if (retainPrepared) {
+            if (!preserveExact || scrollRemap) {
+                throw new IllegalArgumentException("Resident G6 refinement must preserve its physical grid");
+            }
+            flags |= GiLiveLayout.FLAG_RETAIN_PREPARED_CASCADE;
+        }
         writeHeader(this.headers[cascade], epoch, cascade, 0, 0,
                 epochSourceStamp(epoch), this.activeSourceTick, this.activeResetKind,
                 flags, 0, 0L, requiredMask);
@@ -589,13 +649,27 @@ public final class GiLiveGpuResources implements AutoCloseable {
         if (cascade < 0 || cascade >= GiLiveLayout.CASCADE_COUNT) {
             throw new IndexOutOfBoundsException("G6 cascade is outside the fixed topology");
         }
-        this.preparedCellGeneration[cascade] = 0L;
+        this.semanticPackets[cascade].clearPreparation();
     }
 
     /**
-     * Admits one bounded receiver-brick batch. The full semantic cascade is copied once into its
-     * persistent Java packet for this field generation. Native re-stages that packet whenever
-     * the single cap-bounded Metal staging buffer changes cascade ownership.
+     * A cascade plan can clear native preparation while the semantic cell packet remains current
+     * for this epoch. Re-preparation therefore requires the packet only when its epoch is stale;
+     * a current packet must not prevent the native prepare flag from being sent again.
+     */
+    static boolean invalidPreparationState(
+            final boolean prepareCascade,
+            final long preparedCellGeneration,
+            final long epochVersion
+    ) {
+        return !prepareCascade && preparedCellGeneration != epochVersion;
+    }
+
+    /**
+     * Admits one bounded receiver-brick batch. The semantic packet is copied only for a native
+     * preparation or when its field-generation bytes are stale. Scroll remap receipts may prepare
+     * native coverage without touching cells; the first real transport batch then fills the packet.
+     * Native re-stages it whenever the single cap-bounded Metal staging buffer changes ownership.
      */
     public int encodeBricks(
             final MemorySegment commandBuffer,
@@ -626,8 +700,8 @@ public final class GiLiveGpuResources implements AutoCloseable {
         requireMatchingSource(epoch, source);
         if (batchCount <= 0 || batchCount > GiLiveLayout.MAX_BRICKS_PER_SUBMIT
                 || Long.bitCount(batchMask) != batchCount
-                || prepareCascade != (this.preparedCellGeneration[source.cascade()]
-                    != epoch.version())
+                || invalidPreparationState(prepareCascade,
+                    this.semanticPackets[source.cascade()].preparedCellGeneration(), epoch.version())
                 || !prepareCascade && requiredMask != 0L
                 || scrollRemap && (!prepareCascade || !preserveExact)) {
             throw new IllegalArgumentException("Invalid G6 incremental brick batch");
@@ -639,27 +713,17 @@ public final class GiLiveGpuResources implements AutoCloseable {
 
         int cascade = source.cascade();
         MemorySegment cellPacket = this.cells[cascade];
-        if (prepareCascade) {
-            GiSemanticTransportFieldView.CopyResult copy = field.copyCascade(
-                    cascade, cellPacket
-            );
-            CellCounts counts = countCells(cellPacket);
-            if (copy.unknownCells() != counts.unknown()) {
-                throw new IllegalStateException(
-                        "G6 semantic copy metadata differs from its packet"
-                );
-            }
-            this.preparedValidSurfaces[cascade] = counts.validSurfaces();
-            this.preparedUnknownCells[cascade] = counts.unknown();
-            this.preparedCellGeneration[cascade] = epoch.version();
-        }
+        SemanticPacketState packetState = this.semanticPackets[cascade];
+        packetState.refreshForTransport(
+                epoch.version(), prepareCascade, field, cascade, cellPacket
+        );
         int flags = GiLiveLayout.FLAG_INCREMENTAL_BRICKS;
         if (prepareCascade) flags |= GiLiveLayout.FLAG_PREPARE_CASCADE;
         if (preserveExact) flags |= GiLiveLayout.FLAG_PRESERVE_EXACT;
         if (scrollRemap) flags |= GiLiveLayout.FLAG_SCROLL_REMAP;
         writeHeader(
                 this.headers[inFlightSlot], epoch, cascade,
-                this.preparedValidSurfaces[cascade], this.preparedUnknownCells[cascade],
+                packetState.validSurfaceCount(), packetState.unknownCellCount(),
                 epochSourceStamp(epoch), this.activeSourceTick, this.activeResetKind,
                 flags, batchCount, batchMask, requiredMask
         );
@@ -668,15 +732,15 @@ public final class GiLiveGpuResources implements AutoCloseable {
                 this.headers[inFlightSlot], cellPacket
         );
         if (status != GiLiveLayout.STATUS_OK && prepareCascade) {
-            this.preparedCellGeneration[cascade] = 0L;
+            packetState.rejectPreparedSubmit();
         }
         return status;
     }
 
     /**
      * Remaps compatible near coverage before G3 has converged to the new clipmap tuple. The
-     * packet also stages current cells once, but encodes no transport brick and performs no
-     * source-texture access. A later authoritative epoch rebases on this completed exact mask.
+     * receipt neither serializes semantic cells nor encodes transport or accesses source
+     * textures. A later authoritative epoch rebases on the completed exact mask.
      */
     public int encodeScrollRemap(
             final MemorySegment commandBuffer,
@@ -698,22 +762,19 @@ public final class GiLiveGpuResources implements AutoCloseable {
         requireMatchingField(epoch, field);
         if (queryStats().buildInFlight()) return GiLiveLayout.STATUS_BUSY;
 
+        // This receipt carries no transport bricks and samples no source texture. Do not
+        // serialize the 32^3 cells just to pre-stage a packet that may be superseded before
+        // G3 converges. The first actual batch refreshes semanticPacketGeneration on demand.
         MemorySegment cellPacket = this.cells[cascade];
-        GiSemanticTransportFieldView.CopyResult copy = field.copyCascade(cascade, cellPacket);
-        CellCounts counts = countCells(cellPacket);
-        if (copy.unknownCells() != counts.unknown()) {
-            throw new IllegalStateException("G6 scroll-remap semantic metadata differs");
-        }
-        this.preparedValidSurfaces[cascade] = counts.validSurfaces();
-        this.preparedUnknownCells[cascade] = counts.unknown();
-        this.preparedCellGeneration[cascade] = epoch.version();
+        SemanticPacketState packetState = this.semanticPackets[cascade];
+        packetState.beginScrollRemap(epoch.version());
         int flags = GiLiveLayout.FLAG_INCREMENTAL_BRICKS
                 | GiLiveLayout.FLAG_PREPARE_CASCADE
                 | GiLiveLayout.FLAG_PRESERVE_EXACT
                 | GiLiveLayout.FLAG_SCROLL_REMAP;
         writeHeader(
                 this.headers[inFlightSlot], epoch, cascade,
-                counts.validSurfaces(), counts.unknown(),
+                packetState.validSurfaceCount(), packetState.unknownCellCount(),
                 epochSourceStamp(epoch), this.activeSourceTick, this.activeResetKind,
                 flags, 0, 0L, requiredMask
         );
@@ -722,16 +783,23 @@ public final class GiLiveGpuResources implements AutoCloseable {
                 this.headers[inFlightSlot], cellPacket
         );
         if (status != GiLiveLayout.STATUS_OK) {
-            this.preparedCellGeneration[cascade] = 0L;
+            packetState.rejectPreparedSubmit();
         }
         return status;
     }
 
+    public int bindVertex(final MemorySegment renderEncoder, final int inFlightSlot, final boolean carrierSafe) {
+        return bindVertex(renderEncoder, inFlightSlot, carrierSafe, 0L, 0L, 0L);
+    }
+
     /** Binds the atlas and exact per-slot receiver packet to the vertex encoder. */
-    public int bindVertex(
+    int bindVertex(
             final MemorySegment renderEncoder,
             final int inFlightSlot,
-            final boolean carrierSafe
+            final boolean carrierSafe,
+            final long suppressedNear,
+            final long suppressedMiddle,
+            final long suppressedFar
     ) {
         assertUsable();
         requireSlot(inFlightSlot);
@@ -739,7 +807,8 @@ public final class GiLiveGpuResources implements AutoCloseable {
             throw new IllegalArgumentException("G6 render encoder must not be null");
         }
         return MetalNativeBridge.metallum_gi_live_bind_vertex_v1(
-                this.context, renderEncoder, inFlightSlot, carrierSafe
+                this.context, renderEncoder, inFlightSlot, carrierSafe,
+                suppressedNear, suppressedMiddle, suppressedFar
         );
     }
 
@@ -942,7 +1011,15 @@ public final class GiLiveGpuResources implements AutoCloseable {
                             | GiLiveLayout.FLAG_PREPARE_CASCADE)
                             || batchCount != 0 || batchMask != 0L)
                 || (flags & GiLiveLayout.FLAG_PREPARE_CASCADE) == 0
-                    && requiredMask != 0L) {
+                    && requiredMask != 0L
+                || (flags & GiLiveLayout.FLAG_RETAIN_PREPARED_CASCADE) != 0
+                    && ((flags & (GiLiveLayout.FLAG_INCREMENTAL_BRICKS
+                            | GiLiveLayout.FLAG_PRESERVE_EXACT | GiLiveLayout.FLAG_PREPARE_CASCADE))
+                            != (GiLiveLayout.FLAG_INCREMENTAL_BRICKS
+                                | GiLiveLayout.FLAG_PRESERVE_EXACT | GiLiveLayout.FLAG_PREPARE_CASCADE)
+                        || (flags & (GiLiveLayout.FLAG_SCROLL_REMAP
+                            | GiLiveLayout.FLAG_RETAIN_CAPTURED_BASIS)) != 0
+                        || batchCount != 0 || batchMask != 0L)) {
             throw new IllegalArgumentException("Invalid G6 header input");
         }
         header.fill((byte) 0);
@@ -1086,6 +1163,18 @@ public final class GiLiveGpuResources implements AutoCloseable {
         target.resetDevice = Integer.toUnsignedLong(
                 packet.get(LE_INT, GiLiveLayout.STATS_RESET_DEVICE_OFFSET)
         );
+        target.lastFailureStatus = packet.get(
+                LE_INT, GiLiveLayout.STATS_LAST_FAILURE_STATUS_OFFSET
+        );
+        target.lastFailureDomainKind = packet.get(
+                LE_INT, GiLiveLayout.STATS_LAST_FAILURE_DOMAIN_KIND_OFFSET
+        );
+        target.lastFailureCode = packet.get(
+                LE_INT, GiLiveLayout.STATS_LAST_FAILURE_CODE_OFFSET
+        );
+        target.lastFailureRecoveryKind = packet.get(
+                LE_INT, GiLiveLayout.STATS_LAST_FAILURE_RECOVERY_KIND_OFFSET
+        );
         target.validate();
         return target;
     }
@@ -1148,7 +1237,7 @@ public final class GiLiveGpuResources implements AutoCloseable {
         }
     }
 
-    private static void requireMatchingField(
+    static void requireMatchingField(
             final GiLiveEpoch epoch,
             final GiSemanticTransportFieldView field
     ) {
@@ -1364,13 +1453,14 @@ public final class GiLiveGpuResources implements AutoCloseable {
                     || localZ != Math.floorDiv(worldZ - origin.z(), cellSize)) {
                 throw new IllegalArgumentException("G6 debug-probe local coordinate drifted");
             }
-            float[] sh = new float[12];
-            for (int coefficient = 0; coefficient < sh.length; coefficient++) {
-                sh[coefficient] = packet.get(
-                        LE_FLOAT,
-                        offset + GiLiveDebugProbeLayout.RESULT_SAMPLE_SH_COEFFICIENTS_OFFSET
-                                + (long) coefficient * Float.BYTES
-                );
+            float[] sh = new float[18];
+            for (int face = 0; face < 6; face++) {
+                int word = packet.get(LE_INT, offset
+                        + GiLiveDebugProbeLayout.RESULT_SAMPLE_PACKED_FACES_OFFSET + (long) face * Integer.BYTES);
+                float scale = Math.scalb(1.0F, (word >>> 27) - 24);
+                for (int channel = 0; channel < 3; channel++) {
+                    sh[face * 3 + channel] = ((word >>> (channel * 9)) & 511) * scale;
+                }
             }
             samples[index] = new DebugProbeSample(
                     cascade, worldX, worldY, worldZ, localX, localY, localZ,
@@ -1395,6 +1485,69 @@ public final class GiLiveGpuResources implements AutoCloseable {
     }
 
     private record CellCounts(int validSurfaces, int unknown) {
+    }
+
+    /**
+     * CPU packet and native preparation receipt for one cascade. The live assembler view is
+     * copied synchronously by its owner thread; native staging remains a separate runtime state.
+     */
+    static final class SemanticPacketState {
+        private long semanticPacketGeneration;
+        private long preparedCellGeneration;
+        private int validSurfaceCount;
+        private int unknownCellCount;
+
+        /** Returns true only when this call serialized a fresh packet from the live field view. */
+        boolean refreshForTransport(
+                final long epochVersion,
+                final boolean prepareCascade,
+                final GiSemanticTransportFieldView field,
+                final int cascade,
+                final MemorySegment cellPacket
+        ) {
+            if (epochVersion <= 0L) {
+                throw new IllegalArgumentException("G6 packet epoch must be positive");
+            }
+            boolean refresh = prepareCascade || this.semanticPacketGeneration != epochVersion;
+            if (refresh) {
+                GiSemanticTransportFieldView.CopyResult copy = field.copyCascade(cascade, cellPacket);
+                CellCounts counts = countCells(cellPacket);
+                if (copy.unknownCells() != counts.unknown()) {
+                    throw new IllegalStateException(
+                            "G6 semantic copy metadata differs from its packet"
+                    );
+                }
+                this.validSurfaceCount = counts.validSurfaces();
+                this.unknownCellCount = counts.unknown();
+                this.semanticPacketGeneration = epochVersion;
+            }
+            if (prepareCascade) this.preparedCellGeneration = epochVersion;
+            return refresh;
+        }
+
+        /** Records the CPU side of a source-free remap admission without touching cell bytes. */
+        void beginScrollRemap(final long epochVersion) {
+            if (epochVersion <= 0L) {
+                throw new IllegalArgumentException("G6 remap epoch must be positive");
+            }
+            this.semanticPacketGeneration = 0L;
+            this.validSurfaceCount = 0;
+            this.unknownCellCount = 0;
+            this.preparedCellGeneration = epochVersion;
+        }
+
+        void rejectPreparedSubmit() {
+            this.preparedCellGeneration = 0L;
+        }
+
+        void clearPreparation() {
+            this.preparedCellGeneration = 0L;
+        }
+
+        long semanticPacketGeneration() { return this.semanticPacketGeneration; }
+        long preparedCellGeneration() { return this.preparedCellGeneration; }
+        int validSurfaceCount() { return this.validSurfaceCount; }
+        int unknownCellCount() { return this.unknownCellCount; }
     }
 
     private static CellCounts countCells(final MemorySegment cells) {

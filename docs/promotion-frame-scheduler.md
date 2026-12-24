@@ -1,194 +1,79 @@
-# Extended ProMotion Frame Scheduler
+# Presentation pacing
 
-Статус на 2026-07-24: нативный scheduler интегрирован в обычный present и в
-production MetalFX Frame Interpolation. Автоматические policy/native/parity
-проверки пройдены; live Metal HUD, input-latency и длительный игровой прогон
-остаются отдельным acceptance gate.
+`MetallumExtendedProMotionScheduler` schedules real-only presentation and
+coordinates optional generated/real pairs with the native Frame Interpolation
+coordinator. The scheduler is associated with the `CAMetalLayer`. AppKit display
+and window changes update its refresh range, fullscreen and backing state.
+Changing the display contract invalidates pacing plans from the prior display
+generation.
 
-## Цель и границы
+With VSync and fullscreen variable refresh, the scheduler can request adaptive
+timed presentation. A fixed-refresh or windowed session uses the fixed-display
+contract and quantizes the reported goal to panel cadence. With VSync disabled,
+ordinary frames present without a scheduler-imposed delay.
+`METALLUM_PROMOTION_SCHEDULER=0` selects the legacy presentation path.
 
-Scheduler управляет только временем и порядком presentation. Он не меняет:
+## Apple MetalFX Frame Interpolation diagnostics
 
-- render/display extent, Spatial/Temporal preset или DRS policy;
-- цветовые форматы, HDR/EDR tone mapping, bloom и material generation;
-- содержимое world/UI textures или качество MetalFX;
-- частоту симуляции и не вводит скрытый FPS cap.
+FI is retired from gameplay. There is no FI setting in normal builds. The historical Temporal + FI option
+used a custom effect that has been removed. Its saved `frameGeneration` key
+is ignored. The only generator is Apple's `MTLFXFrameInterpolator`.
+See the [decision and gameplay results](../OptimizationHistory.md#apple-fi-20261213).
+The v3 input modes are linked fixed Temporal (0), standalone FI followed by
+Spatial (1) and linked dynamic Temporal (3). The factory rejects 2 and 4.
 
-Поэтому при выключенном Frame Interpolation изображение остаётся тем же real
-frame, а при включённом FI сохраняется существующий world-only MetalFX + общий
-SDR UI composite. Меняется только способ выдачи готовых drawable дисплею.
+Frame Interpolation is gated by
+`-Dmetallum.frameInterpolation.experimental=true` for saved requests and by
+renderer and hardware admission. Gameplay also needs a Manual profile, a
+saved FI request, VSync, a supported scaler and an active, unthrottled world
+on a display running at 60 Hz or more. Balance and Performance use real frames.
 
-## Что подтверждает документация Apple
+With the MacLuma FPS limit enabled, `ManualFiPacing` first checks whether a
+temporary source cap can improve the displayed rate. When it is disabled,
+Minecraft's own limit still applies and the native scheduler uses measured
+source intervals. The saved FPS target can still steer Dynamic Temporal.
+Changing the internal scale changes the world rendering cost. The active
+Temporal FI paths size interpolation at the **upscaled world output**.
+Changing the output height in `MetalFxRenderSettings` also changes that cost.
 
-Использованы следующие публичные контракты Apple:
+An admitted pair uses real-frame cadence and the active display contract. The
+coordinator can send a generated drawable first and use an absolute Mach-time
+deadline on its dedicated presentation worker for the corresponding real
+drawable. It reserves the real drawable first. The generated surface and
+the GPU completion signal can arrive in either order. Only the presentation
+worker waits, with one shared deadline. It can discard a late generated
+member, one with an obsolete display plan or one whose drawable is unavailable.
+Presentation still attempts the real frame.
 
-- [`NSScreen`](https://developer.apple.com/documentation/appkit/nsscreen)
-  сообщает `maximumFramesPerSecond`, `minimumRefreshInterval`,
-  `maximumRefreshInterval`, `displayUpdateGranularity` и
-  `lastDisplayUpdateTimestamp`. Это runtime contract дисплея; 120 Гц нельзя
-  задавать константой.
-- [WWDC21: Optimize for variable refresh rate displays](https://developer.apple.com/videos/play/wwdc2021/10147/)
-  описывает Adaptive-Sync как полноэкранный режим, рекомендует выбирать
-  устойчивую частоту по времени работы GPU и использовать
-  `present(afterMinimumDuration:)` для engine-owned render loop.
-- [`MTLDrawable`](https://developer.apple.com/documentation/metal/mtldrawable)
-  предоставляет `present(afterMinimumDuration:)`, `addPresentedHandler` и
-  `presentedTime`. Minimum-duration presentation сохраняет ровную последовательность
-  относительно фактического предыдущего present, а handler даёт on-glass
-  timestamp вместо времени завершения command buffer.
-- [CAMetalDisplayLink](https://developer.apple.com/documentation/quartzcore/cametaldisplaylink)
-  выдаёт заранее полученный drawable и target timestamps. Его
-  `preferredFrameRateRange` и `preferredFrameLatency` полезны для приложения,
-  где display link является владельцем render loop.
-- [Apple sample: Achieving smooth frame rates with a Metal display link](https://developer.apple.com/documentation/metal/achieving-smooth-frame-rates-with-a-metal-display-link)
-  показывает display-link architecture и необходимость реагировать на
-  меняющуюся частоту дисплея.
-- [WWDC25: Go further with Metal 4 games](https://developer.apple.com/videos/play/wwdc2025/211/)
-  задаёт ключевые FI-инварианты: generated перед соответствующим real,
-  стабильные интервалы, вход не ниже примерно 30 real FPS и не более двух
-  ожидаемых interval buckets.
+## Metrics and validation
 
-### Почему production path не использует CAMetalDisplayLink
+The GPU timing report includes `extended_promotion_scheduler` with scheduler
+mode, display generation, timing requests, presentation counters and physical
+interval samples. Use the drawable's `presentedTime` to count frames shown on the panel. Distinguish real-only,
+generated and the paired real member. Compare intervals within the same
+display generation and `on_panel_interval_epoch`. The diagnostic
+`METALLUM_BENCHMARK_PANEL_INTERVALS=1` adds a ring of physical intervals to the
+benchmark report.
 
-`CAMetalDisplayLink` не является независимым таймером: callback уже приносит
-принадлежащий display-link drawable. Текущий Minecraft/GLFW renderer сам
-вызывает `CAMetalLayer.nextDrawable()` после завершения world/UI render graph.
-Если одновременно запустить display link и продолжить старый acquire path,
-два владельца будут конкурировать за drawable pool. Кроме того, Apple запрещает
-смешивать display-link drawable с альтернативным timed-present API.
+For a gameplay trace, use the normal saved scaler and game settings. The
+`--fi-validation` runner explicitly selects a benchmark override. Its fixed
+Temporal setup does not exercise Manual admission or Dynamic Temporal recovery.
+Record the effective extents, source limit, throttle reason and actual movement.
+Compare FI on and off for the same route, including the first seconds after
+load changes. Report the real rate separately from all displayed frames.
 
-Поэтому безопасный текущий путь использует рекомендованный Apple вариант для
-engine-owned loop: runtime timing из `NSScreen` +
-`present(afterMinimumDuration:)` + фактический `presentedTime`. Полный переход
-на `CAMetalDisplayLink` возможен только как отдельный рефакторинг, где его
-drawable заменит, а не дополнит текущий `nextDrawable()` contract.
+- `accepted_pairs` counts submissions. It includes `priming_pairs` used to
+  rebuild history. Even a completed qualified output can miss its deadline.
+- `backpressure_drops` counts pressure events at multiple sites. One event
+  need not represent a lost presentation.
+- For counts by phase, merge `on_panel_recent_endpoints` by cumulative
+  `on_panel_endpoint_samples` index. Verify overlaps, coverage, callback
+  discards and monotonic timestamps. Kind 1 is generated, 0 and 2 are real.
+  Spanning a scheduler reset with an interval can distort the low percentiles.
+  Omit a route-wide low if the continuous intervals do not cover the route.
 
-## Аудит прежней реализации
-
-До этой работы в репозитории уже были:
-
-- native AppKit fullscreen/window coordination;
-- обычный single-real present через `commandBuffer.present(drawable)`;
-- production MetalFX coordinator с preallocated three-slot ring;
-- корректная последовательность generated → real, отдельный SDR UI и
-  fail-open real presentation;
-- отбрасывание late generated frame и bounded backpressure;
-- static refresh admission по `maximumFramesPerSecond` и синтетический Stage-7
-  pacing harness.
-
-Не хватало общего владельца cadence для FI Off/On, runtime VRR диапазона,
-точного production deadline, системных display transitions и фактических
-on-glass timestamps. Production FI использовал общий GCD delay и учитывал
-завершение GPU command buffer как presentation, что не доказывает момент вывода
-на экран.
-
-## Реализованная архитектура
-
-### Display contract и lifecycle
-
-`MetallumExtendedProMotionSchedulerRegistry` хранит один scheduler на
-`CAMetalLayer`. AppKit-состояние снимается на main thread и обновляется при:
-
-- переходе окна между экранами и изменении screen profile;
-- изменении backing properties или глобальной конфигурации дисплеев;
-- входе/выходе из native fullscreen;
-- изменении EDR/display state.
-
-Snapshot включает весь runtime диапазон refresh и fullscreen flag. Изменение
-контракта увеличивает `displayGeneration`, сбрасывает cadence estimators и
-делает уже подготовленный FI plan устаревшим. Generated member устаревшей пары
-отбрасывается; mandatory real идёт через актуальный real-only fallback.
-
-### Real-only, Frame Interpolation Off
-
-`MetallumExtendedProMotionScheduler.realOnlyPlan` объединяет устойчивый render
-delta и завершённое GPU duration, затем выбирает не более быструю частоту с
-небольшим jitter reserve. Переход к более медленной частоте происходит сразу;
-возврат к более быстрой требует нескольких подтверждений, чтобы частота не
-дребезжала около границы.
-
-- Fullscreen + реальный variable-refresh range: adaptive timed presentation.
-- Windowed или fixed-refresh display: прежний display-synced plain present;
-  диагностическая цель квантуется к кратной физической частоте.
-- VSync/display sync Off: unmanaged plain present без навязанной pacing
-  задержки.
-- `METALLUM_PROMOTION_SCHEDULER=0`: полный fail-open к прежнему present.
-
-### Frame Interpolation On
-
-Для 2x synthesis admission использует cadence настоящих кадров и runtime
-display contract:
-
-- минимум шесть валидных real samples перед включением пары;
-- real input не ниже 30 FPS;
-- 2x stream не может превышать максимум панели — real frames не отбрасываются
-  ради generated;
-- fullscreen Adaptive-Sync допускает, например, 60→120, 40→80 и 30→60;
-- fixed/windowed режим допускает только честную кратную cadence, например
-  30→60; несовместимый 40→80 на фиксированных 120 Гц идёт real-only;
-- скрытого ограничения real FPS до половины refresh нет.
-
-Production worker имеет `userInteractive` QoS. Он отправляет optional generated
-member первым, ждёт абсолютный midpoint через один заранее созданный
-`kqueue`/`kevent64` Mach timer (`NOTE_MACHTIME | NOTE_ABSOLUTE`), затем отправляет
-mandatory real. `Thread.sleep`, CPU readback, synchronous GPU wait и per-frame
-texture/buffer allocation не используются. Если generated опоздал, drawable
-недоступен, display generation изменилась или Metal encode завершился ошибкой,
-generated отбрасывается, а real всё равно предпринимается.
-
-### Фактическая обратная связь
-
-Каждый drawable регистрирует `addPresentedHandler`. Scheduler считает кадр
-показанным только по валидному `presentedTime`, а не по completion command
-buffer. Это позволяет отличать GPU completion от фактического вывода и строить
-интервалы real/generated на одной шкале времени.
-
-## Telemetry
-
-В metadata каждого JSONL GPU timing report добавлен объект
-`extended_promotion_scheduler`:
-
-- `mode`: `unmanaged`, `fixedRefresh` или `adaptiveRefresh`;
-- runtime display ID, maximum FPS, minimum/maximum interval, granularity,
-  fullscreen/VRR flags и display generation;
-- `target_presented_fps`;
-- timed/plain present request counts;
-- фактически показанные `real_only`, `generated` и `interpolated_real`;
-- missed target, skipped/stale presentation callback и rate-transition counts;
-- средний фактический интервал и число histogram buckets.
-
-Существующий `frame_interpolation_pacing` теперь увеличивает generated/real
-presentation counters из `presentedTime` handler. Синтетический Stage-7 harness
-сохраняет свои отдельные policy counters.
-
-## Проверки
-
-`metallum_extended_promotion_scheduler_stress_v1` проверяет:
-
-- adaptive real-only 60 FPS pacing;
-- FI 60→120 и 40→80;
-- отказ от oversubscribed 90→180;
-- 30→60 на fixed 60 Гц;
-- запрет некратного 40→80 в windowed/fixed 120 Гц;
-- VSync-off bypass и invalidation старого display plan;
-- работу абсолютного Mach deadline.
-
-Проверка подключена к `frameInterpolationValidation`, которая также запускает
-Stages 4–10, Metal API Validation, 12 SDR/EDR/HDR present-parity сценариев и
-allocation/performance regression.
-
-## Ожидаемый эффект и оставшийся live gate
-
-При устойчивой нагрузке scheduler должен убрать случайные burst/неравномерные
-интервалы, позволить ProMotion выбрать устойчивую частоту настоящих кадров и
-равномерно разместить generated/real pair до 120 Гц. Он не может создать 120
-уникальных real кадров, ускорить тяжёлый render graph или гарантировать частоту,
-которую macOS снизила из-за power/thermal policy.
-
-До продуктового утверждения нужны на встроенном дисплее MacBook Pro:
-
-- одинаковый fullscreen route с FI Off/On и VSync policy, записанной явно;
-- Metal HUD frame-interval graph и JSONL telemetry;
-- real/generated/total FPS, p95/p99, 1%/0.1% lows и input-to-real latency;
-- window/fullscreen/F11/green-button/display/headroom transitions;
-- UI, camera motion, teleport/resource reload и 30–60 минут gameplay.
+`frameInterpolationValidation` exercises the native scheduler and FI policy.
+To evaluate real pacing, measure actual intervals and real/generated rates
+under a controlled route and display mode. Display transitions, UI, camera
+motion, world changes and resource reloads exercise distinct history and
+presentation transitions. See [Benchmarking](BENCHMARKING.md).

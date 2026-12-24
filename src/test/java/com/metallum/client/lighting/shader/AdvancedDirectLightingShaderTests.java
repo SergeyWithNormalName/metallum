@@ -20,6 +20,13 @@ import org.lwjgl.util.spvc.Spv;
 import org.lwjgl.util.spvc.Spvc;
 import org.lwjgl.util.spvc.SpvcReflectedResource;
 
+import com.metallum.client.hdr.MetallumMaterialPreflightGate;
+import com.metallum.client.hdr.SceneLinearPreflightGate;
+import com.metallum.client.renderer.OptionalShaderWarmup;
+import com.metallum.client.gi.live.GiLiveReceiverShaderPatcher;
+import com.metallum.client.material.labpbr.LabPbrShaderPatcher;
+import com.metallum.client.renderer.GlobalIlluminationMode;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -80,14 +87,14 @@ public final class AdvancedDirectLightingShaderTests {
             .build();
 
     private static final Map<String, String> EXPECTED_SOURCE_GOLDENS = Map.of(
-            "sodium-solid-vsh", "31f8f71f2f960dfe65c3fba6841cc70fe7d2e67cf21003f70a92305dcb6c7ec0",
-            "sodium-solid-fsh", "6da5f253188f2490a2bec96a8dd99331c992980261052929faebef369f49c3bc",
-            "sodium-cutout-vsh", "351359cf6eb94f1d87c281cbdd047b96856955edc387a8a2ba77c1d8491423b1",
-            "sodium-cutout-fsh", "9aa7e67a2b8b49ae1f8aae7bd042e18afad2447cb2c0fc16c5def3e9d686d626",
-            "minecraft-entity-vsh", "66efb68cce816ffbe3238fbca265f0fd78d0b9fe5c2eb162d642803220305d82",
-            "minecraft-entity-fsh", "93290aa03a1542f9af18e1d37abe95a4b35d958960e1b725a53d253d0b12ec45",
+            "sodium-solid-vsh", "f7d9059f853e52360d4ba34b54e0032261f6158936fb3e328728e51a0856f063",
+            "sodium-solid-fsh", "6f937b8fa780806ba9a39dbd997e09bdb48174b7a22887c58191345cb7754097",
+            "sodium-cutout-vsh", "6d269773f58c447a039872e8e6d87f9778a293ef0644978870d418c5005fed16",
+            "sodium-cutout-fsh", "64715d3fa9ca8dd741423e107e2b77e7d992981861c9be27d68aee50cabf86ec",
+            "minecraft-entity-vsh", "67a4503bb1ca91f3b366dbe2315d1f3f6b815753fd65fac0217450d9b96c005a",
+            "minecraft-entity-fsh", "ff8750d12b3e2fd2a8cd59462b0b4494527b65ffefb4d4523f2d82e9ce96c8d1",
             "minecraft-end-portal-vsh", "2f029354d062b9ec1049397802ee7230ae2123a7706f50c25c8757abfea18428",
-            "minecraft-end-portal-fsh", "8fa56a585f5cb3f373fd86da841df03033fa48c5c99a910f03c12373b158ca48"
+            "minecraft-end-portal-fsh", "c2daa249bcde53a7258e24f2953d8588becc21f927707dfa21cdde9150ddedea"
     );
 
     public static void main(final String[] args) throws IOException {
@@ -102,19 +109,26 @@ public final class AdvancedDirectLightingShaderTests {
         testWaterSkyReflectionVisibility();
         testScreenSpaceReflectionQualityContract();
         testScreenSpaceReflectionBehavioralContracts();
+        testProjectedSsrMarch();
         testWaterSquareCelestialMask();
         testScaleInvariantSurfaceNormal();
         testL6ShadowFilterContinuityAndBlur();
         testL6InteriorFastPathMatchesResolvedTaps();
         testLightingModelIsAnIndependentVariantAxis();
         testSharedDirectFormulaAndGeometryInputs();
+        testL6DescriptorFailureStatesStayClosed();
+        testAdaptiveLocalShadowCutoff();
+        testDenseStaticDiffuseReceiver();
         testL8MaterialOpticsAndBoundedCost();
+        testUnderwaterInterfaceSourceContract();
         testL8ReactiveTemporalVariant();
         testL6TemporalShadowVariant();
         testL6TemporalShadowConfigDefaultsOff();
         testFailClosedSourceContracts();
         testTwoPhasePreflightGate();
+        testOptionalWarmupRejectsOnlyItsSpeculativePipeline();
         testActualSourcesCompileAndMatchGoldens();
+        testHalfDiffuseFragmentSpecialization();
         testDedicatedSunShadowVariants();
         testL3DiagnosticChangesCompiledSourceOnly();
         testL6DiagnosticChangesCompiledSourceOnly();
@@ -123,6 +137,124 @@ public final class AdvancedDirectLightingShaderTests {
         testL6StochasticOneTapDiagnosticChangesCompiledSourceOnly();
         testL6StochasticTwoTapDiagnosticChangesCompiledSourceOnly();
         testAmbientOnlyTerrainSpecialization();
+        testZeroSkyCelestialTransform();
+    }
+
+    private static void testUnderwaterInterfaceSourceContract() throws IOException {
+        String source = advancedSource(actualTargetSources()[1]);
+        String main = glslBody(source, "void main(");
+        String fog = "fragColor = _linearFog(color, v_FragDistance, "
+                + "metallumMaterialDecodeColor(u_FogColor), u_EnvironmentFog, u_RenderFog, fadeFactor);";
+        require(countOccurrences(main, fog) == 1, "water path must retain exactly one terrain fog assignment");
+        int fogAt = main.indexOf(fog);
+        int underAt = main.indexOf("fragColor = metallumUnderwaterInterfaceV1(");
+        require(fogAt >= 0 && underAt > fogAt + fog.length(), "underwater interface must run after fog");
+        require(countOccurrences(main, "metallumUnderwaterInterfaceV1(") == 1,
+                "underwater interface must have one terrain call site");
+        String normalizedMain = main.replaceAll("\\s+", " ");
+        require(normalizedMain.contains("if (metallumWaterSurface && metallumCameraUnderwaterV1() "
+                        + "&& metallumWaterStyleProfileV1().enhanced > 0.5)"),
+                "underwater interface must retain water, camera and enhanced-style guards");
+        String branch = glslBody(main,
+                "if (metallumWaterSurface && metallumCameraUnderwaterV1()");
+        String horizontal = glslBody(branch, "if (abs(metallumWaterFlatWorldY) > 0.90)");
+        require(horizontal.contains("fragColor = metallumUnderwaterInterfaceV1(")
+                        && horizontal.contains("metallumWaterMotionPixels")
+                        && horizontal.contains("metallumWaterFlat, underwaterMotion, metallumSkyVisibility, true);"),
+                "horizontal underwater surfaces must apply the body and shared scene distortion");
+        String transmissionBranch = glslBody(main, "if (metallumCameraUnderwaterV1())");
+        String normalizedTransmissionBranch = transmissionBranch.replaceAll("\\s+", " ");
+        int flatNormalAt = transmissionBranch.indexOf("vec3 metallumFlatTransmissionNormal =");
+        int blendGateAt = transmissionBranch.indexOf("metallumBlendUnderwaterTransmission = metallumWaterSurface");
+        int fadeAt = transmissionBranch.indexOf(
+                "metallumUnderwaterTransmissionFade = metallumUnderwaterMediumFadeV1(");
+        int weightAt = transmissionBranch.indexOf("float metallumLegacyTransmissionWeight =");
+        require(normalizedTransmissionBranch.contains("vec3 metallumFlatTransmissionNormal = "
+                        + "metallumSafeNormalV1(metallumDerivativeNormal);")
+                        && normalizedTransmissionBranch.contains("metallumBlendUnderwaterTransmission = "
+                        + "metallumWaterSurface && metallumWaterStyleEnabled "
+                        + "&& abs((metallumWaterWorldFromView * metallumFlatTransmissionNormal).y) > 0.90;")
+                        && flatNormalAt >= 0 && flatNormalAt < blendGateAt && blendGateAt < fadeAt && fadeAt < weightAt,
+                "uniform camera branch must gate legacy transmission to enhanced horizontal water before weighting");
+        require(normalizedMain.contains("vec3 metallumWaterFlat = "
+                        + "metallumSafeNormalV1(metallumDerivativeNormal);"),
+                "late analytic interface must use the flat derivative normal");
+        require(normalizedTransmissionBranch.contains("if (metallumBlendUnderwaterTransmission) { "
+                        + "metallumUnderwaterTransmissionFade = metallumUnderwaterMediumFadeV1(metallumLightingPosition); }"),
+                "legacy fade must use the same medium fade helper");
+        String interfaceBody = glslBody(source, "vec4 metallumUnderwaterInterfaceV1(");
+        require(interfaceBody.contains("metallumUnderwaterMediumFadeV1(viewPosition)"),
+                "late interface must use the same medium fade helper");
+        // Source-level GLSL semantics: smoothstep(0,.55,f) is zero at f=0,
+        // one at f=.55 and f=1, and has zero derivative at both endpoints.
+        // This checks the actual emitted expression, not GPU execution.
+        require(normalizedMain.contains("? 1.0 - smoothstep(0.0, 0.55, metallumUnderwaterTransmissionFade) : 1.0;")
+                        && normalizedMain.contains("if (metallumLegacyTransmissionWeight > 0.0)")
+                        && normalizedMain.contains("mix(metallumPreparedAlbedo, metallumLegacyTransmission, metallumLegacyTransmissionWeight)")
+                        && normalizedMain.contains(": metallumLegacyTransmission;"),
+                "legacy blend must retain f=0, continuous .55 endpoint, and skip T for f>=.55");
+        String fade = glslBody(source, "float metallumUnderwaterMediumFadeV1(");
+        require(fade.contains("fade >= 0.0 && fade <= 1.0 ? fade : 0.0"),
+                "invalid fade must fail open to the legacy path");
+        require(main.contains("else if (metallumWaterTop && !metallumCameraUnderwaterV1())")
+                        && main.contains("fragColor = metallumWaterRefractSceneV1("),
+                "above-water scene refraction must remain a separate branch");
+        String camera = glslBody(source, "bool metallumCameraUnderwaterV1(");
+        require(camera.contains("metallumEnvironment.materialContract.x == 2u")
+                        && camera.contains("metallumEnvironment.materialContract.z == 1u"),
+                "camera guard must require the active water contract");
+        String above = glslBody(source, "vec4 metallumWaterRefractSceneV1(");
+        require(above.contains("textureLod(metallumWaterSceneColorV1")
+                        && above.contains("textureLod(metallumWaterSceneDepthV1"),
+                "above-water scene and depth sampling must remain available");
+
+        // Follow project helpers transitively, so moving a sampler read into a helper
+        // cannot make an apparently texture-free interface pass this contract.
+        for (String root : List.of("metallumUnderwaterInterfaceV1", "metallumTransmissionV1")) {
+            Set<String> visited = new HashSet<>();
+            List<String> pending = new ArrayList<>();
+            pending.add(root);
+            while (!pending.isEmpty()) {
+                String name = pending.remove(pending.size() - 1);
+                if (!visited.add(name)) continue;
+                java.util.regex.Pattern definition = java.util.regex.Pattern.compile(
+                        "\\b(?:void|bool|int|uint|float|vec[234]|mat[234])\\s+"
+                                + java.util.regex.Pattern.quote(name) + "\\s*\\(");
+                java.util.regex.Matcher declaration = definition.matcher(source);
+                boolean found = false;
+                while (declaration.find()) {
+                    found = true;
+                    String body = glslBody(source, declaration.start(), name).replaceAll("(?m)//.*$", "");
+                    require(!body.contains("metallumWaterSceneColorV1") && !body.contains("metallumWaterSceneDepthV1"),
+                            "underwater helper reads a scene color/depth sampler: " + name);
+                    if (root.equals("metallumUnderwaterInterfaceV1")) {
+                        require(!java.util.regex.Pattern.compile("\\b(?:texture\\w*|texelFetch\\w*)\\s*\\(").matcher(body).find(),
+                                "analytic underwater helper performs texture access: " + name);
+                    }
+                    java.util.regex.Matcher calls = java.util.regex.Pattern.compile("\\b(metallum[A-Za-z0-9_]*)\\s*\\(").matcher(body);
+                    while (calls.find()) pending.add(calls.group(1));
+                }
+                require(found, "missing underwater helper definition: " + name);
+            }
+        }
+    }
+
+    private static String glslBody(String source, String marker) {
+        int start = source.indexOf(marker);
+        require(start >= 0, "missing shader marker: " + marker);
+        return glslBody(source, start, marker);
+    }
+
+    private static String glslBody(String source, int start, String label) {
+        int open = source.indexOf('{', start);
+        require(open >= 0, "missing shader block: " + label);
+        int depth = 1;
+        for (int i = open + 1; i < source.length(); i++) {
+            char c = source.charAt(i);
+            if (c == '{') depth++;
+            else if (c == '}' && --depth == 0) return source.substring(open + 1, i);
+        }
+        throw new AssertionError("unclosed shader block: " + label);
     }
 
     private static void testVersionedBindingAbi() {
@@ -155,7 +287,7 @@ public final class AdvancedDirectLightingShaderTests {
                 "shader cluster constants diverged from generation layout");
         require(EnvironmentShadowBindingAbi.VERSION == 1
                         && EnvironmentShadowBindingAbi.PARAMS_SLOT == 26
-                        && EnvironmentShadowBindingAbi.PARAMS_BYTES == 480
+                        && EnvironmentShadowBindingAbi.PARAMS_BYTES == 640
                         && EnvironmentShadowBindingAbi.MATERIAL_WEATHER_AND_TIME_OFFSET == 352
                         && EnvironmentShadowBindingAbi.MATERIAL_CONTRACT_OFFSET == 368
                         && EnvironmentShadowBindingAbi.MATERIAL_CONTRACT_VERSION == 2
@@ -165,7 +297,10 @@ public final class AdvancedDirectLightingShaderTests {
                         && EnvironmentShadowBindingAbi.CLOUD_CONTRACT_OFFSET == 432
                         && EnvironmentShadowBindingAbi.SKY_REFLECTION_COLOR_AND_HORIZON_STRENGTH_OFFSET == 448
                         && EnvironmentShadowBindingAbi.HORIZON_REFLECTION_COLOR_AND_CLOUD_FOG_END_OFFSET == 464
+                        && EnvironmentShadowBindingAbi.WATER_STILL_SPRITE_UV_OFFSET == 480
+                        && EnvironmentShadowBindingAbi.WATER_FLOW_SPRITE_UV_OFFSET == 496
                         && EnvironmentShadowBindingAbi.CLOUD_CONTRACT_VERSION == 3
+                        && CloudShadowBindingAbi.PARAMS_BYTES == EnvironmentShadowBindingAbi.PARAMS_BYTES
                         && CloudShadowBindingAbi.TEXTURE_SLOT == 12
                         && java.util.Arrays.equals(
                         EnvironmentShadowBindingAbi.shadowTextureSlots(),
@@ -320,6 +455,9 @@ public final class AdvancedDirectLightingShaderTests {
                         && !trace.contains("float dither =")
                         && !trace.contains("u * (0.15 + 0.85 * u)"),
                 "screen-space reflection tracing lost its perspective-correct pixel DDA contract");
+        require(trace.contains("float grazingFade = 1.0 - smoothstep(0.06, 0.40, dot(stableFlatNormal, viewDirection));")
+                        && !trace.contains("smoothstep(0.40, 0.06,"),
+                "SSR grazing fade must use ordered smoothstep edges with the intended decreasing response");
         require(trace.contains("previousSceneValid && previousDepthDiff < 0.0")
                         && trace.contains("if (crossedSurface) {")
                         && !trace.contains("crossedSurface && depthDiff <= thickness")
@@ -328,18 +466,30 @@ public final class AdvancedDirectLightingShaderTests {
         require(trace.contains("float depthContinuity = surfaceDelta < 1.0e3")
                         && trace.contains("float residualFade = 1.0 - smoothstep(")
                         && trace.contains("float edgeFade = smoothstep(0.005, 0.08, edgeDist)")
-                        && trace.contains("float confidence = min(min(edgeFade, distFade), min(")
-                        && countOccurrences(trace, "metallumPlanarReflection, hitUv") == 3,
-                "screen-space reflection confidence or anti-stretch filtering regressed");
+                        && trace.contains("float confidenceCeiling = min(min(edgeFade, distFade), min(")
+                        && trace.contains("float confidence = confidenceCeiling * depthContinuity;")
+                        && trace.contains("depthX > 0.0 && abs(depthX - hitSceneDepth) <= depthTolerance")
+                        && trace.contains("depthY > 0.0 && abs(depthY - hitSceneDepth) <= depthTolerance")
+                        && trace.contains("abs(depthDiagonal - hitSceneDepth) <= depthTolerance")
+                        && trace.contains("texelFetch(metallumPlanarReflection, hitPixel, 0)")
+                        && trace.contains("metallumWaterUnfogScreenHitV2(sceneColor / weight, confidence, hitPos)"),
+                "screen-space reflection must reconstruct subpixel color using only depth-compatible texels");
         require(before(environment,
                         "reflectedEnvironment = metallumEnvironmentLookupV1(",
                         "metallumTraceScreenSpaceReflectionV1(")
                         && environment.contains(
                         "float fallbackVisibility = waterOpenSky * waterCelestialReflection;")
-                        && environment.contains("reflectedEnvironment * fallbackVisibility,")
-                        && environment.contains("environmentFresnel = vec3(waterFresnel);"),
-                "screen-space reflection no longer preserves and composes its analytic miss/edge fallback once");
-
+                        && environment.contains("vec4 waterOptics = metallumComposeWaterReflectionV2(")
+                        && environment.contains("metallumEnvironment.styleWaterTimingExt.w")
+                        && environment.contains("metallumWaterCloudReflectionV9(viewPosition, waterNormal)")
+                        && environment.contains("float cloudCoverage = clamp(capturedCloud.a * waterOpenSky, 0.0, 1.0);")
+                        && environment.contains("mix(sky, reflectedScene, hitCoverage)")
+                        && environment.contains("waterBodyRetention = metallumWaterBodyRetentionV2(")
+                        && sodiumFragment.contains("metallumApplyWaterBodyV2(color, metallumPreparedAlbedo,")
+                        && !environment.contains("if (material.kind != METALLUM_SURFACE_WATER_V1)")
+                        && !environment.contains("metallumSampleBlurredSsrV1")
+                        && !environment.contains("metallumSsrParams"),
+                "screen-space reflection no longer preserves water-only SSR and analytic miss fallback without non-water SSR");
         double p22 = 0.00019535065;
         double p32 = 0.050009768;
         for (double viewDepth : new double[]{0.05, 0.25, 1.0, 16.0, 96.0, 256.0}) {
@@ -362,6 +512,63 @@ public final class AdvancedDirectLightingShaderTests {
             require(u > 0.0 && u <= 1.0,
                     "screen-space DDA samples must remain monotonic through the projected segment");
         }
+    }
+
+    private static void testProjectedSsrMarch() throws IOException {
+        String property = com.metallum.client.lighting.water.WaterSsrMarchShader.PROPERTY;
+        String previous = System.getProperty(property);
+        try {
+            ShaderCase[] targets = actualTargetSources();
+            System.setProperty(property, "false");
+            require(!advancedSource(targets[1]).contains("#define METALLUM_WATER_FAST_SSR_MARCH"),
+                    "the explicit diagnostic override must retain the original march");
+            System.clearProperty(property);
+            String candidate = advancedSource(targets[1]);
+            require(candidate.contains("#define METALLUM_WATER_FAST_SSR_MARCH")
+                            && candidate.contains("projection[2][3] == -1.0 && projection[3][3] == 0.0")
+                            && candidate.contains("metallumSsrProjectedDepthSideV1(currentInvW, rawDepth, p22, p32)")
+                            && candidate.contains("previousSceneValid = side != -2;")
+                            && candidate.contains("previousSceneValid && previousDepthDiff >= 0.0")
+                            && candidate.contains("hitSceneDepth = midScene;")
+                            && before(candidate, "if (confidenceCeiling <= 0.001)", "float neighborLeft"),
+                    "the candidate must reject only proven non-crossings and confidence misses");
+            compilePair("sodium-fast-ssr-march", advancedSource(targets[0]), candidate, SODIUM_SOLID_DEFINES);
+        } finally {
+            if (previous == null) System.clearProperty(property);
+            else System.setProperty(property, previous);
+        }
+
+        // Exercise projected-depth ordering and its original linear-depth fallback around equality.
+        for (float p22 : new float[]{0.0f, 0.00020f}) {
+            for (float raw : new float[]{0.0f, 1.0e-5f, 0.00020f, 0.00021f, 0.001f, 0.005f, 0.05f, 1.0f}) {
+                for (float p32 : new float[]{0.025f, 0.05001f, 0.1f}) {
+                    float sceneDenominator = raw + p22;
+                    if (raw <= 1.0e-5f || sceneDenominator <= 1.0e-7f) {
+                        require(projectedSsrSide(1.0f / 64.0f, raw, p22, p32) == -2,
+                                "empty or singular depth must preserve an invalid previous sample");
+                        continue;
+                    }
+                    float scene = p32 / sceneDenominator;
+                    require(projectedSsrSide(1.0f / (scene * 0.98f), raw, p22, p32) == -1
+                                    && projectedSsrSide(1.0f / (scene * 1.02f), raw, p22, p32) == 1,
+                            "the witness must retain front and back side for clear separations");
+                    require(projectedSsrSide(1.0f / Math.nextDown(scene), raw, p22, p32) == 0
+                                    && projectedSsrSide(1.0f / scene, raw, p22, p32) == 0
+                                    && projectedSsrSide(1.0f / Math.nextUp(scene), raw, p22, p32) == 0,
+                            "rounding around a potential crossing must reach the original divide");
+                }
+            }
+        }
+    }
+
+    private static int projectedSsrSide(float rayInvW, float rawDepth, float p22, float p32) {
+        float scene = rawDepth + p22;
+        if (!(rawDepth > 1.0e-5f && scene > 1.0e-7f)) return -2;
+        float ray = p32 * rayInvW;
+        float margin = Math.max(scene, ray) * 4.0e-6f;
+        if (scene < ray - margin) return -1;
+        if (scene > ray + margin) return 1;
+        return 0;
     }
 
     private static void testScreenSpaceReflectionBehavioralContracts() {
@@ -755,6 +962,256 @@ public final class AdvancedDirectLightingShaderTests {
                 "Advanced-off entity no longer retains the L2/Vanilla lightmap path");
     }
 
+    private static void testL6DescriptorFailureStatesStayClosed() throws IOException {
+        // Examine emitted adapters, not a duplicated Java implementation of shader dispatch.
+        for (ShaderCase shader : actualTargetSources()) {
+            if (shader.stage() != MetallumMaterialShaderPatcher.Stage.FRAGMENT) {
+                continue;
+            }
+            String source = advancedSource(shader);
+            int start = source.indexOf("uint shadowState = shadowRef.x;");
+            int end = source.indexOf("direct += unshadowedContribution * visibility;", start);
+            require(start >= 0 && end > start, "missing L6 state dispatch: " + shader.key());
+            String dispatch = source.substring(start, end);
+            require(countOccurrences(dispatch, "visibility = vec3(1.0);") == 1
+                            && countOccurrences(dispatch, "visibility = vec3(0.0);") == 1
+                            && dispatch.contains("if (shadowState == 0u)")
+                            && dispatch.contains("if (shadowState == 1u || shadowState == 2u)")
+                            && dispatch.contains("} else {\n")
+                            && dispatch.lastIndexOf("visibility = vec3(0.0);")
+                            > dispatch.indexOf("metallumVoxelVisibilityV1("),
+                    "failure/unknown L6 descriptors became unshadowed: " + shader.key());
+            int proxy = source.lastIndexOf("if (!entityVisible)", start);
+            require(proxy >= 0 && source.substring(proxy, start).contains("visibility = vec3(0.0);")
+                            && source.substring(proxy, start).contains("} else {"),
+                    "descriptor state bypassed moving proxy occlusion: " + shader.key());
+            require(source.contains("if (dominantShadowState != 1u && dominantShadowState != 2u)"),
+                    "local specular no longer requires resident-page proof: " + shader.key());
+        }
+    }
+
+    private static void testAdaptiveLocalShadowCutoff() throws IOException {
+        final String adaptiveDefine = "#define METALLUM_ADAPTIVE_LOCAL_SHADOWS\n";
+        ShaderCase[] sources = actualTargetSources();
+        for (ShaderCase shader : sources) {
+            boolean terrainFragment = "sodium".equals(shader.namespace())
+                    && shader.stage() == MetallumMaterialShaderPatcher.Stage.FRAGMENT;
+            String stock = advancedSource(shader);
+            String candidate = advancedSource(shader, true);
+            require(!stock.contains(adaptiveDefine) && !stock.contains("weakLightCutoff")
+                            && candidate.contains(adaptiveDefine) == terrainFragment
+                            && (terrainFragment || stock.equals(candidate)),
+                    "adaptive code escaped its Sodium fragment opt-in: " + shader.key());
+        }
+
+        ShaderCase sodiumFragment = sources[1];
+        String material = materialSource(sodiumFragment);
+        AdvancedDirectLightingShaderPatcher.Result runtime = AdvancedDirectLightingShaderPatcher.patch(
+                sodiumFragment.namespace(), sodiumFragment.path(), sodiumFragment.stage(),
+                LightingModel.ADVANCED, material, TerrainEnvironmentSpecialization.FULL);
+        boolean requested = "1".equals(System.getenv("METALLUM_ADAPTIVE_LOCAL_SHADOWS"));
+        require(runtime.success() && runtime.source().equals(advancedSource(sodiumFragment, requested)),
+                "adaptive Sodium source must follow the environment opt-in");
+        var ambientControl = AdvancedDirectLightingShaderPatcher.patch(
+                sodiumFragment.namespace(), sodiumFragment.path(), sodiumFragment.stage(),
+                LightingModel.ADVANCED, material, TerrainEnvironmentSpecialization.AMBIENT_ONLY, false, false);
+        var ambientRequested = AdvancedDirectLightingShaderPatcher.patch(
+                sodiumFragment.namespace(), sodiumFragment.path(), sodiumFragment.stage(),
+                LightingModel.ADVANCED, material, TerrainEnvironmentSpecialization.AMBIENT_ONLY, false, true);
+        require(ambientControl.success() && ambientRequested.success()
+                        && ambientControl.source().equals(ambientRequested.source()),
+                "The ambient-only terrain pass must retain its existing shadow shader");
+
+        String source = advancedSource(sodiumFragment, true);
+        String vertex = advancedSource(sources[0]);
+        compilePair("sodium-adaptive-local-shadows-solid", vertex, source, SODIUM_SOLID_DEFINES);
+        compilePair("sodium-adaptive-local-shadows-cutout", vertex, source, SODIUM_CUTOUT_DEFINES);
+        int receiverGate = source.indexOf("float weakLightCutoff = 0.0;");
+        int candidateGate = source.indexOf("if (weakLightCutoff > 0.0");
+        int proxyQuery = source.indexOf("bool entityVisible = metallumProxyVisibilityV1(", candidateGate);
+        int specular = source.indexOf("vec3 metallumEvaluateClusteredMaterialSpecularV1(");
+        require(receiverGate >= 0 && receiverGate < candidateGate
+                        && candidateGate < proxyQuery && proxyQuery < specular,
+                "adaptive diffuse culling must run before either shadow query and outside GGX");
+        String receiverPolicy = source.substring(receiverGate, candidateGate);
+        String candidatePolicy = source.substring(candidateGate, proxyQuery);
+        require(receiverPolicy.contains("(metallumLighting.reserved0.z & 4u) != 0u")
+                        && receiverPolicy.contains("localShadowContractValid && !partialReceiverSurface")
+                        && receiverPolicy.contains("thinSssWeight <= 0.0 && countLimit > 8u")
+                        && receiverPolicy.contains("metallumVoxelShadow.worldAndFlags.w == 0u")
+                        && receiverPolicy.contains("smoothstep(64.0, 400.0, receiverDistanceSquared)")
+                        && receiverPolicy.contains("smoothstep(8.0, 24.0, float(countLimit))")
+                        && receiverPolicy.contains("0.12 * farWeight * densityWeight / float(countLimit)")
+                        && receiverPolicy.contains("vec3 absoluteAlbedo = abs(albedo);")
+                        && candidatePolicy.contains(
+                                "(metallumLightBuffer.lights[lightIndex].metadata.w & 2u) != 0u")
+                        && candidatePolicy.contains("distanceSquared > 9.0")
+                        && candidatePolicy.contains("smoothstep(9.0, 49.0, distanceSquared)")
+                        && candidatePolicy.contains("unshadowedBound <= 0.5 * cutoff")
+                        && candidatePolicy.contains("continue;")
+                        && candidatePolicy.contains("radiance *= smoothstep(0.5 * cutoff, cutoff, unshadowedBound);")
+                        && !source.substring(specular).contains("weakLightCutoff"),
+                "adaptive shadow admission or falloff changed");
+
+        double cutoff = 0.12 / 24.0;
+        require(adaptiveLightCutoff(8, 20.0, 7.0) == 0.0
+                        && adaptiveLightCutoff(24, 8.0, 7.0) == 0.0
+                        && adaptiveLightCutoff(24, 20.0, 3.0) == 0.0
+                        && adaptiveLightCutoff(24, 20.0, 7.0) == cutoff,
+                "sparse clusters and close receivers or lights must remain exact");
+        require(smoothstep(0.5 * cutoff, cutoff, 0.5 * cutoff) == 0.0
+                        && Math.abs(smoothstep(0.5 * cutoff, cutoff, 0.75 * cutoff) - 0.5) <= 1.0e-12
+                        && smoothstep(0.5 * cutoff, cutoff, cutoff) == 1.0,
+                "weak contributions must fade continuously between zero and the exact value");
+        double worstLoss = 0.0;
+        for (int step = 0; step <= 100; step++) {
+            double contributionBound = cutoff * step / 100.0;
+            double weight = smoothstep(0.5 * cutoff, cutoff, contributionBound);
+            worstLoss = Math.max(worstLoss, contributionBound * (1.0 - weight));
+            require(weight >= 0.0 && weight <= 1.0,
+                    "adaptive weighting amplified or inverted a contribution");
+        }
+        require(24.0 * worstLoss < 0.065,
+                "all candidates at maximum loss must stay within the receiver's linear-RGB budget");
+    }
+
+    private static double adaptiveLightCutoff(
+            final int count,
+            final double receiverDistance,
+            final double lightDistance
+    ) {
+        return 0.12 * smoothstep(64.0, 400.0, receiverDistance * receiverDistance)
+                * smoothstep(8.0, 24.0, count) / count
+                * smoothstep(9.0, 49.0, lightDistance * lightDistance);
+    }
+
+    private static void testDenseStaticDiffuseReceiver() throws IOException {
+        ShaderCase[] cases = actualTargetSources();
+        for (ShaderCase shader : cases) {
+            String material = materialSource(shader);
+            for (TerrainEnvironmentSpecialization pass : TerrainEnvironmentSpecialization.values()) {
+                for (boolean adaptive : new boolean[] {false, true}) {
+                    var control = AdvancedDirectLightingShaderPatcher.patch(
+                            shader.namespace(), shader.path(), shader.stage(),
+                            LightingModel.ADVANCED, material, pass, false, adaptive, false);
+                    var candidate = AdvancedDirectLightingShaderPatcher.patch(
+                            shader.namespace(), shader.path(), shader.stage(),
+                            LightingModel.ADVANCED, material, pass, false, adaptive, true);
+                    boolean eligible = adaptive && pass == TerrainEnvironmentSpecialization.FULL
+                            && "sodium".equals(shader.namespace());
+                    require(control.success() && candidate.success()
+                                    && control.source().equals(candidate.source()) == !eligible
+                                    && candidate.source().contains("metallumDenseStaticBlockLight") == eligible
+                                    && candidate.source().contains("metallumSampleDenseReceiverConfidenceV1")
+                                            == (eligible && shader.stage() == MetallumMaterialShaderPatcher.Stage.FRAGMENT),
+                            "dense static visibility escaped its terrain/adaptive variant: " + shader.key()
+                                    + " " + candidate.failureReason());
+                }
+            }
+        }
+        String vertex = denseStaticSource(cases[0]);
+        String source = denseStaticSource(cases[1]);
+        String baseline = advancedSource(cases[1], true);
+        compilePair("sodium-dense-static-solid", vertex, source, SODIUM_SOLID_DEFINES);
+        compilePair("sodium-dense-static-cutout", vertex, source, SODIUM_CUTOUT_DEFINES);
+        var dynamicVertex = GiLiveReceiverShaderPatcher.patch(
+                GiLiveReceiverShaderPatcher.Stage.VERTEX, vertex, GlobalIlluminationMode.DYNAMIC);
+        var dynamicFragment = GiLiveReceiverShaderPatcher.patch(
+                GiLiveReceiverShaderPatcher.Stage.FRAGMENT, source, GlobalIlluminationMode.DYNAMIC);
+        require(dynamicVertex.success() && dynamicFragment.success(),
+                "dense static visibility must retain the Dynamic GI receiver ABI");
+        var labPbr = LabPbrShaderPatcher.patchTerrainFragment(dynamicFragment.source());
+        require(labPbr.success(), "dense static visibility must retain the LabPBR source ABI");
+        compilePair("sodium-dense-static-dynamic-gi-labpbr-solid",
+                dynamicVertex.source(), labPbr.source(), SODIUM_SOLID_DEFINES);
+        compilePair("sodium-dense-static-dynamic-gi-labpbr-cutout",
+                dynamicVertex.source(), labPbr.source(), SODIUM_CUTOUT_DEFINES);
+        require(vertex.contains("out float metallumDenseStaticBlockLight;")
+                        && vertex.contains("(_vert_tex_light_coord.x * 256.0 - 8.0) / 240.0")
+                        && source.contains("in float metallumDenseStaticBlockLight;"),
+                "the two terrain shader stages disagree on the block-light carrier");
+        int start = source.indexOf("float denseStaticReceiverWeight = 0.0;");
+        int end = source.indexOf("vec3 unshadowedContribution", start);
+        require(start >= 0 && end > start, "missing dense diffuse visibility");
+        String diffuse = source.substring(start, end);
+        require(diffuse.contains("(metallumLighting.reserved0.z & 4u) != 0u")
+                        && diffuse.contains("localShadowContractValid && !partialReceiverSurface")
+                        && diffuse.contains("thinSssWeight <= 0.0 && countLimit > 0u")
+                        && !diffuse.contains("countLimit > 8u")
+                        && diffuse.contains("metallumVoxelShadow.worldAndFlags.w == 0u")
+                        && diffuse.contains("metallumEnvironment.contract.z == metallumLighting.frameIdAndGeneration.z")
+                        && diffuse.contains("uvec3(2u, 0u, 0u)")
+                        && diffuse.contains("bool entityVisible = metallumProxyVisibilityV1(")
+                        && diffuse.contains("denseStaticReceiverWeight > 0.0 && shadowPageUsable")
+                        && diffuse.contains("shadowPageUsable = shadowState == 1u;")
+                        && diffuse.contains("(metallumLightBuffer.lights[lightIndex].metadata.w & 2u) != 0u")
+                        && diffuse.contains("smoothstep(16.0, 64.0, dot(viewPosition, viewPosition))")
+                        && diffuse.contains("metallumSampleDenseReceiverConfidenceV1(-viewPosition.z)")
+                        && diffuse.contains("smoothstep(9.0, 49.0, distanceSquared)")
+                        && diffuse.contains("smoothstep(0.0, 0.75, metallumDenseStaticBlockLight)")
+                        && diffuse.contains("if (denseStaticWeight > 0.0)"),
+                "dense diffuse visibility lost its current-field, source or near-path guards");
+        int densityStart = source.indexOf("float metallumDenseReceiverConfidenceV1(");
+        int densityEnd = source.indexOf("vec3 metallumEvaluateClusteredDirectV1(", densityStart);
+        require(densityStart >= 0 && densityEnd > densityStart,
+                "dense diffuse confidence must be available before the direct evaluator");
+        String density = source.substring(densityStart, densityEnd);
+        require(countOccurrences(density, "metallumDenseReceiverConfidenceV1(") == 9
+                        && density.contains("vec3(pixel / tileSize, slice) - vec3(0.5)")
+                        && density.contains("min(lower + 1u, grid - 1u)")
+                        && density.contains("log2(max(viewDepth, nearDepth)) * metallumLighting.depth.z")
+                        && density.contains("cluster < clusterCapacity")
+                        && density.contains("smoothstep(8.0, 24.0, float(min(")
+                        && density.contains("mix(nearRows.x, nearRows.y, blend.y), mix(farRows.x, farRows.y, blend.y), blend.z"),
+                "dense diffuse confidence must interpolate eight bounded cluster centers");
+        require(source.substring(end).equals(baseline.substring(baseline.indexOf("vec3 unshadowedContribution"))),
+                "the candidate must preserve the direct light formula and the specular path");
+
+        for (ShaderCase shader : List.of(cases[0], cases[1])) {
+            String patched = denseStaticSource(shader);
+            var repeated = AdvancedDirectLightingShaderPatcher.patch(
+                    shader.namespace(), shader.path(), shader.stage(), LightingModel.ADVANCED,
+                    patched, TerrainEnvironmentSpecialization.FULL, false, true, true);
+            var incompatible = AdvancedDirectLightingShaderPatcher.patch(
+                    shader.namespace(), shader.path(), shader.stage(), LightingModel.ADVANCED,
+                    patched, TerrainEnvironmentSpecialization.FULL, false, true, false);
+            require(repeated.success() && repeated.source().equals(patched) && !incompatible.success(),
+                    "a shader with a mismatched static-light carrier must require a fresh pair: "
+                            + repeated.failureReason());
+        }
+
+        require(denseDiffuseWeight(8, 20.0, 20.0) == 0.0
+                        && denseDiffuseWeight(24, 4.0, 20.0) == 0.0
+                        && denseDiffuseWeight(24, 20.0, 3.0) == 0.0
+                        && denseDiffuseWeight(24, 8.0, 7.0) == 1.0,
+                "expected exact and full dense diffuse boundaries");
+        require(Math.abs(denseDiffuseWeight(16, Math.sqrt(40.0), Math.sqrt(29.0)) - 0.125) < 1.0e-12,
+                "three independent smooth distance/density fades must compose");
+        double epsilon = 0.001;
+        require(denseDiffuseWeight(24, 4.0 + epsilon, 20.0) < 1.0e-6
+                        && 1.0 - denseDiffuseWeight(24, 8.0 - epsilon, 20.0) < 1.0e-6
+                        && denseDiffuseWeight(24, 20.0, 3.0 + epsilon) < 1.0e-6
+                        && 1.0 - denseDiffuseWeight(24, 20.0, 7.0 - epsilon) < 1.0e-6
+                        && smoothstep(0.0, 0.75, 0.0) == 0.0 && smoothstep(0.0, 0.75, 0.75) == 1.0,
+                "the exact, approximate and encoded block-light boundaries must be continuous");
+    }
+
+    private static String denseStaticSource(final ShaderCase shader) throws IOException {
+        var result = AdvancedDirectLightingShaderPatcher.patch(
+                shader.namespace(), shader.path(), shader.stage(), LightingModel.ADVANCED,
+                materialSource(shader), TerrainEnvironmentSpecialization.FULL, false, true, true);
+        require(result.success(), "dense static receiver patch failed: " + result.failureReason());
+        return result.source();
+    }
+
+    private static double denseDiffuseWeight(
+            final int count, final double receiverDistance, final double lightDistance
+    ) {
+        return smoothstep(8.0, 24.0, count)
+                * smoothstep(16.0, 64.0, receiverDistance * receiverDistance)
+                * smoothstep(9.0, 49.0, lightDistance * lightDistance);
+    }
+
     private static void testSharedDirectFormulaAndGeometryInputs() throws IOException {
         ShaderCase[] sources = actualTargetSources();
         String sodiumVertex = advancedSource(sources[0]);
@@ -806,6 +1263,22 @@ public final class AdvancedDirectLightingShaderTests {
                         "sample_lightmap(Sampler2, ivec2(0, 0))")
                         && entityVertex.contains("metallumSkyVisibility = clamp("),
                 "Advanced entities did not split sky visibility from physical irradiance");
+        require(entityVertex.contains("metallumLightingTint.a = clamp(float(UV2.x) / 16.0, 0.0, 1.0);")
+                        && before(entityVertex, "metallumLightingTint = metallumMaterialDecodeColor(Color);",
+                                "metallumLightingTint.a = clamp("),
+                "entity block-light mask must survive vanilla tint decoding");
+        String entityReceiver = "#define METALLUM_ENTITY_RECEIVER_V1";
+        require(before(entityFragment, entityReceiver, "#ifdef METALLUM_ENTITY_RECEIVER_V1")
+                        && !sodiumFragment.contains(entityReceiver) && !endPortalFragment.contains(entityReceiver),
+                "only entities and first-person models have the tint block-light lane");
+        require(entityFragment.contains("const uint preparedBlockSource = 1u << 4u;")
+                        && entityFragment.contains("if (shadowRef.x == 0u"
+                                + "\n                            && (metallumLightBuffer.lights[lightIndex].metadata.w"
+                                + " & preparedBlockSource) != 0u) {")
+                        && before(entityFragment, "uint shadowState = shadowRef.x;", "visibility *= metallumLightingTint.a;")
+                        && before(entityFragment, "visibility *= metallumLightingTint.a;",
+                                "direct += unshadowedContribution * visibility;"),
+                "unproven entity block light must be gated without masking resident shadows or moving lights");
         require(entityFragment.contains("? metallumLightingNormal\n"
                         + "            : -metallumLightingNormal;"),
                 "entity back faces do not orient the supplied normal");
@@ -832,33 +1305,35 @@ public final class AdvancedDirectLightingShaderTests {
         String entityFormula = directHelper(entityFragment);
         String endPortalFormula = directHelper(endPortalFragment);
         String sodiumEnvironment = environmentHelper(sodiumFragment);
-        String entityEnvironment = environmentHelper(entityFragment);
-        String endPortalEnvironment = environmentHelper(endPortalFragment);
         require(sodiumFormula.equals(entityFormula) && sodiumFormula.equals(endPortalFormula),
                 "terrain, entities, and end portal do not use one shared direct-light formula");
         require(sodiumFormula.contains(
-                        "* (attenuation * nDotL * 0.31830988618);")
+                        "* (attenuation * diffuseNdotL * 0.31830988618);")
+                        && sodiumFormula.contains("float diffuseNdotL = max(nDotL, localSssWeight * backNdotL);")
+                        && sodiumFormula.contains("float localSssWeight = shadowPageUsable")
                         && sodiumFormula.contains(
                         "direct += unshadowedContribution * visibility;"),
                 "direct-light formula is no longer visibility-weighted Lambertian scene-linear radiance");
         require(sodiumFormula.contains(
                         "float inverseDistance = inversesqrt(max(distanceSquared, 0.000001));")
                         && sodiumFormula.contains(
-                        "float nDotL = max(dot(normal, toLight * inverseDistance), 0.0);")
-                        && countOccurrences(sodiumFormula, "if (nDotL == 0.0)") == 1
+                        "float signedNdotL = dot(normal, toLight * inverseDistance);")
+                        && sodiumFormula.contains("float nDotL = max(signedNdotL, 0.0);")
+                        && sodiumFormula.contains("if (nDotL == 0.0 && !evaluateBackSss)")
+                        && sodiumFormula.contains("if (thinSssWeight > 0.0 && signedNdotL < 0.0")
                         && before(sodiumFormula,
                         "float inverseDistance = inversesqrt(max(distanceSquared, 0.000001));",
-                        "float nDotL = max(dot(normal, toLight * inverseDistance), 0.0);")
+                        "float signedNdotL = dot(normal, toLight * inverseDistance);")
                         && before(sodiumFormula,
-                        "float nDotL = max(dot(normal, toLight * inverseDistance), 0.0);",
-                        "if (nDotL == 0.0)")
-                        && before(sodiumFormula, "if (nDotL == 0.0)", "float range =")
+                        "float nDotL = max(signedNdotL, 0.0);",
+                        "if (nDotL == 0.0 && !evaluateBackSss)")
+                        && before(sodiumFormula, "if (nDotL == 0.0 && !evaluateBackSss)", "float range =")
                         && sodiumFormula.contains("float distance = distanceSquared >= 0.000001")
                         && sodiumFormula.contains("? distanceSquared * inverseDistance")
                         && sodiumFormula.contains(": sqrt(max(distanceSquared, 0.0));")
                         && sodiumFormula.contains("float range = max(1.0 - distance / radius, 0.0);")
-                        && before(sodiumFormula, "if (nDotL == 0.0)", "float attenuation =")
-                        && before(sodiumFormula, "if (nDotL == 0.0)", "vec3 radiance =")
+                        && before(sodiumFormula, "if (nDotL == 0.0 && !evaluateBackSss)", "float attenuation =")
+                        && before(sodiumFormula, "if (nDotL == 0.0 && !evaluateBackSss)", "vec3 radiance =")
                         && !sodiumFormula.contains("if (nDotL <= 0.0)"),
                 "back-facing direct lights do not reject before range, attenuation, and radiance work");
         require(sodiumFragment.contains("vec3 metallumSafeNormalV1(vec3 surfaceNormal)")
@@ -908,11 +1383,11 @@ public final class AdvancedDirectLightingShaderTests {
         require(countOccurrences(sodiumFormula, "uint activeLightCount =") == 1,
                 "active light count is not cached once per fragment");
         require(sodiumFormula.contains(
-                        "vec3 radiance = light.linearColorIntensity.rgb;")
+                        "metallumLightBuffer.lights[lightIndex].linearColorIntensity.rgb")
                         && !sodiumFormula.contains(
-                        "max(light.linearColorIntensity.rgb, vec3(0.0))")
+                        "max(metallumLightBuffer.lights[lightIndex].linearColorIntensity.rgb, vec3(0.0))")
                         && !sodiumFormula.contains(
-                        "max(light.linearColorIntensity.a, 0.0)"),
+                        "max(metallumLightBuffer.lights[lightIndex].linearColorIntensity.a, 0.0)"),
                 "direct-light formula does not consume the prepared scene-linear radiance");
         require(!sodiumFragment.contains("metallumVoxelShadowLightSlotV1")
                         && !sodiumFragment.contains("selected0")
@@ -935,9 +1410,11 @@ public final class AdvancedDirectLightingShaderTests {
                         && sodiumFormula.contains("if (localShadowContractValid")
                         && sodiumFormula.contains("localShadowContractValid = false;")
                         && sodiumFormula.contains(
-                        "if (localShadowContractValid && !partialReceiverSurface && nDotL > 0.0")
+                        "bool evaluateShadow = localShadowContractValid && !partialReceiverSurface")
+                        && sodiumFormula.contains("&& (nDotL > 0.0 || evaluateBackSss)")
+                        && sodiumFormula.contains("if (shadowRef.x != 1u)")
                         && sodiumFormula.contains(
-                        "attenuation * nDotL * 0.31830988618")
+                        "attenuation * diffuseNdotL * 0.31830988618")
                         && sodiumFormula.contains(
                         "direct += unshadowedContribution * visibility;")
                         && before(sodiumFormula,
@@ -1063,10 +1540,12 @@ public final class AdvancedDirectLightingShaderTests {
                         && sodiumFragment.contains("#define METALLUM_VOXEL_TERRAIN_RECEIVER_V1")
                         && !entityFragment.contains("#define METALLUM_VOXEL_TERRAIN_RECEIVER_V1")
                         && sodiumFormula.contains(
-                        "localShadowContractValid && !partialReceiverSurface && nDotL > 0.0"),
+                        "localShadowContractValid && !partialReceiverSurface")
+                        && sodiumFormula.contains("&& (nDotL > 0.0 || evaluateBackSss)"),
                 "L6 did not fail open on quantized partial-block receiver surfaces");
         require(entityFormula.contains(
-                        "localShadowContractValid && !partialReceiverSurface && nDotL > 0.0")
+                        "localShadowContractValid && !partialReceiverSurface")
+                        && entityFormula.contains("&& (nDotL > 0.0 || evaluateBackSss)")
                         && entityFragment.contains(
                         "#ifdef METALLUM_VOXEL_TERRAIN_RECEIVER_V1")
                         && !entityFragment.contains(
@@ -1163,7 +1642,7 @@ public final class AdvancedDirectLightingShaderTests {
                         && before(visibilityCall,
                         "receiverWorldRelative,", "receiverWorldNormal,")
                         && before(visibilityCall,
-                        "receiverWorldNormal,", "light.positionRadius.xyz,"),
+                        "receiverWorldNormal,", "lightCameraRelative,"),
                 "L6 receiver shadow context is not hoisted once outside the per-light loop");
         require(sodiumFragment.contains("while (proxyMask != 0u)")
                         && sodiumFragment.contains(
@@ -1226,7 +1705,13 @@ public final class AdvancedDirectLightingShaderTests {
                         "fragColor = apply_fog("),
                 "entity direct lighting moved after fog");
         require(before(sodiumFragment,
-                        "color.rgb += metallumEvaluateEnvironmentV1(",
+                        "vec3 metallumEnvironmentDiffuse = metallumEvaluateEnvironmentV1(",
+                        "metallumEnvironmentDiffuse = metallumWaterLowLightV2(")
+                        && before(sodiumFragment,
+                        "metallumEnvironmentDiffuse = metallumWaterLowLightV2(",
+                        "color.rgb += metallumEnvironmentDiffuse;")
+                        && before(sodiumFragment,
+                        "color.rgb += metallumEnvironmentDiffuse;",
                         "color.rgb += metallumEvaluateClusteredDirectV1(")
                         && before(entityFragment,
                         "color.rgb += metallumEvaluateEnvironmentV1(",
@@ -1235,7 +1720,9 @@ public final class AdvancedDirectLightingShaderTests {
         require(!sodiumFormula.contains("HDR") && !sodiumFormula.contains("SDR")
                         && !sodiumFormula.contains("Edr") && !sodiumFormula.contains("Output"),
                 "display output leaked into the direct-light formula");
-        require(sodiumEnvironment.equals(entityEnvironment) && sodiumEnvironment.equals(endPortalEnvironment)
+        String sharedDiffuse = sharedDiffuseEnvironmentHelper(sodiumFragment);
+        require(sharedDiffuse.equals(sharedDiffuseEnvironmentHelper(entityFragment))
+                        && sharedDiffuse.equals(sharedDiffuseEnvironmentHelper(endPortalFragment))
                         && sodiumEnvironment.contains("metallumSunVisibilityV1")
                         && sodiumFragment.contains("uniform sampler2DShadow metallumSunShadow0")
                         && sodiumFragment.contains("cascadeNormalBias")
@@ -1289,30 +1776,25 @@ public final class AdvancedDirectLightingShaderTests {
                 "L8 GGX/Schlick material optics are incomplete");
         require(sodiumFragment.contains("struct MetallumWaterStyleProfileV1")
                         && sodiumFragment.contains("metallumEnvironment.materialContract.x == 2u")
-                        && sodiumFragment.contains("metallumEnvironment.materialContract.w : 0u")
-                        && sodiumFragment.contains("if (policyId == 1u)")
-                        && sodiumFragment.contains("else if (policyId == 2u)")
+                        && sodiumFragment.contains("profile.enhanced = contractActive ? metallumEnvironment.styleWaterOptics0.x : 0.0;")
+                        && sodiumFragment.contains("profile.causticStrength = contractActive ? metallumEnvironment.styleWaterOptics1.w : 0.0;")
+                        && sodiumFragment.contains("profile.absorption = contractActive ? metallumEnvironment.styleWaterAbsorption.rgb : vec3(0.0);")
                         && sodiumFragment.contains("float preservesPreReflectionAppearance;")
-                        && sodiumFragment.contains("profile.preservesPreReflectionAppearance = 1.0")
-                        && sodiumFragment.contains("profile.waveStrength = 1.0")
-                        && sodiumFragment.contains("profile.refractionStrength = 0.28")
-                        && sodiumFragment.contains("profile.transmission = 0.3")
-                        && sodiumFragment.contains("profile.opticalDepth = 0.85")
-                        && sodiumFragment.contains("profile.absorption = vec3(0.15, 0.04, 0.015)")
-                        && sodiumFragment.contains("profile.transmission = 0.38")
-                        && sodiumFragment.contains("profile.opticalDepth = 1.15")
-                        && sodiumFragment.contains("profile.absorption = vec3(0.18, 0.055, 0.022)")
+                        && !sodiumFragment.contains("if (policyId == 1u)")
+                        && !sodiumFragment.contains("else if (policyId == 2u)")
                         && sodiumFragment.contains("vec3 refracted = refract(")
                         && sodiumFragment.contains("exp(-material.absorption * distance)")
                         && sodiumFragment.contains("metallumWaterNormalV1")
+                        && sodiumFragment.contains("if (waterStyle.waveStrength <= 0.0)")
+                        && sodiumFragment.contains("float stableDistortion = waterStyle.waveStrength")
+                        && sodiumFragment.contains("profile.enhanced < 0.5")
                         && sodiumFragment.contains(
                         "material.transmission = kind == METALLUM_SURFACE_WATER_V1")
                         && sodiumFragment.contains("? waterStyle.transmission")
                         && sodiumFragment.contains("? waterStyle.absorption")
                         && sodiumFragment.contains("? waterStyle.opticalDepth")
                         && sodiumFragment.contains(
-                        "material.specularScale = waterStyle.reflectionStrength;")
-                        && sodiumFragment.contains("waterStyle.waveStrength")
+                        "? waterStyle.reflectionStrength : 0.0;")
                         && sodiumFragment.contains(
                         "vec3 metallumVanillaAlbedo = metallumPreparedAlbedo;")
                         && sodiumFragment.contains(
@@ -1336,7 +1818,8 @@ public final class AdvancedDirectLightingShaderTests {
                         && sodiumFragment.contains("float wave1 = sin(")
                         && sodiumFragment.contains("float wave2 = cos("),
                 "L8 water refraction, depth absorption, or procedural waves are missing");
-        require(environment.contains("float environmentVisibility = mix(0.46, 1.0, skyOcclusion);")
+        require(environment.contains("float environmentVisibility = material.kind == METALLUM_SURFACE_GLASS_V1")
+                        && environment.contains("? mix(0.46, 1.0, skyOcclusion) : skyOcclusion;")
                         && environment.contains("if (material.kind == METALLUM_SURFACE_WATER_V1) {")
                         && environment.contains(
                         "float waterOpenSky = smoothstep(0.20, 0.85, skyOcclusion);")
@@ -1346,7 +1829,7 @@ public final class AdvancedDirectLightingShaderTests {
                         "float waterCelestialReflection = waterMoonlit ? 0.18 : 1.0;")
                         && environment.contains(
                         "float fallbackVisibility = waterOpenSky * waterCelestialReflection;")
-                        && environment.contains("reflectedEnvironment * fallbackVisibility,")
+                        && environment.contains("vec4(ssrRadiance, ssrWeight), waterCelestialBody, reflectedEnvironment")
                         && environment.contains("? mix(1.0, 0.92,")
                         && environment.contains("metallumWaterStyleProfileV1().preservesPreReflectionAppearance"),
                 "analytic water environment is not gated by existing skylight and moon state");
@@ -1356,17 +1839,23 @@ public final class AdvancedDirectLightingShaderTests {
                         "float squareDistance = max(abs(celestialPlane.x), abs(celestialPlane.y));")
                         && sodiumFragment.contains(
                         "return 1.0 - smoothstep(0.030, 0.046, squareDistance);")
+                        && sodiumFragment.contains("vec3 metallumWaterSampleMoonCoreV1(")
+                        && sodiumFragment.contains("vec3 metallumEvaluateWaterCelestialReflectionV1(")
                         && environment.contains("bool waterCelestialLit = material.kind == METALLUM_SURFACE_WATER_V1;")
                         && environment.contains("? metallumWaterSquareCelestialMaskV1(reflectedDirection, toLight)")
                         && environment.contains("reflectedDirection, normal, material.roughness, waterCelestialShape)")
-                        && environment.contains("skyOcclusion * sunVisibility * cloudTransmittance * waterCelestialShape"),
-                "water celestial lighting does not use the bounded square celestial mask");
+                        && environment.contains("vec3 waterCelestialBody = metallumEvaluateWaterCelestialReflectionV1(")
+                        && environment.contains("skyOcclusion * sunVisibility * cloudTransmittance * celestialDirectGain"),
+                "water celestial lighting does not preserve bounded square mask, textured moon/sun body, and wave glitter");
         require(sodiumFragment.contains("struct MetallumWaterWaveStateV1 {")
                         && sodiumFragment.contains("MetallumWaterWaveStateV1 metallumEvaluateWaterWavesV1(")
                         && sodiumFragment.contains("float metallumUnderwaterCausticGainV1(")
                         && sodiumFragment.contains("waterCausticStrength")
                         && sodiumFragment.contains("metallumWaterStyleProfileV1().causticStrength")
-                        && sodiumFragment.contains("if (metallumWaterStyleProfileV1().preservesPreReflectionAppearance > 0.5)")
+                        && sodiumFragment.contains("profile.preservesPreReflectionAppearance > 0.5 || profile.enhanced < 0.5")
+                        && sodiumFragment.contains("metallumEvaluateWaterWavesCoreV1(position, time, profile.waveScale, profile.waveSpeed,")
+                        && sodiumFragment.contains("vec3 refractedToLight = metallumWaterRefractedSunV1(toLightWorld);")
+                        && sodiumFragment.contains("return vec3(refractedXZ.x, refractedY, refractedXZ.y);")
                         && sodiumFragment.contains("* 3.2;")
                         && sodiumFragment.contains("* 0.28 + time * 1.25;")
                         && sodiumFragment.contains("mix(0.055, 0.095, macroNoise1)")
@@ -1376,8 +1865,9 @@ public final class AdvancedDirectLightingShaderTests {
         require(sodiumFragment.contains("bool metallumWaterStyleEnabled")
                         && sodiumFragment.contains("metallumWaterStyleProfileV1().enhanced > 0.5")
                         && sodiumFragment.contains("METALLUM_SURFACE_WATER_V1\n"
-                        + "                && metallumWaterStyleEnabled)"),
-                "Vanilla water does not bypass the L8 optical branch");
+                        + "                && (metallumWaterStyleEnabled || metallumReflectionSelectedV1()))")
+                        && sodiumFragment.contains("(metallumEnvironment.contract.w & 4u) != 0u"),
+                "water style optics and explicit reflection selection are not independent");
         require(sodiumFragment.contains("material.wetness = terrainSurface")
                         && sodiumFragment.contains("kind != METALLUM_SURFACE_WATER_V1")
                         && sodiumFragment.contains("kind != METALLUM_SURFACE_GLASS_V1")
@@ -1396,8 +1886,9 @@ public final class AdvancedDirectLightingShaderTests {
                         && sodiumFragment.contains("float metallumMaterialOpticsWeight =")
                         && sodiumFragment.contains(
                         "? 1.0 : metallumSurfaceMaterial.wetness;")
+                        && sodiumFragment.contains("color.rgb += metallumEnvironmentReflection;")
                         && countOccurrences(sodiumFragment,
-                        "color.rgb += metallumMaterialOpticsWeight") == 2
+                        "color.rgb += metallumMaterialOpticsWeight") == 1
                         && sodiumFragment.contains("color.rgb *= metallumSurfaceMaterial.wetAlbedoScale"),
                 "L8 material-aware wet roughness, albedo, specular, or reactive policy is missing");
         require(sodiumFragment.contains("vec3 metallumEnvironmentLookupV1(")
@@ -1432,6 +1923,10 @@ public final class AdvancedDirectLightingShaderTests {
                         && sodiumFragment.contains(
                         "if (metallumTaggedL8Surface || metallumRainyL8Surface)")
                         && sodiumFragment.contains("bool metallumIntrinsicMaterialOptics")
+                        && !sodiumFragment.contains("metallumSkyVisibility > 0.0\n"
+                        + "                && (metallumSurfaceMaterial.kind == METALLUM_SURFACE_METAL_V1")
+                        && !sodiumFragment.contains("(metallumSurfaceBase == 2u || metallumSurfaceBase == 4u)\n"
+                        + "            && metallumSkyVisibility > 0.0")
                         && sodiumFragment.contains("metallumSurfaceBase == 2u")
                         && sodiumFragment.contains("metallumSurfaceBase == 6u")
                         && !sodiumFragment.contains("metallumTranslucentL8Surface")
@@ -1448,13 +1943,23 @@ public final class AdvancedDirectLightingShaderTests {
         require(direct.contains("metallumEvaluateClusteredMaterialSpecularV1")
                         && direct.contains("float dominantScore = 0.0;")
                         && direct.contains("uint dominantLightIndex = 0xffffffffu;")
-                        && countOccurrences(direct, "metallumEvaluateGgxV1(") == 1
-                        && before(direct,
-                        "for (uint candidate = 0u; candidate < countLimit; ++candidate)",
-                        "return material.specularScale * metallumEvaluateGgxV1("),
-                "local GGX is not bounded to one dominant-light evaluation per fragment");
+                        && !direct.contains("metallumEvaluateGgxV1(")
+                        && before(sodiumFragment,
+                        "float metallumBoxEmitterCoverageV1(",
+                        "vec3 metallumEvaluateClusteredMaterialSpecularV1("),
+                "local lights must use the shared block silhouette without a point GGX fallback");
         String materialSpecular = materialSpecularHelper(sodiumFragment);
         require(materialSpecular.contains("dominantLightIndex = lightIndex;")
+                        && materialSpecular.contains("const uint emitterShapeMask = "
+                        + AdvancedLightingBindingAbi.LIGHT_EMITTER_SHAPE_MASK + "u;")
+                        && before(materialSpecular,
+                                "metallumLightBuffer.lights[lightIndex].metadata.w & emitterShapeMask",
+                                "vec4 box = metallumEmitterBoxV1(toLightWorld, shape)")
+                        && materialSpecular.contains("uintBitsToFloat(metallumLighting.reserved2.xyz) - viewPosition")
+                        && materialSpecular.contains("box.xyz = toLightWorld")
+                        && materialSpecular.contains("metallumHighlightV1(box, worldMirror,")
+                        && materialSpecular.contains(": metallumBoxEmitterCoverageV1(")
+                        && materialSpecular.contains("score *= coverage;")
                         && materialSpecular.contains("dominantShadowRef =")
                         && materialSpecular.contains(
                         "metallumVoxelShadowRefBuffer.refs[dominantLightIndex]")
@@ -1464,12 +1969,13 @@ public final class AdvancedDirectLightingShaderTests {
                         "vec3 visibility = metallumVoxelVisibilityV1(")
                         && materialSpecular.contains("dominantRadiance * visibility")
                         && materialSpecular.contains("return vec3(0.0);")
+                        && countOccurrences(materialSpecular, "metallumVoxelVisibilityV1(") == 1
                         && before(materialSpecular,
                         "vec3 visibility = metallumVoxelVisibilityV1(",
-                        "return material.specularScale * metallumEvaluateGgxV1("),
-                "local GGX highlight can bypass verified voxel visibility");
-        require(countOccurrences(sodiumFragment, "metallumEvaluateGgxV1(") == 3,
-                "L8 added an unbounded GGX call site");
+                        "return dominantRadiance * visibility * fresnel"),
+                "only a visible source with a known shape may produce an analytic local reflection");
+        require(countOccurrences(sodiumFragment, "metallumEvaluateGgxV1(") == 2,
+                "GGX must remain bounded to the directional source");
         require(countOccurrences(sodiumFragment, "metallumResolveSurfaceMaterialV1(") == 2
                         && countOccurrences(entityFragment,
                         "metallumResolveSurfaceMaterialV1(") == 1
@@ -1549,6 +2055,21 @@ public final class AdvancedDirectLightingShaderTests {
         );
         require(second.success() && second.source().equals(temporalSource),
                 "L6 temporal patching is not idempotent");
+        String originalDirectCall = "color.rgb += metallumEvaluateClusteredDirectV1(\n"
+                + "            metallumLightingPosition, metallumDirectNormal,\n"
+                + "            metallumPreparedAlbedo);";
+        String sssDirectCall = "float metallumLabPbrSssWeightV1 = 0.5;\n    "
+                + originalDirectCall.replace("metallumPreparedAlbedo);",
+                        "metallumPreparedAlbedo, metallumLabPbrSssWeightV1);");
+        require(sodiumFragment.contains(originalDirectCall), "SSS temporal test direct-call fixture changed");
+        L6TemporalShaderPatcher.Result sssTemporal = L6TemporalShaderPatcher.patch(
+                sources[1].namespace(), sources[1].path(), sources[1].stage(),
+                sodiumFragment.replace(originalDirectCall, sssDirectCall));
+        require(sssTemporal.success()
+                        && sssTemporal.source().contains("metallumLabPbrSssWeightV1,\n")
+                        && temporalSource.contains("metallumPreparedAlbedo,\n        0.0,"),
+                "L6 temporal must forward SSS weight and use zero for ordinary terrain");
+        compilePair("sodium-l6-temporal", sodiumVertex, sssTemporal.source(), SODIUM_SOLID_DEFINES);
         require(!L6TemporalShaderPatcher.patch(
                         sources[3].namespace(), sources[3].path(), sources[3].stage(),
                         advancedSource(sources[3])
@@ -1734,7 +2255,8 @@ public final class AdvancedDirectLightingShaderTests {
                 ).success(),
                 "changed terrain fog anchor did not fail closed");
 
-        String advanced = advancedSource(sodiumFragmentCase);
+        String advanced = advancedSource(sodiumFragmentCase,
+                "1".equals(System.getenv("METALLUM_ADAPTIVE_LOCAL_SHADOWS")));
         AdvancedDirectLightingShaderPatcher.Result idempotent =
                 AdvancedDirectLightingShaderPatcher.patch(
                         sodiumFragmentCase.namespace(),
@@ -1778,6 +2300,31 @@ public final class AdvancedDirectLightingShaderTests {
         }
         require(AdvancedDirectLightingShaderPatcher.preflight(coverage).ready(),
                 "complete actual shader coverage failed source preflight");
+        var nativeCoverage = new LinkedHashMap<>(coverage);
+        nativeCoverage.keySet().removeIf(key -> key.namespace().equals("sodium"));
+        require(!AdvancedLightingPreflightGate.evaluate(nativeCoverage, true, true).active(),
+                "GLSL admission no longer requires Sodium terrain sources");
+        var nativeCandidate = AdvancedLightingPreflightGate.evaluate(nativeCoverage, true, true, true);
+        require(nativeCandidate.active() && nativeCandidate.requiresNativeTerrainPreflight(),
+                "native terrain admission still requires Sodium GLSL sources");
+        AdvancedLightingPreflightGate.beginCandidate(nativeCandidate);
+        require(!AdvancedLightingPreflightGate.commitCandidate().active(),
+                "native terrain admission succeeded without compiled PSOs");
+        AdvancedLightingPreflightGate.beginCandidate(nativeCandidate);
+        require(AdvancedLightingPreflightGate.commitCandidate(true).active(),
+                "native terrain admission rejected a completed PSO preflight");
+        AdvancedLightingPreflightGate.resetForTests();
+
+        for (String path : List.of(AdvancedDirectLightingShaderPatcher.VANILLA_ENTITY_PATH,
+                AdvancedDirectLightingShaderPatcher.VANILLA_END_PORTAL_PATH)) {
+            var requiredFragment = new AdvancedDirectLightingShaderPatcher.ShaderKey(
+                    "minecraft", path, MetallumMaterialShaderPatcher.Stage.FRAGMENT);
+            String source = nativeCoverage.remove(requiredFragment);
+            var missingNative = AdvancedLightingPreflightGate.evaluate(nativeCoverage, true, true, true);
+            require(!missingNative.active() && missingNative.reason().contains(path),
+                    "native terrain admission bypassed the required source " + path);
+            nativeCoverage.put(requiredFragment, source);
+        }
         coverage.remove(new AdvancedDirectLightingShaderPatcher.ShaderKey(
                 "minecraft",
                 AdvancedDirectLightingShaderPatcher.VANILLA_ENTITY_PATH,
@@ -1811,6 +2358,21 @@ public final class AdvancedDirectLightingShaderTests {
                         + ", entity=" + entityClusterDepthMatches
                         + ", endPortal=" + endPortalClusterDepthMatches);
 
+        String sodiumMain = sodiumFragment.substring(sodiumFragment.indexOf("void main("));
+        int wave = sodiumMain.indexOf("metallumWaterNormalV1(metallumLightingPosition, metallumDirectNormal)");
+        int top = sodiumMain.indexOf("if (metallumWaterSurface && abs(metallumWaterFlatY) > 0.90)");
+        int warp = sodiumMain.indexOf("metallumWaterWarpSpriteUvV1(v_TexCoord, atlasOffset", top);
+        int refract = sodiumMain.indexOf("metallumWaterRefractSceneV1(fragColor", warp);
+        require(wave >= 0 && wave < top && top < warp && warp < refract
+                        && sodiumMain.contains("metallumDirectNormal = metallumWaterWaveNormal;")
+                        && sodiumMain.contains("metallumWaterMotionPixels = motionPixels;")
+                        && sodiumMain.contains("metallumWaterUvDx * motionPixels.x + metallumWaterUvDy * motionPixels.y")
+                        && sodiumMain.contains("metallumSafeNormalV1(metallumDerivativeNormal), metallumWaterMotionPixels, metallumSkyVisibility, false);")
+                        && !sodiumMain.substring(top, warp).contains("metallumReflectionSelectedV1()"),
+                "the non-Geometry shader must reuse a single wave normal and warp the atlas with reflections off");
+        require(sodiumFragment.contains("metallumEnvironment.waterStillSpriteUv")
+                        && sodiumFragment.contains("metallumEnvironment.waterFlowSpriteUv"),
+                "the warp must support still and flowing atlas sprites");
         compilePair("sodium-solid", sodiumVertex, sodiumFragment, SODIUM_SOLID_DEFINES);
         compilePair("sodium-cutout", sodiumVertex, sodiumFragment, SODIUM_CUTOUT_DEFINES);
         compilePair("minecraft-entity", entityVertex, entityFragment, ShaderDefines.EMPTY);
@@ -1841,7 +2403,50 @@ public final class AdvancedDirectLightingShaderTests {
         actual.put("minecraft-end-portal-vsh", digest(endPortalVertex));
         actual.put("minecraft-end-portal-fsh", digest(endPortalFragment));
         require(actual.equals(EXPECTED_SOURCE_GOLDENS),
-                "Minecraft 26.2 / Sodium 0.9.1 Advanced source golden changed: " + actual);
+                "Minecraft 26.2 / Sodium 0.9.1 Advanced source golden changed: actual=" + actual
+                        + " expected=" + EXPECTED_SOURCE_GOLDENS);
+    }
+
+    private static void testHalfDiffuseFragmentSpecialization() throws IOException {
+        ShaderCase fragment = actualTargetSources()[1];
+        String ordinary = advancedSource(fragment, true);
+        require(ordinary.contains("uint lightMasks[];") && !ordinary.contains("HALF_DIFFUSE")
+                        && !ordinary.contains("halfDiffuseFrame"),
+                "ordinary Advanced Sodium fragments must retain the original source and proxy ABI");
+
+        var halfDiffuse = AdvancedDirectLightingShaderPatcher.patch(
+                fragment.namespace(), fragment.path(), fragment.stage(), LightingModel.ADVANCED,
+                materialSource(fragment), TerrainEnvironmentSpecialization.FULL, false, true, false, true);
+        require(halfDiffuse.success()
+                        && halfDiffuse.source().contains("uint halfDiffuseFrame[64];")
+                        && halfDiffuse.source().contains("metallumHalfClusterContainsV1"),
+                "dedicated capture and consumer fragments must carry the half diffuse ABI");
+
+        for (String pass : List.of("CAPTURE", "CONSUMER")) {
+            var defines = ShaderDefines.builder();
+            for (String flag : SODIUM_SOLID_DEFINES.flags()) {
+                defines.define(flag);
+            }
+            for (var value : SODIUM_SOLID_DEFINES.values().entrySet()) {
+                defines.define(value.getKey(), value.getValue());
+            }
+            defines.define("METALLUM_HALF_DIFFUSE_PASS_V1", 1)
+                    .define("METALLUM_HALF_DIFFUSE_" + pass + "_V1")
+                    .define("METALLUM_NON_WATER_TERRAIN_V1", 1);
+            try (GlslCompiler compiler = new GlslCompiler();
+                 IntermediaryShaderModule module = compiler.createIntermediary(
+                         "half-diffuse-" + pass + ".fsh",
+                         withDefines(halfDiffuse.source(), defines.build()), ShaderType.FRAGMENT)) {
+                require(module.spirv() != null, "half diffuse " + pass + " did not compile");
+                String msl = toDecorationBoundMsl(module);
+                require(msl.contains("[[buffer(" + AdvancedLightingBindingAbi.WORLD_LIGHTS_SLOT + ")]]")
+                                && !msl.contains("metallumWaterNormalV1")
+                                && !msl.contains("metallumTraceScreenSpaceReflectionV1"),
+                        "non-water half diffuse " + pass + " lost worldLights or retained water code");
+            } catch (ShaderCompileException failure) {
+                throw new AssertionError("half diffuse " + pass + " did not compile", failure);
+            }
+        }
     }
 
     private static void testDedicatedSunShadowVariants() throws IOException {
@@ -1898,6 +2503,43 @@ public final class AdvancedDirectLightingShaderTests {
                 "end portal receiver unexpectedly entered the L4 caster contract");
     }
 
+    private static void testZeroSkyCelestialTransform() throws IOException {
+        ShaderCase shader = actualTargetSources()[1];
+        var full = AdvancedDirectLightingShaderPatcher.patch(
+                shader.namespace(), shader.path(), shader.stage(), LightingModel.ADVANCED,
+                materialSource(shader), TerrainEnvironmentSpecialization.FULL);
+        require(full.success(), "full terrain patch failed");
+        String specialized = ZeroSkyCelestialSpecialization.apply(full.source());
+        require(specialized != null, "zero sky helper anchors changed");
+        require(specialized.contains("metallumTraceScreenSpaceReflectionV1(")
+                        && specialized.contains("metallumWaterSquareCelestialMaskV1(")
+                        && specialized.contains("metallumEnvironmentLookupV1("),
+                "zero sky specialization lost reflection/environment helpers");
+        require(!specialized.contains("if (directionalWeight > 0.0)"),
+                "unreachable directional receiver branch survived");
+        require(!specialized.contains("if (directionalWeight > 0.0 && sunVisibility > 0.0)"),
+                "unreachable cloud branch survived");
+        require(specialized.contains("in float metallumSkyVisibility;"),
+                "terrain stage varying ABI changed");
+        String thin = full.source().replace("float directionalWeight = skyOcclusion * nDotL;",
+                "float directionalWeight = skyOcclusion * max(metallumFrontCelestial, metallumThinSssWeight * metallumBackCelestial);");
+        require(ZeroSkyCelestialSpecialization.apply(thin) != null,
+                "Thin SSS directional split was not specialized");
+        var geometry = AdvancedDirectLightingShaderPatcher.patch(
+                shader.namespace(), shader.path(), shader.stage(), LightingModel.ADVANCED,
+                materialSource(shader), TerrainEnvironmentSpecialization.FULL, true);
+        require(geometry.success(), "Geometry terrain patch failed");
+        String geometryZero = ZeroSkyCelestialSpecialization.apply(geometry.source());
+        require(geometryZero != null, "Geometry zero sky anchors changed");
+        require(geometryZero.contains("metallumEvaluateMaterialEnvironmentWithCoarseReflectionV1(")
+                        && geometryZero.contains("metallumCoarseReflectionWeightV1("),
+                "zero sky specialization lost Geometry reflection");
+        require(ZeroSkyCelestialSpecialization.apply("bad anchor") == null,
+                "missing zero sky anchors accepted");
+        require(ZeroSkyCelestialSpecialization.apply(full.source() + full.source()) == null,
+                "duplicate zero sky anchors accepted");
+    }
+
     private static void testAmbientOnlyTerrainSpecialization() throws IOException {
         // A. Semantic specialization mapping
         require(TerrainEnvironmentSpecialization.from(com.metallum.client.lighting.EnvironmentDescriptor.Profile.AMBIENT_ONLY)
@@ -1936,7 +2578,9 @@ public final class AdvancedDirectLightingShaderTests {
                 && !ambientFragment.contains("metallumCloudTransmittanceV1(")
                 && !ambientFragment.contains("metallumUnderwaterCausticGainV1(")
                 && !ambientFragment.contains("metallumWaterSquareCelestialMaskV1(")
-                && !ambientFragment.contains("metallumWaterSquareSunMaskV1("),
+                && !ambientFragment.contains("metallumWaterSquareSunMaskV1(")
+                && !ambientFragment.contains("metallumWaterRayCloudTransmittanceV1(")
+                && !ambientFragment.contains("metallumEvaluateWaterCelestialReflectionV1("),
                 "ambient-only shader retained celestial evaluation functions");
 
         // 3. Presence of clustered lighting, L6 voxel shadow, and material evaluation
@@ -2050,8 +2694,8 @@ public final class AdvancedDirectLightingShaderTests {
             require(countOccurrences(
                             production.source(),
                             "metallumEvaluateClusteredDirectV1("
-                    ) == 2,
-                    "production shader does not retain its clustered-direct definition and call");
+                    ) == 4,
+                    "production shader does not retain both clustered-direct overloads and calls");
 
             System.setProperty(property, "NO_L3_RECEIVER");
             AdvancedDirectLightingShaderPatcher.Result diagnostic =
@@ -2069,8 +2713,8 @@ public final class AdvancedDirectLightingShaderTests {
                             && countOccurrences(
                             diagnostic.source(),
                             "metallumEvaluateClusteredDirectV1("
-                    ) == 1,
-                    "NO_L3_RECEIVER did not physically remove the terrain clustered-direct call");
+                    ) == 4 && diagnostic.source().contains("if (metallumLighting.gridAndLightCount.z == 0xffffffffu)"),
+                    "NO_L3_RECEIVER must skip runtime lighting while retaining the resource ABI");
             require(!diagnostic.source().equals(production.source()),
                     "NO_L3_RECEIVER produced the production shader byte-for-byte");
             require(AdvancedDirectLightingShaderPatcher.patch(
@@ -2095,6 +2739,11 @@ public final class AdvancedDirectLightingShaderTests {
                          ShaderType.FRAGMENT)) {
                 require(vertexModule.spirv() != null && fragmentModule.spirv() != null,
                         "NO_L3_RECEIVER shader produced invalid SPIR-V");
+                String fragmentMsl = toDecorationBoundMsl(fragmentModule);
+                for (int slot : AdvancedLightingBindingAbi.fragmentSlots()) {
+                    require(fragmentMsl.contains("[[buffer(" + slot + ")]]"),
+                            "NO_L3_RECEIVER lost Advanced fragment binding " + slot);
+                }
             } catch (ShaderCompileException exception) {
                 throw new AssertionError("NO_L3_RECEIVER shader compilation failed", exception);
             }
@@ -2167,7 +2816,7 @@ public final class AdvancedDirectLightingShaderTests {
                             && countOccurrences(
                             diagnostic.source(),
                             "metallumEvaluateClusteredDirectV1("
-                    ) == 2,
+                    ) == 4,
                     "NO_L6_RECEIVER did not remove both L6 contracts while preserving L3");
             require(!diagnostic.source().equals(production.source()),
                     "NO_L6_RECEIVER produced the production shader byte-for-byte");
@@ -2635,6 +3284,34 @@ public final class AdvancedDirectLightingShaderTests {
         AdvancedLightingRuntime.reset();
     }
 
+    private static void testOptionalWarmupRejectsOnlyItsSpeculativePipeline() {
+        SceneLinearPreflightGate.beginCandidate(
+                new SceneLinearPreflightGate.Evaluation(true, "test"));
+        MetallumMaterialPreflightGate.beginCandidate(
+                new MetallumMaterialPreflightGate.Evaluation(true, "test"));
+        AdvancedLightingPreflightGate.beginCandidate(new AdvancedLightingPreflightGate.Evaluation(true, "test"));
+        try (var warmup = OptionalShaderWarmup.begin()) {
+            SceneLinearPreflightGate.rejectSceneVariant("synthetic optional scene failure");
+            MetallumMaterialPreflightGate.rejectMaterialVariant("synthetic optional material failure");
+            AdvancedLightingPreflightGate.rejectAdvancedVariant("synthetic optional Advanced failure");
+            require("synthetic optional scene failure".equals(warmup.rejection()),
+                    "speculative compiles must retain their first rejection");
+            require(SceneLinearPreflightGate.shouldCompileSceneVariants()
+                            && MetallumMaterialPreflightGate.shouldCompileMaterialVariants()
+                            && AdvancedLightingPreflightGate.shouldCompileAdvancedVariants(),
+                    "speculative failure rejected the live shader candidates");
+        }
+        SceneLinearPreflightGate.rejectSceneVariant("synthetic scene failure after warm-up");
+        MetallumMaterialPreflightGate.rejectMaterialVariant("synthetic material failure after warm-up");
+        AdvancedLightingPreflightGate.rejectAdvancedVariant("synthetic Advanced failure after warm-up");
+        require(!SceneLinearPreflightGate.commitCandidate().active()
+                        && !MetallumMaterialPreflightGate.commitCandidate().active()
+                        && !AdvancedLightingPreflightGate.commitCandidate().active(),
+                "ordinary variant failure stopped rejecting the live shader candidates");
+        AdvancedLightingPreflightGate.resetForTests();
+        AdvancedLightingRuntime.reset();
+    }
+
     private static void compilePair(
             final String name,
             final String vertex,
@@ -2682,6 +3359,12 @@ public final class AdvancedDirectLightingShaderTests {
                         (long) AdvancedLightingBindingAbi.L6_TEMPORAL_PARAMS_BYTES
                 );
             }
+            if (name.startsWith("sodium-")) {
+                expectedStorage.put(
+                        AdvancedLightingBindingAbi.WORLD_LIGHTS_SLOT,
+                        (long) AdvancedLightingLayout.GPU_LIGHT_WORLD_STRIDE
+                );
+            }
             require(storage.bytes().equals(expectedStorage),
                     name + " compiled storage-buffer ABI changed: " + storage.bytes());
             require(storage.paramsOffsets().equals(List.of(
@@ -2701,6 +3384,7 @@ public final class AdvancedDirectLightingShaderTests {
             require(!fragmentMsl.contains("spvBufferSizeConstants"),
                     name + " unexpectedly requires an unbound SPIRV-Cross size buffer");
             if (name.startsWith("sodium-")) {
+                com.metallum.client.lighting.reflection.geometry.GeometryWaterRefractionShader.validateMsl(fragmentMsl);
                 require(fragmentMsl.contains("[[texture(9)]]")
                                 && fragmentMsl.contains("[[sampler(9)]]")
                                 && fragmentMsl.contains("[[texture(11)]]")
@@ -3027,6 +3711,13 @@ public final class AdvancedDirectLightingShaderTests {
     }
 
     private static String advancedSource(final ShaderCase shader) throws IOException {
+        return advancedSource(shader, false);
+    }
+
+    private static String advancedSource(
+            final ShaderCase shader,
+            final boolean adaptiveLocalShadows
+    ) throws IOException {
         AdvancedDirectLightingShaderPatcher.Result advanced =
                 AdvancedDirectLightingShaderPatcher.patch(
                         shader.namespace(),
@@ -3034,7 +3725,9 @@ public final class AdvancedDirectLightingShaderTests {
                         shader.stage(),
                         LightingModel.ADVANCED,
                         materialSource(shader),
-                        TerrainEnvironmentSpecialization.FULL
+                        TerrainEnvironmentSpecialization.FULL,
+                        false,
+                        adaptiveLocalShadows
                 );
         require(advanced.success(), shader.key() + " Advanced patch failed: " + advanced.failureReason());
         return advanced.source();
@@ -3111,6 +3804,13 @@ public final class AdvancedDirectLightingShaderTests {
         int start = source.indexOf("vec3 metallumEvaluateEnvironmentV1(");
         int end = source.indexOf("uint metallumClusterIndexV1(", start);
         require(start >= 0 && end > start, "L4 environment helper block is missing");
+        return source.substring(start, end).strip();
+    }
+
+    private static String sharedDiffuseEnvironmentHelper(final String source) {
+        int start = source.indexOf("vec3 metallumEvaluateEnvironmentV1(");
+        int end = source.indexOf("float metallumSsrViewDepthV1(", start);
+        require(start >= 0 && end > start, "shared diffuse lighting helper is missing");
         return source.substring(start, end).strip();
     }
 
@@ -3223,7 +3923,8 @@ public final class AdvancedDirectLightingShaderTests {
         return shadowWeights(edge, direction);
     }
 
-    private static Map<Integer, Double> shadowWeights(
+    /** The production four-tap footprint, including remapping and seam weights, for CPU page tests. */
+    public static Map<Integer, Double> shadowWeights(
             final int edge,
             final double[] direction
     ) {

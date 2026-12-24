@@ -1,6 +1,6 @@
 package com.metallum.client.lighting.water;
 
-import com.metallum.client.hdr.SodiumHdrSemantic;
+import com.metallum.client.compat.sodium.SodiumHdrSemantic;
 import com.metallum.client.lighting.EnvironmentDescriptor;
 import com.metallum.client.lighting.cloud.CloudShadowMode;
 import com.metallum.client.lighting.cloud.CloudShadowPolicy;

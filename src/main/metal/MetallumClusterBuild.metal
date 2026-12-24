@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include "MetallumClusterLightingAbi.h"
 
 using namespace metal;
 
@@ -10,33 +11,11 @@ constant uint METALLUM_LEGACY_CLUSTER_MASK_WORDS_V1 = 8u;
 constant uint METALLUM_PREFIX_BLOCK_SIZE_V1 = 256u;
 constant uint METALLUM_OCCUPANCY_BIN_COUNT_V1 = 32u;
 constant uint METALLUM_LIGHT_ADMISSION_ACCEPTED_V1 = 1u;
-
-struct MetallumGpuLightV1 {
-    float4 positionRadius;
-    float4 linearColorIntensity;
-    uint4 metadata;
-};
-
-struct MetallumClusterHeaderV1 {
-    uint offset;
-    uint count;
-};
+constant uint METALLUM_UPLOADED_STATIC_SHADOW_SOURCE_V1 = 1u << 2u;
+constant uint METALLUM_PREPARED_STATIC_SHADOW_SOURCE_V1 = 1u << 1u;
 
 struct MetallumClusterScratchV1 {
     atomic_uint membership[METALLUM_CLUSTER_MEMBERSHIP_WORDS_V1];
-};
-
-struct MetallumLightingParamsV1 {
-    float4x4 viewRotation;
-    float4x4 projection;
-    uint4 gridAndLightCount;
-    uint4 extentAndClusterCap;
-    float4 depth;
-    uint4 frameIdAndGeneration;
-    uint4 capacitiesAndFlags;
-    uint4 reserved0;
-    uint4 reserved1;
-    uint4 reserved2;
 };
 
 struct MetallumClusterStatisticsV1 {
@@ -81,21 +60,10 @@ enum MetallumClusterCounterV1 : uint {
     MetallumCounterMaximumOccupancy = 15
 };
 
-static_assert(sizeof(MetallumGpuLightV1) == 48, "GpuLight ABI must stay 48 bytes");
-static_assert(sizeof(MetallumClusterHeaderV1) == 8, "Cluster header ABI must stay 8 bytes");
 static_assert(sizeof(MetallumClusterScratchV1) == 512, "Cluster scratch ABI must stay 512 bytes");
 static_assert(sizeof(MetallumClusterBlockStatisticsV1) == 160,
     "Block statistics scratch ABI must stay 160 bytes");
-static_assert(sizeof(MetallumLightingParamsV1) == 256, "Lighting params ABI must stay 256 bytes");
 static_assert(sizeof(MetallumClusterStatisticsV1) == 256, "Lighting statistics ABI must stay 256 bytes");
-static_assert(__builtin_offsetof(MetallumLightingParamsV1, viewRotation) == 0, "view offset ABI");
-static_assert(__builtin_offsetof(MetallumLightingParamsV1, projection) == 64, "projection offset ABI");
-static_assert(__builtin_offsetof(MetallumLightingParamsV1, gridAndLightCount) == 128, "grid offset ABI");
-static_assert(__builtin_offsetof(MetallumLightingParamsV1, extentAndClusterCap) == 144, "extent offset ABI");
-static_assert(__builtin_offsetof(MetallumLightingParamsV1, depth) == 160, "depth offset ABI");
-static_assert(__builtin_offsetof(MetallumLightingParamsV1, frameIdAndGeneration) == 176, "frame offset ABI");
-static_assert(__builtin_offsetof(MetallumLightingParamsV1, capacitiesAndFlags) == 192, "capacity offset ABI");
-static_assert(__builtin_offsetof(MetallumLightingParamsV1, reserved0) == 208, "reserved0 offset ABI");
 
 inline uint metallum_depth_slice(float depth, constant MetallumLightingParamsV1& params) {
     const float nearPlane = params.depth.x;
@@ -276,21 +244,28 @@ inline bool metallum_sphere_strictly_outside_plane_corner_depth(
     return closestDistanceSquared > retainedTangentRadiusSquared;
 }
 
-inline bool metallum_sphere_outside_cluster_side_planes(
+struct MetallumClusterColumnPlanesV1 {
+    float4 planes[4];
+    bool valid;
+    bool outsideXY;
+};
+
+inline MetallumClusterColumnPlanesV1 metallum_evaluate_cluster_column_planes(
     const float3 center,
     const float radius,
     const uint clusterX,
     const uint clusterY,
-    const uint clusterZ,
-    threadgroup const float* depthBoundaries,
-    constant MetallumLightingParamsV1& params
+    const float extentX,
+    const float extentY,
+    const float tileSize,
+    const float4 rowX,
+    const float4 rowY,
+    const float4 rowW
 ) {
-    const float extentX = float(params.extentAndClusterCap.x);
-    const float extentY = float(params.extentAndClusterCap.y);
-    const float tileSize = float(params.capacitiesAndFlags.w);
+    MetallumClusterColumnPlanesV1 result = {};
     if (!(extentX > 0.0f) || !(extentY > 0.0f) || !(tileSize > 0.0f)
         || !isfinite(extentX) || !isfinite(extentY) || !isfinite(tileSize)) {
-        return false;
+        return result;
     }
     const float lowerPixelX = float(clusterX) * tileSize;
     const float lowerPixelY = float(clusterY) * tileSize;
@@ -299,7 +274,7 @@ inline bool metallum_sphere_outside_cluster_side_planes(
     if (!isfinite(lowerPixelX) || !isfinite(lowerPixelY)
         || !isfinite(upperPixelX) || !isfinite(upperPixelY)
         || !(upperPixelX > lowerPixelX) || !(upperPixelY > lowerPixelY)) {
-        return false;
+        return result;
     }
     const float2 lowerNdc = float2(
         lowerPixelX * 2.0f / extentX - 1.0f,
@@ -310,25 +285,22 @@ inline bool metallum_sphere_outside_cluster_side_planes(
         upperPixelY * 2.0f / extentY - 1.0f
     );
     if (!all(isfinite(lowerNdc)) || !all(isfinite(upperNdc))) {
-        return false;
+        return result;
     }
-    const float4 rowX = metallum_matrix_row(params.projection, 0u);
-    const float4 rowY = metallum_matrix_row(params.projection, 1u);
-    const float4 rowW = metallum_matrix_row(params.projection, 3u);
-    const float4 planes[4] = {
-        rowX - lowerNdc.x * rowW,
-        upperNdc.x * rowW - rowX,
-        rowY - lowerNdc.y * rowW,
-        upperNdc.y * rowW - rowY
-    };
+    result.planes[0] = rowX - lowerNdc.x * rowW;
+    result.planes[1] = upperNdc.x * rowW - rowX;
+    result.planes[2] = rowY - lowerNdc.y * rowW;
+    result.planes[3] = upperNdc.y * rowW - rowY;
     for (uint index = 0u; index < 4u; ++index) {
-        if (!all(isfinite(planes[index]))) {
-            return false;
+        if (!all(isfinite(result.planes[index]))) {
+            return result;
         }
     }
+    result.valid = true;
     for (uint index = 0u; index < 4u; ++index) {
-        if (metallum_sphere_strictly_outside_plane(center, radius, planes[index])) {
-            return true;
+        if (metallum_sphere_strictly_outside_plane(center, radius, result.planes[index])) {
+            result.outsideXY = true;
+            return result;
         }
     }
     const uint2 cornerPlanePairs[4] = {
@@ -339,19 +311,29 @@ inline bool metallum_sphere_outside_cluster_side_planes(
         if (metallum_sphere_strictly_outside_plane_wedge(
                 center,
                 radius,
-                planes[pair.x],
-                planes[pair.y]
+                result.planes[pair.x],
+                result.planes[pair.y]
             )) {
-            return true;
+            result.outsideXY = true;
+            return result;
         }
     }
+    return result;
+}
 
+inline bool metallum_sphere_outside_cluster_depth_planes(
+    const float3 center,
+    const float radius,
+    thread const float4 planes[4],
+    const uint clusterZ,
+    threadgroup const float* depthBoundaries,
+    const uint depthSliceCount
+) {
     // Fragment cluster selection clamps the first and final logarithmic slices, so
     // slice 0 has no lower depth half-space and the final slice has no upper one.
     // Retaining those unbounded endpoints is essential: treating them as ordinary
     // near/far planes could cull a valid clamp-region fragment. Interior Z bounds are
     // otherwise exact in this same pre-projection view space.
-    const uint depthSliceCount = params.gridAndLightCount.z;
     if (depthBoundaries == nullptr || depthSliceCount != 6u || clusterZ >= depthSliceCount
         || !all(isfinite(center))) {
         return false;
@@ -396,6 +378,9 @@ inline bool metallum_sphere_outside_cluster_side_planes(
     // A source may overlap every single plane and every pair-wise wedge while still
     // missing the three-plane corner/depth vertex. This final exact active-set check
     // removes only that remaining false-positive membership.
+    const uint2 cornerPlanePairs[4] = {
+        uint2(0u, 2u), uint2(0u, 3u), uint2(1u, 2u), uint2(1u, 3u)
+    };
     for (uint index = 0u; index < 4u; ++index) {
         const uint2 pair = cornerPlanePairs[index];
         if (metallum_sphere_strictly_outside_plane_corner_depth(
@@ -555,13 +540,18 @@ inline void metallum_store_cluster_bounds(
     const MetallumClusterBoundsV1 bounds,
     uint admission
 ) {
-    // After upload validation, metadata is private clustered-lighting scratch. Direct-light
-    // shaders consume only position/radius/color/intensity and never these source fields.
+    // Cluster bounds replace the upload metadata. Retain the source kind,
+    // shadow ownership and emitter shape alongside the admission bit.
+    const uint staticShadowSource = (light.metadata.z & METALLUM_UPLOADED_STATIC_SHADOW_SOURCE_V1) != 0u
+        ? METALLUM_PREPARED_STATIC_SHADOW_SOURCE_V1 : 0u;
+    const uint blockSource = (light.metadata.z & METALLUM_UPLOADED_BLOCK_SOURCE_V1) != 0u
+        ? METALLUM_PREPARED_BLOCK_SOURCE_V1 : 0u;
+    const uint shape = light.metadata.z & METALLUM_EMITTER_SHAPE_V1;
     light.metadata = uint4(
         metallum_pack_cluster_range(bounds.lower.x, bounds.upper.x),
         metallum_pack_cluster_range(bounds.lower.y, bounds.upper.y),
         metallum_pack_cluster_range(bounds.lower.z, bounds.upper.z),
-        admission
+        admission | staticShadowSource | blockSource | shape
     );
 }
 
@@ -574,7 +564,7 @@ inline MetallumClusterBoundsV1 metallum_load_cluster_bounds_from_metadata(
     MetallumClusterBoundsV1 bounds;
     bounds.lower = uint3(x.x, y.x, z.x);
     bounds.upper = uint3(x.y, y.y, z.y);
-    bounds.valid = metadata.w == METALLUM_LIGHT_ADMISSION_ACCEPTED_V1;
+    bounds.valid = (metadata.w & METALLUM_LIGHT_ADMISSION_ACCEPTED_V1) != 0u;
     return bounds;
 }
 
@@ -593,6 +583,7 @@ kernel void metallum_cluster_prepare_v1(
     device MetallumLightingParamsV1& destination [[buffer(1)]],
     device MetallumClusterStatisticsV1& statistics [[buffer(2)]],
     device MetallumGpuLightV1* lights [[buffer(3)]],
+    device float4* worldLights [[buffer(4)]],
     uint index [[thread_position_in_grid]]
 ) {
     const uint lightCount = source.gridAndLightCount.w;
@@ -677,6 +668,9 @@ kernel void metallum_cluster_prepare_v1(
         return;
     }
     MetallumGpuLightV1 light = lights[index];
+    // Preserve camera-relative world position + radius for terrain fragments so
+    // direct/specular/voxel-shadow evaluation avoids per-light mat3(worldFromView) mul.
+    worldLights[index] = light.positionRadius;
     light.positionRadius.xyz = (source.viewRotation
         * float4(light.positionRadius.xyz, 0.0f)).xyz;
     // Color and scalar intensity are immutable for the frame. Fold their clamps and
@@ -735,34 +729,56 @@ kernel void metallum_cluster_count_v1(
     const uint membershipBit = 1u << (lightIndex & 31u);
     const uint width = bounds.upper.x - bounds.lower.x;
     const uint height = bounds.upper.y - bounds.lower.y;
-    const uint depth = bounds.upper.z - bounds.lower.z;
-    const uint covered = width * height * depth;
+    const uint coveredColumns = width * height;
     const uint stride = max(threadsPerThreadgroup.x, 1u);
-    for (uint linear = lane; linear < covered; linear += stride) {
-        const uint x = bounds.lower.x + linear % width;
-        const uint yz = linear / width;
-        const uint y = bounds.lower.y + yz % height;
-        const uint z = bounds.lower.z + yz / height;
-        // Coarse bounds remain the authoritative candidate range. Side/corner and
-        // side×depth edge planes only reject a sphere wholly outside this cluster;
-        // stable candidate order and all caps are unchanged for members that remain.
-        if (metallum_sphere_outside_cluster_side_planes(
-                lights[lightIndex].positionRadius.xyz,
-                lights[lightIndex].positionRadius.w,
-                x,
-                y,
-                z,
-                depthBoundaries,
-                params
-            )) {
+    const float4 positionRadius = lights[lightIndex].positionRadius;
+    const float3 center = positionRadius.xyz;
+    const float radius = positionRadius.w;
+    const float extentX = float(params.extentAndClusterCap.x);
+    const float extentY = float(params.extentAndClusterCap.y);
+    const float tileSize = float(params.capacitiesAndFlags.w);
+    const float4 rowX = metallum_matrix_row(params.projection, 0u);
+    const float4 rowY = metallum_matrix_row(params.projection, 1u);
+    const float4 rowW = metallum_matrix_row(params.projection, 3u);
+    const uint depthSliceCount = params.gridAndLightCount.z;
+    for (uint columnLinear = lane; columnLinear < coveredColumns; columnLinear += stride) {
+        const uint x = bounds.lower.x + columnLinear % width;
+        const uint y = bounds.lower.y + columnLinear / width;
+        // Hoist XY frustum column planes and corner-wedge checks across all Z slices.
+        // An XY column outside the sphere skips every depth slice immediately.
+        const MetallumClusterColumnPlanesV1 column = metallum_evaluate_cluster_column_planes(
+            center,
+            radius,
+            x,
+            y,
+            extentX,
+            extentY,
+            tileSize,
+            rowX,
+            rowY,
+            rowW
+        );
+        if (column.outsideXY) {
             continue;
         }
-        const uint cluster = metallum_cluster_index(x, y, z, params);
-        atomic_fetch_or_explicit(
-            &scratch[cluster].membership[membershipWord],
-            membershipBit,
-            memory_order_relaxed
-        );
+        for (uint z = bounds.lower.z; z < bounds.upper.z; ++z) {
+            if (column.valid && metallum_sphere_outside_cluster_depth_planes(
+                    center,
+                    radius,
+                    column.planes,
+                    z,
+                    depthBoundaries,
+                    depthSliceCount
+                )) {
+                continue;
+            }
+            const uint cluster = metallum_cluster_index(x, y, z, params);
+            atomic_fetch_or_explicit(
+                &scratch[cluster].membership[membershipWord],
+                membershipBit,
+                memory_order_relaxed
+            );
+        }
     }
 }
 
@@ -778,6 +794,7 @@ kernel void metallum_cluster_masks_v1(
     const uint lane = threadPosition.x;
     const uint clusterCount = params.capacitiesAndFlags.x;
     const uint blockStart = blockIndex * METALLUM_PREFIX_BLOCK_SIZE_V1;
+    if (blockStart >= clusterCount) return;
     const uint blockLength = min(
         METALLUM_PREFIX_BLOCK_SIZE_V1,
         clusterCount - blockStart

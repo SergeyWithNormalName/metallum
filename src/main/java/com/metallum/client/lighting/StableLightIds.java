@@ -7,6 +7,7 @@ public final class StableLightIds {
     private static final long BLOCK_DOMAIN = 0x4d4554414c424c4bL;
     private static final long ENTITY_DOMAIN = 0x4d4554414c454e54L;
     private static final long DENSE_BLOCK_DOMAIN = 0x4d4554414c444e53L;
+    private static final long DISTANT_WIDE_BLOCK_DOMAIN = 0x4d4554414c445742L;
 
     private StableLightIds() {
     }
@@ -66,6 +67,10 @@ public final class StableLightIds {
         return nonZero(mix64(
                 DENSE_BLOCK_DOMAIN ^ hashString(dimensionId) ^ cell ^ signature
         ));
+    }
+
+    static long distantWideBlock(final long anchorId) {
+        return nonZero(mix64(DISTANT_WIDE_BLOCK_DOMAIN ^ anchorId));
     }
 
     private static long hashString(final String value) {

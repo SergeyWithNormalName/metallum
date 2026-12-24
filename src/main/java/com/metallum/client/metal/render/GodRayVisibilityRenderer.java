@@ -125,14 +125,20 @@ public final class GodRayVisibilityRenderer implements AutoCloseable {
             if (format == MTLPixelFormat.RGBA16Float && !MetalNativeBridge.isNullHandle(this.visualizeAdditivePipelineFp16)) {
                 return this.visualizeAdditivePipelineFp16;
             }
-            if (format != MTLPixelFormat.RGBA16Float && !MetalNativeBridge.isNullHandle(this.visualizeAdditivePipelineRgba8)) {
+            if (format == MTLPixelFormat.BGRA8Unorm && !MetalNativeBridge.isNullHandle(this.visualizeAdditivePipelineBgra8)) {
+                return this.visualizeAdditivePipelineBgra8;
+            }
+            if (format == MTLPixelFormat.RGBA8Unorm && !MetalNativeBridge.isNullHandle(this.visualizeAdditivePipelineRgba8)) {
                 return this.visualizeAdditivePipelineRgba8;
             }
         } else {
             if (format == MTLPixelFormat.RGBA16Float && !MetalNativeBridge.isNullHandle(this.visualizePipelineFp16)) {
                 return this.visualizePipelineFp16;
             }
-            if (format != MTLPixelFormat.RGBA16Float && !MetalNativeBridge.isNullHandle(this.visualizePipelineRgba8)) {
+            if (format == MTLPixelFormat.BGRA8Unorm && !MetalNativeBridge.isNullHandle(this.visualizePipelineBgra8)) {
+                return this.visualizePipelineBgra8;
+            }
+            if (format == MTLPixelFormat.RGBA8Unorm && !MetalNativeBridge.isNullHandle(this.visualizePipelineRgba8)) {
                 return this.visualizePipelineRgba8;
             }
         }
@@ -444,6 +450,18 @@ public final class GodRayVisibilityRenderer implements AutoCloseable {
         if (!MetalNativeBridge.isNullHandle(this.visualizePipelineBgra8)) {
             MetalNativeBridge.metallum_release_object(this.visualizePipelineBgra8);
             this.visualizePipelineBgra8 = MemorySegment.NULL;
+        }
+        if (!MetalNativeBridge.isNullHandle(this.visualizeAdditivePipelineFp16)) {
+            this.device.queueResourceRelease(this.visualizeAdditivePipelineFp16);
+            this.visualizeAdditivePipelineFp16 = MemorySegment.NULL;
+        }
+        if (!MetalNativeBridge.isNullHandle(this.visualizeAdditivePipelineRgba8)) {
+            this.device.queueResourceRelease(this.visualizeAdditivePipelineRgba8);
+            this.visualizeAdditivePipelineRgba8 = MemorySegment.NULL;
+        }
+        if (!MetalNativeBridge.isNullHandle(this.visualizeAdditivePipelineBgra8)) {
+            this.device.queueResourceRelease(this.visualizeAdditivePipelineBgra8);
+            this.visualizeAdditivePipelineBgra8 = MemorySegment.NULL;
         }
     }
 }

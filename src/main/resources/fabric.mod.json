@@ -2,30 +2,47 @@
   "schemaVersion": 1,
   "id": "metallum",
   "version": "${version}",
-  "name": "Metallum",
-  "description": "Experimental Metal rendering backend for Minecraft on macOS with native EDR HDR output",
+  "name": "MacLuma",
+  "description": "Native Metal renderer for Minecraft on Apple Silicon, with HDR, advanced lighting, reflections and MetalFX scaling",
   "authors": [
     "kokodio"
   ],
+  "contributors": [
+    "SergeyWithNormalName"
+  ],
   "contact": {
-    "homepage": "https://github.com/kokodio/metallum",
-    "sources": "https://github.com/kokodio/metallum"
+    "homepage": "https://github.com/SergeyWithNormalName/metallum",
+    "issues": "https://github.com/SergeyWithNormalName/metallum/issues",
+    "sources": "https://github.com/SergeyWithNormalName/metallum"
   },
   "license": "MIT",
   "accessWidener": "metallum.accesswidener",
   "icon": "assets/metallum/icon.png",
   "environment": "client",
   "entrypoints": {
+    "modmenu": [
+      "com.metallum.client.compat.modmenu.MetallumModMenu"
+    ],
+    "metallum:settings_integration": [
+      "com.metallum.client.compat.sodium.settings.MetallumSodiumConfig"
+    ],
+    "metallum:reflection_vertex_capture": [
+      "com.metallum.client.compat.sodium.SodiumReflectionVertexCapture"
+    ],
+    "metallum:terrain_backend": [
+      "com.metallum.client.compat.sodium.SodiumLoadingPreflight"
+    ],
     "sodium:config_api_user": [
-      "com.metallum.client.gui.MetallumSodiumConfig"
+      "com.metallum.client.compat.sodium.settings.MetallumSodiumConfig"
     ]
   },
   "mixins": [
-    "metallum.mixins.json"
+    "metallum.mixins.json",
+    "metallum.sodium.mixins.json"
   ],
   "depends": {
     "fabricloader": ">=0.19.2",
-    "minecraft": "~26.2-",
+    "minecraft": "=${minecraft_version}",
     "java": ">=25",
     "sodium": "=0.9.1+mc26.2"
   }

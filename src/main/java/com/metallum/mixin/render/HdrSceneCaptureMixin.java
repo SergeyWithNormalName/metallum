@@ -1,6 +1,9 @@
 package com.metallum.mixin.render;
 
+import com.metallum.client.gui.style.LiveWorldPreviewCapturer;
 import com.metallum.client.metal.render.MetalHdrFrame;
+import com.metallum.client.metal.render.GodRayCelestialPrototypeConfig;
+import com.metallum.client.metal.render.GodRayLocalPrototypeConfig;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
@@ -14,6 +17,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class HdrSceneCaptureMixin {
     @Unique
     private boolean metallum$renderOwnsMaterialWorldPass;
+    @Unique
+    private boolean metallum$godRayWorldCaptureAttempted;
 
     @Inject(method = "render", at = @At("HEAD"))
     private void metallum$beginMaterialWorldPass(
@@ -21,6 +26,8 @@ abstract class HdrSceneCaptureMixin {
             final boolean advanceGameTime,
             final CallbackInfo ci
     ) {
+        LiveWorldPreviewCapturer.onBeginWorldFrame();
+        this.metallum$godRayWorldCaptureAttempted = false;
         Minecraft minecraft = Minecraft.getInstance();
         boolean worldSceneRendered = MetalHdrFrame.shouldCaptureWorldScene(
                 minecraft.isGameLoadFinished(),
@@ -63,6 +70,43 @@ abstract class HdrSceneCaptureMixin {
         }
     }
 
+    @Inject(method = "renderLevel", at = @At("RETURN"))
+    private void metallum$captureFrameInterpolationHandDepth(
+            final DeltaTracker deltaTracker,
+            final CallbackInfo ci
+    ) {
+        GameRenderer renderer = (GameRenderer) (Object) this;
+        MetalHdrFrame.captureFrameInterpolationHandDepth(renderer.mainRenderTarget().getDepthTextureView());
+    }
+
+    @Inject(
+            method = "renderLevel",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lcom/mojang/blaze3d/systems/CommandEncoder;clearDepthTexture(Lcom/mojang/blaze3d/textures/GpuTexture;D)V",
+                    ordinal = 0
+            )
+    )
+    private void metallum$captureGodRayWorldDepthBeforeHand(
+            final DeltaTracker deltaTracker,
+            final CallbackInfo ci
+    ) {
+        if (!this.metallum$renderOwnsMaterialWorldPass
+                || this.metallum$godRayWorldCaptureAttempted
+                || (!GodRayCelestialPrototypeConfig.enabled()
+                && !GodRayLocalPrototypeConfig.savedEnabled()
+                && !com.metallum.client.renderer.HeatHazeConfig.enabled())) {
+            return;
+        }
+        this.metallum$godRayWorldCaptureAttempted = true;
+        GameRenderer self = (GameRenderer) (Object) this;
+        MetalHdrFrame.captureGodRayWorldScene(
+                self.mainRenderTarget().getColorTextureView(),
+                self.mainRenderTarget().getDepthTextureView(),
+                true
+        );
+    }
+
     @Inject(
             method = "render",
             at = @At(
@@ -95,6 +139,7 @@ abstract class HdrSceneCaptureMixin {
                     false
             );
             this.metallum$renderOwnsMaterialWorldPass = false;
+            this.metallum$godRayWorldCaptureAttempted = false;
         }
     }
 }

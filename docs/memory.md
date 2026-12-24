@@ -1,27 +1,20 @@
 # Memory and resource lifetime
 
-Metallum crosses Java, Swift and Metal ownership domains. Java reachability does
-not tell the GPU when a resource is safe to free.
+Java manages CPU storage. Swift ARC manages native objects retained behind
+Panama handles. Metal submission completion determines when a GPU resource
+can be recycled or released.
 
-## Java and Panama
+- Use confined arenas for synchronous ABI calls that need temporary storage.
+  Close long-lived shared arenas at the end of their owning lifetime. Reuse
+  established rings and pools for work performed on every draw or frame.
+- Pair native handle retention with one release path. Check device, format,
+  size and range at the bridge boundary before encoding work. Keep Java handle
+  addresses valid throughout the native call.
+- Use `MetalDestructionQueue` to defer releases until the last GPU submission
+  that can access the object has completed. For rebuilt resources, publish the
+  replacement before retiring the old generation.
+- Keep GPU copies, history and inter-pass ordering on the GPU. Reserve explicit
+  CPU readback for operations such as diagnostics outside the normal frame
+  path.
 
-Use confined arenas for one synchronous ABI packet and explicitly close
-long-lived shared arenas. Do not create direct memory segments in a render-loop
-hot path; use the established packet rings and pools.
-
-## Swift and opaque handles
-
-Swift ARC owns native objects retained behind raw handles. Every retained handle
-needs one explicit release path, and the native bridge must validate type,
-device and bounds before use. Force-unwrapping a Java-provided address is an
-open P1 risk documented in [TECH_DEBT.md](../TECH_DEBT.md).
-
-## GPU retirement
-
-`MetalDestructionQueue` retires Java-requested releases only after the relevant
-in-flight submissions complete. This rule applies equally to buffers, textures,
-pipeline-adjacent workspaces and Temporal/Frame-Interpolation rings.
-
-No production frame path may use a GPU-to-CPU synchronization readback. GPU
-blits, private history textures and completion callbacks preserve the required
-ordering without stalling the render thread.
+See [Native Metal renderer](metal-renderer.md) for submission ownership.

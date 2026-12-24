@@ -8,7 +8,11 @@ import java.util.Objects;
 
 /** Two-phase, fail-closed source and PSO gate for one complete L3 shader generation. */
 public final class AdvancedLightingPreflightGate {
-    public record Evaluation(boolean active, String reason) {
+    public record Evaluation(boolean active, String reason, boolean requiresNativeTerrainPreflight) {
+        public Evaluation(final boolean active, final String reason) {
+            this(active, reason, false);
+        }
+
         public Evaluation {
             reason = Objects.requireNonNull(reason, "reason").trim();
             if (reason.isEmpty()) {
@@ -59,6 +63,10 @@ public final class AdvancedLightingPreflightGate {
         ));
     }
 
+    public static boolean hasPendingCandidate() {
+        return candidate != null;
+    }
+
     public static boolean shouldCompileAdvancedVariants() {
         Candidate pending = candidate;
         if (pending != null) {
@@ -68,6 +76,9 @@ public final class AdvancedLightingPreflightGate {
     }
 
     public static synchronized void rejectAdvancedVariant(final String reason) {
+        if (com.metallum.client.renderer.OptionalShaderWarmup.deferRejection(reason)) {
+            return;
+        }
         String checkedReason = reason == null || reason.isBlank()
                 ? "Advanced shader variant failed"
                 : reason.trim();
@@ -94,6 +105,10 @@ public final class AdvancedLightingPreflightGate {
 
     /** Publishes shader readiness only after all candidate pipeline functions are valid. */
     public static synchronized Evaluation commitCandidate() {
+        return commitCandidate(false);
+    }
+
+    public static synchronized Evaluation commitCandidate(final boolean nativeTerrainReady) {
         Candidate pending = candidate;
         if (pending == null) {
             return current;
@@ -102,6 +117,8 @@ public final class AdvancedLightingPreflightGate {
                 ? pending.evaluation()
                 : pending.rejected()
                 ? new Evaluation(false, pending.rejectionReason())
+                : pending.evaluation().requiresNativeTerrainPreflight() && !nativeTerrainReady
+                ? new Evaluation(false, "Native terrain did not preflight all three Advanced pipelines")
                 : pending.evaluation();
         candidate = null;
         install(committed);
@@ -109,13 +126,22 @@ public final class AdvancedLightingPreflightGate {
     }
 
     /**
-     * Validates the complete pinned terrain/entity/end-portal receiver source set. Each source
-     * first passes the L2 material adapter and only then the independent Advanced lighting adapter.
+     * Validates every source-backed receiver. Native Sodium terrain is admitted when the
+     * loading preflight verifies its three compiled pipelines.
      */
     public static Evaluation evaluate(
             final Map<AdvancedDirectLightingShaderPatcher.ShaderKey, String> sources,
             final boolean advancedRequested,
             final boolean materialCandidateAvailable
+    ) {
+        return evaluate(sources, advancedRequested, materialCandidateAvailable, false);
+    }
+
+    public static Evaluation evaluate(
+            final Map<AdvancedDirectLightingShaderPatcher.ShaderKey, String> sources,
+            final boolean advancedRequested,
+            final boolean materialCandidateAvailable,
+            final boolean nativeSodiumTerrain
     ) {
         if (!advancedRequested) {
             return new Evaluation(false, "Advanced Lighting is not requested");
@@ -127,13 +153,15 @@ public final class AdvancedLightingPreflightGate {
             );
         }
         AdvancedDirectLightingShaderPatcher.Preflight source =
-                AdvancedDirectLightingShaderPatcher.preflight(sources);
-        return source.ready()
-                ? new Evaluation(
-                        true,
-                        "Minecraft 26.2 and Sodium 0.9.1 Advanced terrain/entity/end-portal sources passed preflight"
-                )
-                : new Evaluation(false, source.failureReason());
+                AdvancedDirectLightingShaderPatcher.preflight(sources, nativeSodiumTerrain);
+        if (!source.ready()) {
+            return new Evaluation(false, source.failureReason());
+        }
+        return nativeSodiumTerrain
+                ? new Evaluation(true, "Advanced entity/end-portal sources and native terrain PSOs passed preflight",
+                        true)
+                : new Evaluation(true,
+                        "Minecraft 26.2 and Sodium 0.9.1 Advanced terrain/entity/end-portal sources passed preflight");
     }
 
     private static synchronized void install(final Evaluation evaluation) {

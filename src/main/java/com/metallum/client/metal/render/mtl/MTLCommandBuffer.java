@@ -13,12 +13,16 @@ public final class MTLCommandBuffer {
         FAILED,
         NO_DRAWABLE,
         STALE_GENERATION,
-        PRESENTED;
+        PRESENTED,
+        INTERPOLATION_QUEUE_BUSY,
+        INCOMPATIBLE_UI;
 
         private static PresentResult fromNative(final int value) {
             return switch (value) {
                 case 1 -> PRESENTED;
                 case 0 -> NO_DRAWABLE;
+                case 2 -> INTERPOLATION_QUEUE_BUSY;
+                case 3 -> INCOMPATIBLE_UI;
                 default -> FAILED;
             };
         }
@@ -31,7 +35,16 @@ public final class MTLCommandBuffer {
     }
 
     public MTLBlitCommandEncoder makeBlitCommandEncoder() {
-        MemorySegment encoder = MetalNativeBridge.MTLCommandBuffer_makeBlitCommandEncoder(handle());
+        return wrapBlitEncoder(MetalNativeBridge.MTLCommandBuffer_makeBlitCommandEncoder(handle()));
+    }
+
+    public MTLBlitCommandEncoder makeTimedBlitCommandEncoder(final int gpuTimingStage) {
+        return wrapBlitEncoder(MetalNativeBridge.MTLCommandBuffer_makeTimedBlitCommandEncoder_v1(
+                handle(), gpuTimingStage
+        ));
+    }
+
+    private static MTLBlitCommandEncoder wrapBlitEncoder(final MemorySegment encoder) {
         if (MetalNativeBridge.isNullHandle(encoder)) {
             throw new IllegalStateException("Failed to create MTLBlitCommandEncoder");
         }
@@ -310,6 +323,11 @@ public final class MTLCommandBuffer {
         return MetalNativeBridge.MTLCommandBuffer_isCompleted(handle()) == 1;
     }
 
+    /**
+     * Waits up to the requested duration for terminal GPU status. Both Metal
+     * completion and Metal error mean that the buffer has finished executing.
+     * A nonpositive timeout only checks its current status.
+     */
     public boolean waitUntilCompleted(final long timeoutMs) {
         if (MetalNativeBridge.isNullHandle(handle)) {
             return true;
@@ -344,11 +362,14 @@ public final class MTLCommandBuffer {
             final MemorySegment reactiveTexture,
             final MemorySegment classificationTexture,
             final boolean preserveMaterialReactive,
-            final MemorySegment globalFence
+            final MemorySegment globalFence,
+            final MemorySegment lodDepth,
+            final MemorySegment lodProjection,
+            final long lodOffset
     ) {
-        return MetalNativeBridge.metallum_encode_temporal_diagnostics_v2(
+        return MetalNativeBridge.metallum_encode_temporal_diagnostics_v3(
                 handle(), depthTexture, motionTexture, reactiveTexture, classificationTexture,
-                preserveMaterialReactive ? 1 : 0, globalFence
+                preserveMaterialReactive ? 1 : 0, globalFence, lodDepth, lodProjection, lodOffset
         );
     }
 

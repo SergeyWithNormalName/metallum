@@ -1,12 +1,23 @@
 package com.metallum.client.gi.capture;
 
+import com.metallum.client.compat.sodium.SodiumGiQuadCapture;
 import com.metallum.client.gi.receiver.GiReceiverCompatibility;
+import com.metallum.client.gi.semantic.GiSemanticCoordinates;
 import com.metallum.client.gi.semantic.GiSemanticMedium;
 import com.metallum.client.gi.semantic.GiSemanticPalette;
+import com.metallum.client.gi.semantic.GiSemanticProvenance;
+import com.metallum.client.gi.semantic.GiSemanticSectionTask;
+import com.metallum.client.gi.semantic.GiSemanticWorldToken;
 import com.metallum.client.lighting.SurfaceMaterialPolicy;
 import com.metallum.mixin.MetallumMixinConfigPlugin;
 import com.mojang.blaze3d.platform.NativeImage;
+import net.caffeinemc.mods.sodium.api.util.ColorARGB;
+import net.caffeinemc.mods.sodium.client.model.quad.ModelQuad;
+import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.DefaultMaterials;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.util.ARGB;
 import net.minecraft.world.level.block.Blocks;
@@ -29,6 +40,8 @@ public final class GiSemanticSourceChainTests {
         validateNoPrelitInputs();
         validateAtlasColorCopy();
         validateEmissiveSeedChromaticity();
+        validateCompleteBlockPalette();
+        validateObservedMaterialTint();
         System.out.println("G2 Sodium accepted-output source-chain tests passed");
     }
 
@@ -94,17 +107,18 @@ public final class GiSemanticSourceChainTests {
                         && !plugin.substring(giVersions, nextMethod)
                         .contains("FABRIC_RENDERER_API_MOD_ID"),
                 "G2 is incorrectly locked to an unrelated Fabric Renderer API build");
-        String blockHdr = source("src/main/java/com/metallum/mixin/sodium/BlockRendererHdrMixin.java");
-        String fluidHdr = source("src/main/java/com/metallum/mixin/sodium/DefaultFluidRendererHdrMixin.java");
+        String blockHdr = source("src/main/java/com/metallum/client/compat/sodium/mixin/BlockRendererHdrMixin.java");
+        String fluidHdr = source("src/main/java/com/metallum/client/compat/sodium/mixin/DefaultFluidRendererHdrMixin.java");
         require(!blockHdr.contains("GiSemantic") && !fluidHdr.contains("GiSemantic"),
                 "Always-applied HDR hot paths contain G2 callbacks");
     }
 
     private static void validateAcceptedSourceChain() throws Exception {
-        String manager = source("src/main/java/com/metallum/mixin/gi/GiSemanticRenderSectionManagerMixin.java");
-        String scope = source("src/main/java/com/metallum/mixin/gi/GiSemanticMeshingScopeMixin.java");
-        String output = source("src/main/java/com/metallum/mixin/gi/GiSemanticOutputMixin.java");
-        String upload = source("src/main/java/com/metallum/mixin/gi/GiSemanticUploadMixin.java");
+        String manager = source("src/main/java/com/metallum/client/compat/sodium/mixin/gi/GiSemanticRenderSectionManagerMixin.java");
+        String scope = source("src/main/java/com/metallum/client/compat/sodium/mixin/gi/GiSemanticMeshingScopeMixin.java");
+        String output = source("src/main/java/com/metallum/client/compat/sodium/mixin/gi/GiSemanticOutputMixin.java");
+        String upload = source("src/main/java/com/metallum/client/compat/sodium/mixin/gi/GiSemanticUploadMixin.java");
+        String controller = source("src/main/java/com/metallum/client/gi/semantic/GiSemanticController.java");
         require(manager.contains("createRebuildTask") && manager.contains("metallum$setGiSemanticTask")
                         && manager.contains("metallum$setEmptyGiSemanticTask"),
                 "G2 task/authoritative-empty reservation is no longer stamped at task creation");
@@ -123,13 +137,19 @@ public final class GiSemanticSourceChainTests {
                         && upload.contains("output.section.isDisposed()")
                         && upload.contains("catch (Throwable ignored)"),
                 "G2 accepted upload publication is no longer fail-closed");
+        require(controller.contains("captureRetries.offer(task.sectionKey(), 0L)")
+                        && controller.contains("budgetCaptureRetryCompletions")
+                        && manager.contains("pollBudgetCaptureRetry")
+                        && manager.contains("deferBudgetCaptureRetry")
+                        && manager.contains("RETRY_FRAMES"),
+                "temporary G2 candidate-budget misses are not bounded and retried after capacity returns");
     }
 
     private static void validateResourceReloadLifecycle() throws Exception {
         String reload = source("src/main/java/com/metallum/mixin/gi/GiSemanticLevelExtractorMixin.java");
         String atlas = source("src/main/java/com/metallum/mixin/gi/GiSemanticAtlasMixin.java");
         String manager = source(
-                "src/main/java/com/metallum/mixin/gi/GiSemanticRenderSectionManagerMixin.java"
+                "src/main/java/com/metallum/client/compat/sodium/mixin/gi/GiSemanticRenderSectionManagerMixin.java"
         );
         require(reload.contains("@Mixin(Minecraft.class)")
                         && reload.contains("reloadResourcePacks(ZLnet/minecraft/client/GameLoadCookie;)"
@@ -147,6 +167,16 @@ public final class GiSemanticSourceChainTests {
                         && atlas.contains("at = @At(\"TAIL\")")
                         && atlas.contains("advanceMaterialAtlasEpoch(GiSemanticPaletteFactory.seeds())"),
                 "G2 block-atlas TAIL no longer publishes the complete post-reload palette");
+        String tags = source("src/main/java/com/metallum/mixin/gi/GiSemanticTagsMixin.java");
+        require(tags.contains("@Mixin(ClientPacketListener.class)")
+                        && tags.contains("method = \"handleLogin\"")
+                        && tags.contains("PacketUtils;ensureRunningOnSameThread")
+                        && tags.contains("shift = At.Shift.AFTER")
+                        && tags.contains("require = 1, allow = 1")
+                        && tags.contains("method = \"handleUpdateTags\", at = @At(\"RETURN\")")
+                        && tags.contains("refreshMaterialTags(GiSemanticPaletteFactory.seeds())")
+                        && tags.contains("minecraft.levelExtractor.allChanged()"),
+                "tag-dependent material keys are not refreshed before login capture and live remesh");
         require(manager.contains("getCameraEntity()")
                         && manager.contains("openWorld(")
                         && manager.contains("camera.getX()")
@@ -161,9 +191,9 @@ public final class GiSemanticSourceChainTests {
 
     private static void validateNoPrelitInputs() throws Exception {
         String capture = source("src/main/java/com/metallum/client/gi/capture/GiSemanticCaptureScope.java")
-                + source("src/main/java/com/metallum/client/gi/capture/GiSemanticQuadSample.java")
-                + source("src/main/java/com/metallum/mixin/gi/GiSemanticBlockRendererMixin.java")
-                + source("src/main/java/com/metallum/mixin/gi/GiSemanticFluidRendererMixin.java");
+                + source("src/main/java/com/metallum/client/compat/sodium/SodiumGiQuadCapture.java")
+                + source("src/main/java/com/metallum/client/compat/sodium/mixin/gi/GiSemanticBlockRendererMixin.java")
+                + source("src/main/java/com/metallum/client/compat/sodium/mixin/gi/GiSemanticFluidRendererMixin.java");
         require(!capture.contains("getBrightness(")
                         && !capture.contains("getRawBrightness(")
                         && !capture.contains("QuadLightData")
@@ -172,7 +202,7 @@ public final class GiSemanticSourceChainTests {
         require(!capture.contains("exact ? emission : 0"),
                 "Non-emissive-flag light sources lost their state emission");
         String blockObserver = source(
-                "src/main/java/com/metallum/mixin/gi/GiSemanticBlockRendererMixin.java"
+                "src/main/java/com/metallum/client/compat/sodium/mixin/gi/GiSemanticBlockRendererMixin.java"
         );
         int pendingFlush = blockObserver.indexOf("if (this.metallum$giPendingBase != null)");
         int nextOverlayLookup = blockObserver.indexOf(
@@ -203,9 +233,15 @@ public final class GiSemanticSourceChainTests {
         }
         NativeImage closed = new NativeImage(1, 1, false);
         closed.close();
-        GiSemanticSpriteColorAtlas.LinearRgb fallback = GiSemanticSpriteColorAtlas.average(closed);
-        require(fallback.red() == 0.0F && fallback.green() == 0.0F && fallback.blue() == 0.0F,
-                "Malformed/closed atlas image did not fail closed");
+        require(GiSemanticSpriteColorAtlas.average(closed) == null,
+                "A closed sprite image must allow the block-color fallback");
+        try (NativeImage cutout = new NativeImage(2, 1, false)) {
+            cutout.setPixel(0, 0, ARGB.color(255, 0, 255, 0));
+            cutout.setPixel(1, 0, ARGB.color(0, 255, 0, 255));
+            GiSemanticSpriteColorAtlas.LinearRgb copied = GiSemanticSpriteColorAtlas.average(cutout);
+            require(copied.red() == 0.0F && copied.green() == 1.0F && copied.blue() == 0.0F,
+                    "A transparent texel tinted the visible green material");
+        }
     }
 
     private static void validateEmissiveSeedChromaticity() {
@@ -230,6 +266,74 @@ public final class GiSemanticSourceChainTests {
                         && lava.emissionGreen() > lava.emissionBlue() * 8.0F
                         && lava.emissionIntensity() == 1.0F,
                 "seed-only lava emission lost its orange-red source chromaticity");
+    }
+
+    private static void validateObservedMaterialTint() {
+        GiSemanticSectionTask task = new GiSemanticSectionTask(
+                new GiSemanticWorldToken(1, 1, 1, "minecraft:overworld"),
+                1, 1, GiSemanticCoordinates.sectionKey(2, 4, -3), 1, 1
+        );
+        BlockPos worldPos = new BlockPos(33, 66, -45);
+        ModelQuad quad = new ModelQuad();
+        quad.setX(1, 1.0F);
+        quad.setX(2, 1.0F);
+        quad.setZ(2, 1.0F);
+        quad.setZ(3, 1.0F);
+        int tint = ARGB.color(255, 235, 96, 23);
+        int fluidTintAbgr = ColorARGB.toABGR(tint);
+        int[] fluidColors = {fluidTintAbgr, fluidTintAbgr, fluidTintAbgr, fluidTintAbgr};
+        for (int vertex = 0; vertex < 4; vertex++) quad.setColor(vertex, tint);
+        quad.setTintIndex(0);
+        BlockState neutral = wool("white");
+        Identifier missingModSprite = Identifier.parse("test_mod:block/missing_sprite");
+        try (var scope = GiSemanticCaptureScope.open(task)) {
+            GiSemanticQuadSample block = SodiumGiQuadCapture.capture(
+                    quad, worldPos, missingModSprite, DefaultMaterials.SOLID,
+                    neutral, GiSemanticMedium.OPAQUE, null
+            );
+            require(block != null && block.localIndex() == (2 << 8 | 3 << 4 | 1)
+                            && block.red() > block.green() && block.green() > block.blue() * 5.0F
+                            && (block.provenance() & GiSemanticProvenance.MODDED_FALLBACK) != 0,
+                    "The missing sprite must preserve occupancy and the ARGB quad tint");
+            quad.setTintIndex(-1);
+            for (int vertex = 0; vertex < 4; vertex++) quad.setColor(vertex, 0);
+            GiSemanticQuadSample fluid = SodiumGiQuadCapture.capture(
+                    quad, worldPos, missingModSprite, DefaultMaterials.TRANSLUCENT,
+                    neutral, GiSemanticMedium.WATER, fluidColors
+            );
+            require(fluid != null && fluid.red() == block.red() && fluid.green() == block.green()
+                            && fluid.blue() == block.blue()
+                            && (fluid.provenance() & GiSemanticProvenance.BIOME_TINTED) != 0,
+                    "Fluid source ignores Sodium's mesh tint or reads its ABGR channels in the wrong order");
+        }
+
+        var green = GiSemanticPaletteFactory.fallbackAlbedo(wool("green"));
+        var yellow = GiSemanticPaletteFactory.fallbackAlbedo(wool("yellow"));
+        var blue = GiSemanticPaletteFactory.fallbackAlbedo(wool("blue"));
+        var redstone = GiSemanticPaletteFactory.fallbackAlbedo(Blocks.REDSTONE_BLOCK.defaultBlockState());
+        require(green.green() > green.red() && green.red() > green.blue()
+                        && yellow.red() > yellow.blue() * 3.0F && yellow.green() > yellow.blue() * 3.0F
+                        && blue.blue() > blue.green() && blue.blue() > blue.red()
+                        && redstone.red() > redstone.green() * 3.0F && redstone.red() > redstone.blue() * 3.0F,
+                "Seed-only material coverage lost its wool or redstone color");
+    }
+
+    private static BlockState wool(final String color) {
+        return BuiltInRegistries.BLOCK.getValue(Identifier.parse("minecraft:" + color + "_wool"))
+                .defaultBlockState();
+    }
+
+    private static void validateCompleteBlockPalette() {
+        GiSemanticPalette palette = GiSemanticPaletteFactory.build(1L, 1L, 1L);
+        BlockState greenWool = wool("green");
+        String key = GiSemanticPaletteFactory.canonicalKey(
+                greenWool, SurfaceMaterialPolicy.forTerrain(greenWool, false),
+                GiSemanticMedium.OPAQUE
+        );
+        var entry = palette.entry(palette.idFor(key));
+        require(!palette.isPaletteFallback(key)
+                        && Short.toUnsignedInt(entry.albedoGreen()) > Short.toUnsignedInt(entry.albedoRed()),
+                "The complete block palette must publish a colored wool fallback");
     }
 
     private static String source(final String relative) throws Exception {

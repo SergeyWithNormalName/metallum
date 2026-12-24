@@ -82,7 +82,8 @@ final class DynamicShadowAdmission {
         }
 
         Selected selected(final long stableId) {
-            for (Selected value : this.selected) {
+            for (int i = 0; i < this.selected.size(); i++) {
+                Selected value = this.selected.get(i);
                 if (value.candidate().candidate().light().stableId() == stableId) {
                     return value;
                 }
@@ -100,6 +101,149 @@ final class DynamicShadowAdmission {
         }
     }
 
+    /**
+     * Render-thread owner scratch for the current frame's bounded tracked population.
+     * Keeps the first object for duplicate IDs, matching {@link Result#tracked(long)}.
+     * Backing arrays grow to the population high-water mark; clear releases frame values.
+     */
+    static final class TrackedIndex {
+        private long[] stableIds = new long[1];
+        private TrackedCandidate[] values = new TrackedCandidate[1];
+        private int mask;
+
+        void rebuild(final List<TrackedCandidate> tracked) {
+            Objects.requireNonNull(tracked, "tracked");
+            int capacity = 1;
+            while (capacity < tracked.size() * 2) {
+                capacity <<= 1;
+            }
+            if (capacity > this.stableIds.length) {
+                this.stableIds = new long[capacity];
+                this.values = new TrackedCandidate[capacity];
+                this.mask = capacity - 1;
+            }
+            this.clear();
+            for (TrackedCandidate candidate : tracked) {
+                Objects.requireNonNull(candidate, "tracked contains null");
+                long stableId = candidate.candidate().light().stableId();
+                int slot = slot(stableId);
+                while (this.stableIds[slot] != 0L
+                        && this.stableIds[slot] != stableId) {
+                    slot = (slot + 1) & this.mask;
+                }
+                if (this.stableIds[slot] == 0L) {
+                    this.stableIds[slot] = stableId;
+                    this.values[slot] = candidate;
+                }
+            }
+        }
+
+        TrackedCandidate get(final long stableId) {
+            if (stableId == 0L) {
+                return null;
+            }
+            int slot = slot(stableId);
+            while (this.stableIds[slot] != 0L) {
+                if (this.stableIds[slot] == stableId) {
+                    return this.values[slot];
+                }
+                slot = (slot + 1) & this.mask;
+            }
+            return null;
+        }
+
+        void clear() {
+            Arrays.fill(this.stableIds, 0L);
+            Arrays.fill(this.values, null);
+        }
+
+        private int slot(final long stableId) {
+            long mixed = stableId;
+            mixed ^= mixed >>> 33;
+            mixed *= 0xff51afd7ed558ccdL;
+            mixed ^= mixed >>> 33;
+            mixed *= 0xc4ceb9fe1a85ec53L;
+            mixed ^= mixed >>> 33;
+            return (int) mixed & this.mask;
+        }
+    }
+
+    /**
+     * Temporary pre-admission deduplication, distinct from the post-admission TrackedIndex.
+     * The actual caller already bounds L3 to MAX_FRAME_LIGHTS; arrays stop at that high-water
+     * capacity. An oversized standalone input retains the former map semantics via fallback.
+     * Frame output owns a separate list and the owner releases every candidate in finally.
+     */
+    static final class CandidateCoalescer {
+        private static final int MAX_INPUT =
+                com.metallum.client.lighting.AdvancedLightRegistry.MAX_FRAME_LIGHTS;
+        private long[] stableIds = new long[4];
+        private Candidate[] values = new Candidate[4];
+        private int[] insertionSlots = new int[2];
+        private int mask = 3;
+
+        List<Candidate> coalesce(
+                final List<Candidate> input,
+                final double cameraX, final double cameraY, final double cameraZ
+        ) {
+            Objects.requireNonNull(input, "input");
+            Comparator<AdvancedLight> relevance = FrameLightOrder.directComparator(
+                    cameraX, cameraY, cameraZ);
+            if (input.size() > MAX_INPUT) {
+                return coalesceCandidatesLegacy(input, cameraX, cameraY, cameraZ);
+            }
+            int capacity = 4;
+            while (capacity < input.size() * 2) capacity <<= 1;
+            if (capacity > this.stableIds.length) {
+                this.stableIds = new long[capacity];
+                this.values = new Candidate[capacity];
+                this.insertionSlots = new int[capacity / 2];
+                this.mask = capacity - 1;
+            }
+            int count = 0;
+            try {
+                for (Candidate candidate : input) {
+                    Objects.requireNonNull(candidate, "input contains null");
+                    long stableId = candidate.light().stableId();
+                    int slot = slot(stableId);
+                    while (this.stableIds[slot] != 0L && this.stableIds[slot] != stableId) {
+                        slot = (slot + 1) & this.mask;
+                    }
+                    if (this.stableIds[slot] == 0L) {
+                        this.stableIds[slot] = stableId;
+                        this.values[slot] = candidate;
+                        this.insertionSlots[count++] = slot;
+                    } else {
+                        this.values[slot] = mergeCandidates(this.values[slot], candidate, relevance);
+                    }
+                }
+                List<Candidate> result = new ArrayList<>(count);
+                for (int index = 0; index < count; index++) {
+                    result.add(this.values[this.insertionSlots[index]]);
+                }
+                return result;
+            } finally {
+                clear();
+            }
+        }
+
+        void clear() {
+            Arrays.fill(this.stableIds, 0L);
+            Arrays.fill(this.values, null);
+        }
+
+        private int slot(final long stableId) {
+            long mixed = stableId;
+            mixed ^= mixed >>> 33;
+            mixed *= 0xff51afd7ed558ccdL;
+            mixed ^= mixed >>> 33;
+            mixed *= 0xc4ceb9fe1a85ec53L;
+            mixed ^= mixed >>> 33;
+            return (int) mixed & this.mask;
+        }
+    }
+
+    private final CandidateCoalescer candidateCoalescer = new CandidateCoalescer();
     private final Map<Long, MotionState> motion = new HashMap<>();
     private final long[] retainedSlots = new long[LocalVoxelShadowLayout.MAX_DYNAMIC_SHADOW_LIGHTS];
 
@@ -143,7 +287,7 @@ final class DynamicShadowAdmission {
         requireFinite(cameraY, "cameraY");
         requireFinite(cameraZ, "cameraZ");
 
-        List<Candidate> candidates = coalesceCandidates(input, cameraX, cameraY, cameraZ);
+        List<Candidate> candidates = this.candidateCoalescer.coalesce(input, cameraX, cameraY, cameraZ);
         Set<Long> dynamicSeen = new HashSet<>();
         List<TrackedCandidate> tracked = new ArrayList<>(candidates.size());
         int staticToDynamic = 0;
@@ -213,7 +357,7 @@ final class DynamicShadowAdmission {
      * frame. Collapse that representation boundary before motion state or hero-slot accounting:
      * both structures are keyed by stable ID and must never see two candidates for one key.
      */
-    private static List<Candidate> coalesceCandidates(
+    private static List<Candidate> coalesceCandidatesLegacy(
             final List<Candidate> input,
             final double cameraX,
             final double cameraY,

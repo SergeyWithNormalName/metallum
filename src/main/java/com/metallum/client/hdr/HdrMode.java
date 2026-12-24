@@ -22,6 +22,15 @@ public enum HdrMode {
         };
     }
 
+    HdrMode asUserPreference() {
+        // Scene and Auto have the same renderer policy. Keep the explicit Scene
+        // identity used by existing benchmark profiles.
+        return switch (this) {
+            case OFF, SCENE -> this;
+            case EDR, ENHANCED, AUTO -> AUTO;
+        };
+    }
+
     public HdrOutputMode resolve(final EdrCapabilities capabilities) {
         if (!capabilities.isHdrDisplay()) {
             return HdrOutputMode.SDR;

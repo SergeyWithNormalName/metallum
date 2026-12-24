@@ -1,5 +1,12 @@
 package com.metallum.client.benchmark;
 
+import static com.metallum.client.benchmark.BenchmarkEnvironment.*;
+import static com.metallum.client.benchmark.FrameInterpolationCounters.*;
+import static com.metallum.client.benchmark.FrameInterpolationAcceptance.frameInterpolationTransportCounterDelta;
+
+import com.metallum.client.metal.render.SourcePresentationDisposition;
+import com.metallum.client.metal.render.FrameInterpolationCommitBoundary;
+
 import com.metallum.Metallum;
 import com.metallum.client.metal.render.MetalDevice;
 import com.metallum.client.metal.render.MetalGpuTiming;
@@ -12,6 +19,8 @@ import com.metallum.client.lighting.AdvancedLightingRuntime;
 import com.metallum.client.gi.live.GiLiveLayout;
 import com.metallum.client.gi.live.GiLiveGpuResources;
 import com.metallum.client.gi.live.GiLiveRuntime;
+import com.metallum.client.gi.live.GiVisualImageProbe;
+import com.metallum.client.gi.live.GiLiveReceiverShaderPatcher;
 import com.metallum.client.gi.semantic.GiSemanticController;
 import com.metallum.client.gi.semantic.GiSemanticFieldSnapshot;
 import com.metallum.client.gi.semantic.GiSemanticTransportFieldView;
@@ -23,25 +32,26 @@ import com.metallum.client.gi.source.GiStaticSourceState;
 import com.metallum.client.gi.transport.GiTransportRuntime;
 import com.metallum.client.gi.receiver.CompactPositionCarrierSafety;
 import com.metallum.client.gi.receiver.GiReceiverRuntime;
-import com.metallum.client.hdr.SodiumHdrSemantic;
+import com.metallum.client.hdr.HdrSceneState;
 import com.metallum.client.lighting.reflection.FrozenReflectionFieldController;
 import com.metallum.client.lighting.reflection.VertexReflectionExperiment;
 import com.metallum.client.lighting.reflection.WaterReflectionQualityConfig;
 import com.metallum.client.renderer.RendererConfig;
 import com.metallum.client.renderer.interpolation.FrameInterpolationRuntimeStatus;
-import com.metallum.client.sodium.SodiumLightSidecar;
-import com.metallum.client.sodium.SodiumLightSidecarPacking;
-import com.metallum.client.sodium.SodiumRelightFastPath;
-import com.metallum.client.sodium.SodiumRelightOracle;
-import com.metallum.client.sodium.SodiumRelightPlanCache;
-import com.metallum.client.sodium.SodiumTerrainLightPatch;
-import com.metallum.client.sodium.SodiumTerrainStaticShadow;
-import com.mojang.blaze3d.platform.Monitor;
+import com.metallum.client.compat.sodium.SodiumLightSidecar;
+import com.metallum.client.compat.sodium.SodiumLightSidecarPacking;
+import com.metallum.client.compat.sodium.SodiumRelightFastPath;
+import com.metallum.client.compat.sodium.SodiumRelightOracle;
+import com.metallum.client.compat.sodium.SodiumRelightPlanCache;
+import com.metallum.client.compat.sodium.SodiumTerrainLightPatch;
+import com.metallum.client.compat.sodium.SodiumTerrainStaticShadow;
 import com.mojang.blaze3d.platform.VideoMode;
 import com.mojang.blaze3d.platform.Window;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.GpuFormat;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -52,6 +62,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
 import net.minecraft.world.clock.ClockState;
 import net.minecraft.world.clock.WorldClock;
@@ -64,12 +75,12 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.CaveVines;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.gamerules.GameRules;
-import org.lwjgl.PointerBuffer;
 import org.lwjgl.glfw.GLFW;
-import org.lwjgl.glfw.GLFWVidMode;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -77,11 +88,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
 
 /**
  * Environment-gated, deterministic 5K benchmark driver.
@@ -90,7 +105,7 @@ import java.nio.charset.StandardCharsets;
  * {@code METALLUM_BENCHMARK=1}, so normal clients have no transformed hot path.
  */
 public final class MetalFxBenchmarkController {
-    private static final int WINDOW_TRANSITION_TIMEOUT_FRAMES = 240;
+    private final NightStabilityWorkload nightStability = NightStabilityWorkload.fromEnvironment();
     private static final int WINDOW_FOCUS_RETRY_INTERVAL_FRAMES = 30;
     private static final int G4_ADMISSION_TIMEOUT_FRAMES = 240;
     private static final int G6_TORCH_ON_SCREENSHOT_MEASURED_FRAME = 400;
@@ -99,6 +114,23 @@ public final class MetalFxBenchmarkController {
     private static final int VISUAL_PROBE_GPU_FIELD_TIMEOUT_FRAMES = 60;
     /** A moving receiver may make one readback stale; retry only a bounded number of fresh epochs. */
     private static final int VISUAL_PROBE_GPU_FIELD_MAX_ATTEMPTS = 3;
+    private static final int VISUAL_PROBE_VIDEO_START_FRAME = 620;
+    private static final int VISUAL_PROBE_VIDEO_END_FRAME = 780;
+    private static final int VISUAL_PROBE_VIDEO_STEP_FRAMES = 4;
+    private static final int VISUAL_PROBE_VIDEO_MAX_SCHEDULED_FRAMES = 40;
+    private static final int VISUAL_PROBE_VIDEO_MIN_CAPTURED_FRAMES = 16;
+    private static final String SSS_DIAGNOSTIC_ROUTE_ID = "hdrtest-sss-isolated-probe-v1";
+    private static final String DENSE_CAVE_STAGE0_ROUTE_PREFIX = "dense-cave-stage0-v2-";
+    private static final long DENSE_CAVE_TERRAIN_TIMEOUT_NANOS = 90_000_000_000L;
+    private static final String DENSE_CAVE_STAGE0_FIXTURE_ID = "hdrtest-static-v1";
+    private static final String DENSE_CAVE_STAGE0_FIXTURE_SHA256 =
+            "a4a7e4fa34bed9e335856bc88f7ad1035ae1ba68e28851906ccaf9a65911e3c5";
+    private static final int SSS_PROBE_MIN_X = 74;
+    private static final int SSS_PROBE_MAX_X = 85;
+    private static final int SSS_PROBE_MIN_Y = 73;
+    private static final int SSS_PROBE_MAX_Y = 80;
+    private static final int SSS_PROBE_MIN_Z = -102;
+    private static final int SSS_PROBE_MAX_Z = -88;
     private static final int VISUAL_PROBE_MIN_X = 72;
     private static final int VISUAL_PROBE_MAX_X = 92;
     private static final int VISUAL_PROBE_MIN_Y = 74;
@@ -163,73 +195,13 @@ public final class MetalFxBenchmarkController {
     private static final int G6_MATRIX_TELEPORT_RECOVERY_GAP_FRAMES = 260;
     private static final int G6_MATRIX_RESET_RECOVERY_GAP_FRAMES = 190;
     private static final int G6_MATRIX_DIMENSION_RECOVERY_GAP_FRAMES = 470;
-    private static final int WINDOWED_WIDTH = 1280;
-    private static final int WINDOWED_HEIGHT = 720;
     private static final String BENCHMARK_PLAYER_NAME = "MetallumBench";
     private static final UUID BENCHMARK_PLAYER_UUID = UUID.fromString("b07a402a-d8ea-354f-9398-aaf208a798b9");
     private static final Pattern SAFE_ID = Pattern.compile("[a-z0-9][a-z0-9._-]*");
     private static final Pattern SHA_256 = Pattern.compile("[0-9a-f]{64}");
-    private static final int FI_TRANSPORT_ACCEPTED_PAIRS = 0;
-    private static final int FI_TRANSPORT_GENERATED_PRESENTATIONS = 1;
-    private static final int FI_TRANSPORT_REAL_PRESENTATIONS = 2;
-    private static final int FI_TRANSPORT_DROPPED_GENERATED_LATE = 3;
-    private static final int FI_TRANSPORT_BACKPRESSURE_DROPS = 4;
-    private static final int FI_TRANSPORT_SOURCE_ATTEMPTS = 5;
-    private static final int FI_TRANSPORT_SCHEDULER_ACCEPTED = 6;
-    private static final int FI_TRANSPORT_SCHEDULER_WARMING = 7;
-    private static final int FI_TRANSPORT_SCHEDULER_TOO_SLOW = 8;
-    private static final int FI_TRANSPORT_SCHEDULER_TOO_FAST = 9;
-    private static final int FI_TRANSPORT_COORDINATOR_REAL_ONLY = 10;
-    private static final int FI_TRANSPORT_INTERPOLATION_FAILURES = 11;
-    private static final int FI_TRANSPORT_RAW_CADENCE_TOO_SLOW = 12;
-    private static final int FI_TRANSPORT_SOURCE_DELTA_NANOS = 13;
-    private static final int FI_TRANSPORT_SOURCE_DELTA_SAMPLES = 14;
-    private static final int FI_TRANSPORT_OUT_OF_ORDER_PRESENTATIONS = 15;
-    private static final int FI_TRANSPORT_TARGET_MISSES = 16;
-    private static final int FI_TRANSPORT_TIMED_INTERVALS = 17;
-    private static final int FI_TRANSPORT_TIMED_INTERVAL_NANOS = 18;
-    private static final int FI_TRANSPORT_GENERATED_TO_REAL_INTERVALS = 19;
-    private static final int FI_TRANSPORT_GENERATED_TO_REAL_NANOS = 20;
-    private static final int FI_TRANSPORT_GENERATED_TO_REAL_MISSES = 21;
-    private static final int FI_TRANSPORT_REAL_TO_GENERATED_INTERVALS = 22;
-    private static final int FI_TRANSPORT_REAL_TO_GENERATED_NANOS = 23;
-    private static final int FI_TRANSPORT_REAL_TO_GENERATED_MISSES = 24;
-    private static final int FI_TRANSPORT_TARGET_120_INTERVALS = 25;
-    private static final int FI_TRANSPORT_TARGET_80_INTERVALS = 26;
-    private static final int FI_TRANSPORT_TARGET_60_INTERVALS = 27;
-    private static final int FI_TRANSPORT_INTERVALS_OVER_22_MS = 28;
-    private static final int FI_TRANSPORT_TIMED_TARGET_NANOS = 29;
-    private static final int FI_TRANSPORT_TIMED_MEAN_SLACK_NANOS = 30;
-    private static final int FI_TRANSPORT_SEVERE_LATE_INTERVALS = 31;
-    private static final int FI_TRANSPORT_RETARGET_BOUNDARIES = 32;
-    private static final int FI_TRANSPORT_ADMISSION_WAITS = 33;
-    private static final int FI_TRANSPORT_ADMISSION_WAIT_NANOS = 34;
-    private static final int FI_TRANSPORT_SEVERE_GENERATED_TO_REAL = 35;
-    private static final int FI_TRANSPORT_SEVERE_REAL_TO_GENERATED = 36;
-    private static final int FI_TRANSPORT_GATE_RELEASES = 37;
-    private static final int FI_TRANSPORT_GATE_LATENESS_NANOS = 38;
-    private static final int FI_TRANSPORT_GATE_LATENESS_MAX_NANOS = 39;
-    private static final int FI_TRANSPORT_GENERATED_DRAWABLE_WAIT_SAMPLES = 40;
-    private static final int FI_TRANSPORT_GENERATED_DRAWABLE_WAIT_NANOS = 41;
-    private static final int FI_TRANSPORT_GENERATED_DRAWABLE_WAIT_MAX_NANOS = 42;
-    private static final int FI_TRANSPORT_REAL_DRAWABLE_WAIT_SAMPLES = 43;
-    private static final int FI_TRANSPORT_REAL_DRAWABLE_WAIT_NANOS = 44;
-    private static final int FI_TRANSPORT_REAL_DRAWABLE_WAIT_MAX_NANOS = 45;
-    private static final int FI_TRANSPORT_REAL_ONLY_PRESENTATIONS = 46;
-    private static final int FI_TRANSPORT_COUNTER_COUNT = 47;
-    /** Practical process-counter snapshot tolerance for the two-deep coordinator. */
-    private static final long FI_TRANSPORT_SNAPSHOT_TOLERANCE = 2L;
-    /** Largest valid source interval admitted by production FI (30 FPS). */
-    private static final long FI_CADENCE_SNAPSHOT_INTERVAL_NANOS = 33_333_334L;
-
     private enum Stage {
         IDLE,
-        SELECT_MONITOR,
-        EXIT_FULLSCREEN,
-        MOVE_WINDOWED,
-        WAIT_MOVED,
-        ENTER_FULLSCREEN,
-        WAIT_FRAMEBUFFER,
+        PREPARE_DISPLAY,
         WAIT_ROUTE,
         RUNNING,
         STOPPING
@@ -239,7 +211,8 @@ public final class MetalFxBenchmarkController {
         WARMUP,
         WAIT_MEASURE_START_CHECK,
         MEASURE,
-        WAIT_MEASURE_END_CHECK
+        WAIT_MEASURE_END_CHECK,
+        WAIT_REPORTS
     }
 
     private enum RouteCheckEvent {
@@ -438,6 +411,8 @@ public final class MetalFxBenchmarkController {
      */
     private record VisualProbeConfig(
             String rigId,
+            String reflector,
+            boolean sourceEnabled,
             TorchEpochConfig torchEpoch,
             int orbitStartFrame,
             int orbitEndFrame,
@@ -449,6 +424,10 @@ public final class MetalFxBenchmarkController {
     ) {
         private static VisualProbeConfig fromEnvironment() {
             String rigId = requiredEnv("METALLUM_BENCHMARK_VISUAL_PROBE_RIG_ID");
+            String reflector = optionalChoice("METALLUM_GI_VISUAL_REFLECTOR", "red", "red", "green", "black");
+            boolean sourceEnabled = optionalChoice(
+                    "METALLUM_GI_VISUAL_SOURCE", "on", "on", "off"
+            ).equals("on");
             int[] captures = {
                     integer("METALLUM_BENCHMARK_VISUAL_PROBE_CAPTURE_FRAME_0"),
                     integer("METALLUM_BENCHMARK_VISUAL_PROBE_CAPTURE_FRAME_1"),
@@ -457,6 +436,8 @@ public final class MetalFxBenchmarkController {
             };
             VisualProbeConfig config = new VisualProbeConfig(
                     rigId,
+                    reflector,
+                    sourceEnabled,
                     new TorchEpochConfig(
                             integer("METALLUM_BENCHMARK_VISUAL_PROBE_TORCH_POSITION_X"),
                             integer("METALLUM_BENCHMARK_VISUAL_PROBE_TORCH_POSITION_Y"),
@@ -478,7 +459,7 @@ public final class MetalFxBenchmarkController {
                     captures
             );
             if (!visualProbeConfigExact(config)) {
-                throw new IllegalArgumentException("GI visual probe differs from the tracked occluded red-reflector rig");
+                throw new IllegalArgumentException("GI visual probe differs from the tracked red/green/black reflector and source on/off rig");
             }
             return config;
         }
@@ -498,6 +479,17 @@ public final class MetalFxBenchmarkController {
         }
     }
 
+    private static String optionalChoice(
+            final String name, final String fallback, final String... allowed
+    ) {
+        String value = System.getenv(name);
+        if (value == null) return fallback;
+        for (String candidate : allowed) {
+            if (candidate.equals(value)) return value;
+        }
+        throw new IllegalArgumentException(name + " must be one of " + Arrays.toString(allowed));
+    }
+
     static boolean visualProbeScheduleIsExact(
             final int torchApplyFrame,
             final int torchObservationFrames,
@@ -511,21 +503,21 @@ public final class MetalFxBenchmarkController {
             final int[] captureFrames
     ) {
         return torchApplyFrame == 300
-                && torchObservationFrames == 450
-                && torchRemoveFrame == 690
-                && orbitStartFrame == 540
-                && orbitEndFrame == 690
-                && Double.compare(translationRadiusBlocks, 0.75D) == 0
-                && Float.compare(yawAmplitudeDegrees, 12.0F) == 0
-                && Float.compare(pitchAmplitudeDegrees, 3.0F) == 0
+                && torchObservationFrames == 570
+                && torchRemoveFrame == 810
+                && orbitStartFrame == 620
+                && orbitEndFrame == 770
+                && Double.compare(translationRadiusBlocks, 0.08D) == 0
+                && Float.compare(yawAmplitudeDegrees, 2.0F) == 0
+                && Float.compare(pitchAmplitudeDegrees, 1.0F) == 0
                 && orbitPeriodFrames == 120
-                && Arrays.equals(captureFrames, new int[] {570, 600, 630, 660});
+                && Arrays.equals(captureFrames, new int[] {570, 600, 660, 720});
     }
 
     private static Block registeredBenchmarkBlock(final String path) {
         Block block = BuiltInRegistries.BLOCK.getValue(Identifier.parse("minecraft:" + path));
         if (block == Blocks.AIR) {
-            throw new IllegalStateException("missing tracked GI visual probe block: " + path);
+            throw new IllegalStateException("missing tracked benchmark block: " + path);
         }
         return block;
     }
@@ -536,6 +528,10 @@ public final class MetalFxBenchmarkController {
 
     private static Block visualProbeRed() {
         return registeredBenchmarkBlock("red_concrete");
+    }
+
+    private static Block visualProbeGreen() {
+        return registeredBenchmarkBlock("green_concrete");
     }
 
     private static Block visualProbeWhite() {
@@ -661,6 +657,9 @@ public final class MetalFxBenchmarkController {
     private static boolean visualProbeConfigExact(final VisualProbeConfig config) {
         return config != null
                 && "red-reflector-occluded-v1".equals(config.rigId())
+                && ("red".equals(config.reflector())
+                || "green".equals(config.reflector())
+                || "black".equals(config.reflector()))
                 && config.torchEpoch().x() == 80
                 && config.torchEpoch().y() == 75
                 && config.torchEpoch().z() == -112
@@ -678,6 +677,14 @@ public final class MetalFxBenchmarkController {
                         config.captureFrames()
                 )
                 && visualProbeOneBouncePathIsSeparated();
+    }
+
+    private boolean giQualityStaticRoute() {
+        if (this.route == null) return false;
+        return switch (this.route.routeId()) {
+            case "gi-quality-overworld-v1", "gi-quality-cave-v1", "gi-quality-nether-v1" -> true;
+            default -> false;
+        };
     }
 
     /** Benchmark-only motion fixture exercising the production held/entity extraction paths. */
@@ -856,7 +863,7 @@ public final class MetalFxBenchmarkController {
     private final int targetHeight;
     private final int warmupFrames;
     private final int measureFrames;
-    private final int expectedMaxFps;
+    private int expectedMaxFps;
     private final int expectedRenderDistance;
     private final int expectedSimulationDistance;
     private final int expectedParticles;
@@ -872,28 +879,50 @@ public final class MetalFxBenchmarkController {
     private final boolean expectedVsync;
     private final boolean fiValidationRequired;
     private final boolean fiOverlayRequested;
-    private final int fiMinimumGenerated;
-    private final boolean useCurrentWindow;
+    private final FrameInterpolationMeasurement fiMeasurement;
+    private final BenchmarkDisplay display;
     private final BenchmarkLightingAdmission.RequiredModel expectedLightingModel;
     private final boolean captureScreenshots;
     private final List<BenchmarkScalingMode> sequence;
+    private final List<Integer> sourceCapSequence;
+    private final int sourceCapPhaseFrames;
     private final RouteConfig route;
     private final String configurationError;
+    private final BenchmarkMeasurementTimingBoundary measurementTimingBoundary =
+            new BenchmarkMeasurementTimingBoundary();
 
     private Stage stage = Stage.IDLE;
     private int stageFrames;
     private int segmentIndex;
     private int segmentFrame;
     private int measuredFrames;
+    private int consecutiveRejectedSourceFrames;
+    private final long[] measurementSourceDispositions =
+            new long[SourcePresentationDisposition.values().length];
+    private final long[] measurementSourcePreparationStatuses =
+            new long[FrameInterpolationCommitBoundary.Status.values().length];
+    private final long[] sourceCapPhaseDispositionStart =
+            new long[SourcePresentationDisposition.values().length];
+    private final long[] sourceCapPhasePreparationStart =
+            new long[FrameInterpolationCommitBoundary.Status.values().length];
+    private final long[] sourceCapPhaseCounterStart =
+            new long[FI_SOURCE_CAP_PHASE_COUNTERS.length];
+    private int sourceCapSequenceIndex;
+    private int sourceCapPhaseStartFrame;
+    private long sourceCapPhaseStartMonotonicNanos;
     private SegmentPhase segmentPhase = SegmentPhase.WARMUP;
     private RouteCheckEvent boundaryCheckEvent;
     private int boundaryCheckFrames;
+    private int reportWaitFrames;
+    private long reportWaitStartedNanos;
     private long boundaryCheckToken;
-    private int expectedFramebufferWidth;
-    private int expectedFramebufferHeight;
     private boolean advancedAdmissionLogged;
-    private long targetMonitor;
-    private VideoMode targetVideoMode;
+    private boolean advancedTelemetryRequalificationPending;
+    private boolean advancedTelemetryRequalificationCompleted;
+    private boolean advancedTelemetryRequalificationWaitLogged;
+    private int advancedTelemetryRequalificationSourceFrames;
+    private int advancedTelemetryRequalificationCycles;
+    private long advancedTelemetryRequalificationStartedNanos;
     private Optional<VideoMode> originalFullscreenMode = Optional.empty();
     private CameraType originalCameraType;
     private Entity originalCameraEntity;
@@ -901,6 +930,7 @@ public final class MetalFxBenchmarkController {
     private final AtomicBoolean routeServerTaskPending = new AtomicBoolean();
     private boolean routeApplyRequested;
     private boolean routeApplyLogged;
+    private long denseCaveTerrainWaitStartedNanos;
     private boolean routeServerTicksFrozenLogged;
     private long routeApplyToken;
     private long nextRouteServerToken;
@@ -910,6 +940,8 @@ public final class MetalFxBenchmarkController {
     private volatile boolean routeServerTicksFrozen;
     private int routeServerCheckCountdown;
     private int routeStableFrames;
+    private int netherLoadedColumns;
+    private int netherExpectedColumns;
     private int g4SourceReceiptFrames;
     private boolean g4ModePreapplied;
     private final AtomicBoolean torchEpochServerTaskPending = new AtomicBoolean();
@@ -926,6 +958,7 @@ public final class MetalFxBenchmarkController {
     private int torchEpochAppliedMeasuredFrame = -1;
     private int torchEpochRemovedMeasuredFrame = -1;
     private int visualProbeReadyMeasuredFrame = -1;
+    private int visualProbeCpuCoverageWaitStartedMeasuredFrame = -1;
     private int visualProbeGpuFieldProbeRequestedMeasuredFrame = -1;
     private int visualProbeGpuFieldProbeDeadlineMeasuredFrame = -1;
     private int visualProbeGpuFieldProbeAttempts;
@@ -934,12 +967,36 @@ public final class MetalFxBenchmarkController {
     private int visualProbeGpuDirectProbeDeadlineMeasuredFrame = -1;
     private int visualProbeGpuDirectProbeAttempts;
     private boolean visualProbeGpuDirectProbeCompleted;
+    private float visualProbeReflectorAlbedoRed = Float.NaN;
+    private float visualProbeReflectorAlbedoGreen = Float.NaN;
+    private float visualProbeReflectorAlbedoBlue = Float.NaN;
+    private float visualProbeIncidentRed = Float.NaN;
+    private float visualProbeIncidentGreen = Float.NaN;
+    private float visualProbeIncidentBlue = Float.NaN;
     private long visualProbePreTorchFieldGeneration = -1L;
     private long visualProbePreTorchSourceTick = -1L;
     private long visualProbeMotionBaselineBindings = -1L;
     private long visualProbeMotionBaselineZeroBindings = -1L;
     private long visualProbeMotionBaselineFieldBindings = -1L;
     private boolean visualProbeMotionCompleted;
+    private int visualProbePreparedPoseFrame = -1;
+    private double visualProbePreparedPoseX;
+    private double visualProbePreparedPoseY;
+    private double visualProbePreparedPoseZ;
+    private float visualProbePreparedPoseYaw;
+    private float visualProbePreparedPosePitch;
+    private GiVisualImageProbe visualImageProbe;
+    private int visualImageProbeCaptureCount;
+    private boolean visualImageProbeArtifactsValidated;
+    private Path visualImageProbeDirectory;
+    private final String[] visualImageProbeLabels = new String[4];
+    private boolean visualProbeVideoResolved;
+    private boolean visualProbeVideoEnabled;
+    private int visualProbeVideoCaptureCount;
+    private int visualProbeVideoSkippedPending;
+    private int visualProbeVideoSkippedFixedCapture;
+    private final int[] visualProbeVideoFrames = new int[VISUAL_PROBE_VIDEO_MAX_SCHEDULED_FRAMES];
+    private final String[] visualProbeVideoLabels = new String[VISUAL_PROBE_VIDEO_MAX_SCHEDULED_FRAMES];
     private final AdvancedLight[] visualProbeStaticSourceScratch =
             new AdvancedLight[GiDirectSourceLayout.MAX_STATIC_SOURCES_PER_BRICK];
     private final AtomicBoolean survivalGuardTaskPending = new AtomicBoolean();
@@ -997,12 +1054,7 @@ public final class MetalFxBenchmarkController {
     private boolean armed;
     private boolean resolutionOverlayOverridden;
     private boolean originalResolutionOverlayEnabled;
-    private boolean fiGeneratedMeasurementStarted;
-    private long fiGeneratedMeasurementStart;
-    private FrameInterpolationRuntimeStatus fiRuntimeMeasurementStart;
-    private final long[] fiTransportMeasurementStart = new long[FI_TRANSPORT_COUNTER_COUNT];
-    private final int[] framebufferWidthScratch = new int[1];
-    private final int[] framebufferHeightScratch = new int[1];
+
 
     public MetalFxBenchmarkController() {
         String error = null;
@@ -1058,9 +1110,9 @@ public final class MetalFxBenchmarkController {
         } catch (RuntimeException exception) {
             error = "invalid deterministic benchmark configuration: " + exception.getMessage();
         }
-        this.monitorName = env("METALLUM_BENCHMARK_MONITOR", "PHL");
-        this.targetWidth = positiveInt("METALLUM_BENCHMARK_WIDTH", 5120);
-        this.targetHeight = positiveInt("METALLUM_BENCHMARK_HEIGHT", 2880);
+        this.monitorName = env("METALLUM_BENCHMARK_MONITOR", "Built-in Retina Display");
+        this.targetWidth = positiveInt("METALLUM_BENCHMARK_WIDTH", 3024);
+        this.targetHeight = positiveInt("METALLUM_BENCHMARK_HEIGHT", 1964);
         this.warmupFrames = positiveInt("METALLUM_BENCHMARK_WARMUP_FRAMES", 1800);
         this.measureFrames = positiveInt("METALLUM_BENCHMARK_MEASURE_FRAMES", 3000);
         this.expectedMaxFps = parsedMaxFps;
@@ -1079,12 +1131,11 @@ public final class MetalFxBenchmarkController {
         this.expectedVsync = parsedExpectedVsync;
         this.fiValidationRequired = parsedFiValidationRequired;
         this.fiOverlayRequested = parsedFiOverlayRequested;
-        this.fiMinimumGenerated = parsedFiMinimumGenerated;
         this.expectedLightingModel = parsedExpectedLighting;
-        this.useCurrentWindow = "1".equals(System.getenv("METALLUM_BENCHMARK_CURRENT_WINDOW"));
+        this.display = new BenchmarkDisplay(this.monitorName, this.targetWidth, this.targetHeight);
         this.captureScreenshots = "1".equals(System.getenv("METALLUM_BENCHMARK_SCREENSHOTS"));
-        this.expectedFramebufferWidth = this.targetWidth;
-        this.expectedFramebufferHeight = this.targetHeight;
+        boolean diagnosticOnly = this.captureScreenshots
+                && "1".equals(System.getenv("METALLUM_BENCHMARK_FI_CADENCE_DIAGNOSTIC_ONLY"));
 
         List<BenchmarkScalingMode> parsed = new ArrayList<>();
         try {
@@ -1098,6 +1149,66 @@ public final class MetalFxBenchmarkController {
             if (error == null) {
                 error = "invalid METALLUM_BENCHMARK_SEQUENCE";
             }
+        }
+        List<Integer> parsedSourceCapSequence = new ArrayList<>();
+        int parsedSourceCapPhaseFrames = SOURCE_CAP_PHASE_FRAMES;
+        try {
+            String sourceCapSequenceValue = env("METALLUM_BENCHMARK_SOURCE_CAP_SEQUENCE", "");
+            if (!sourceCapSequenceValue.isBlank()) {
+                String phaseFramesValue = env("METALLUM_BENCHMARK_SOURCE_CAP_PHASE_FRAMES",
+                        Integer.toString(SOURCE_CAP_PHASE_FRAMES));
+                parsedSourceCapPhaseFrames = Integer.parseInt(phaseFramesValue);
+                if (parsedSourceCapPhaseFrames != SOURCE_CAP_PHASE_FRAMES) {
+                    throw new IllegalArgumentException("source-cap phases must be exactly 300 frames");
+                }
+                String[] caps = sourceCapSequenceValue.split(",", -1);
+                if (caps.length < 2 || caps.length > 8) {
+                    throw new IllegalArgumentException("source-cap sequence must contain 2..8 caps");
+                }
+                for (String capValue : caps) {
+                    if (capValue.isEmpty() || !capValue.chars().allMatch(Character::isDigit)) {
+                        throw new IllegalArgumentException("source-cap values must be decimal integers");
+                    }
+                    int cap = Integer.parseInt(capValue);
+                    if (cap < 30 || cap > 120) {
+                        throw new IllegalArgumentException("source-cap values must be 30..120 FPS");
+                    }
+                    parsedSourceCapSequence.add(cap);
+                }
+                if (parsedMaxFps != parsedSourceCapSequence.get(0)) {
+                    throw new IllegalArgumentException("initial source-cap must match the temporary settings profile");
+                }
+                if (this.measureFrames != parsedSourceCapSequence.size() * parsedSourceCapPhaseFrames) {
+                    throw new IllegalArgumentException("measurement length must equal 300 frames per source-cap phase");
+                }
+                boolean spatialFiSequence = parsed.contains(BenchmarkScalingMode.SPATIAL_FI)
+                        && parsedFiValidationRequired;
+                // The guarded runner only emits this generated settings ID
+                // after validating fixed Spatial PERFORMANCE mode and FI-off.
+                boolean noFiSpatialControlSequence = !parsedFiValidationRequired
+                        && env("METALLUM_BENCHMARK_SETTINGS_ID", "")
+                                .startsWith("fi-hdr-spatial-fixed-half-no-fi-cap-");
+                if (!spatialFiSequence && !noFiSpatialControlSequence) {
+                    throw new IllegalArgumentException(
+                            "source-cap sequence requires Spatial FI validation or the fixed no-FI Spatial control profile"
+                    );
+                }
+            }
+        } catch (RuntimeException exception) {
+            if (error == null) {
+                error = "invalid source-cap sequence: " + exception.getMessage();
+            }
+            parsedSourceCapSequence.clear();
+        }
+        this.sourceCapSequence = List.copyOf(parsedSourceCapSequence);
+        this.sourceCapPhaseFrames = parsedSourceCapPhaseFrames;
+        this.fiMeasurement = new FrameInterpolationMeasurement(diagnosticOnly, parsedFiMinimumGenerated,
+                this.measureFrames, this.sourceCapSequence, this.sourceCapPhaseFrames);
+        if (error == null
+                && (parsed.contains(BenchmarkScalingMode.SPATIAL)
+                        || parsed.contains(BenchmarkScalingMode.SPATIAL_FI))
+                && this.nightStability == null) {
+            error = "SPATIAL benchmark mode requires METALLUM_NIGHT_STABILITY=1 diagnostic";
         }
         if (error == null && GiTransportRuntime.isPopulationRequested()
                 && !isFrozenG4Sequence(parsed)) {
@@ -1193,10 +1304,10 @@ public final class MetalFxBenchmarkController {
             MetalFxUpscaling.setResolutionOverlayEnabled(true);
             this.resolutionOverlayOverridden = true;
         }
-        this.stage = Stage.SELECT_MONITOR;
+        this.stage = Stage.PREPARE_DISPLAY;
         Metallum.LOGGER.info(
                 "METALLUM_BENCHMARK EVENT=ARMED scope={} target={}x{} warmup={} measure={} sequence={} route={}",
-                this.useCurrentWindow ? "current-window" : this.monitorName,
+                this.monitorName,
                 this.targetWidth,
                 this.targetHeight,
                 this.warmupFrames,
@@ -1210,10 +1321,24 @@ public final class MetalFxBenchmarkController {
         if (!this.armed || this.stage == Stage.IDLE || this.stage == Stage.STOPPING) {
             return;
         }
+        // A minimized/unavailable surface can skip the AFTER-present hook. Keep
+        // the finish bound on renderFrame's HEAD as well, without extending MEASURE.
+        if (this.stage == Stage.RUNNING && this.segmentPhase == SegmentPhase.WAIT_REPORTS
+                && System.nanoTime() - this.reportWaitStartedNanos >= BenchmarkReportWait.TIMEOUT_NANOS) {
+            fail(minecraft, "closed measurement reports did not drain before timeout");
+            return;
+        }
         if (!minecraft.isGameLoadFinished() || minecraft.level == null || minecraft.player == null) {
             return;
         }
         if (!this.originalClientStateCaptured) {
+            for (SoundSource source : SoundSource.values()) {
+                if (minecraft.options.getFinalSoundSourceVolume(source) != 0.0f) {
+                    fail(minecraft, "benchmark audio is audible for " + source);
+                    return;
+                }
+            }
+            Metallum.LOGGER.info("METALLUM_BENCHMARK_AUDIO master=0.0 all_categories_muted=true");
             Window window = minecraft.getWindow();
             this.originalFullscreenMode = window.getPreferredFullscreenVideoMode();
             this.originalCameraType = minecraft.options.getCameraType();
@@ -1237,6 +1362,9 @@ public final class MetalFxBenchmarkController {
         }
         if (this.stage == Stage.RUNNING && this.segmentPhase == SegmentPhase.MEASURE) {
             applyVisualProbePoseForRender(minecraft, this.measuredFrames + 1);
+            if (this.nightStability != null && this.route.l6DynamicShadow() == null) {
+                this.nightStability.applyCamera(minecraft, this.measuredFrames + 1);
+            }
         }
         if (this.stage == Stage.RUNNING) {
             return;
@@ -1249,39 +1377,102 @@ public final class MetalFxBenchmarkController {
         this.stageFrames++;
         Window window = minecraft.getWindow();
         switch (this.stage) {
-            case SELECT_MONITOR -> {
-                if (this.useCurrentWindow) {
-                    selectCurrentWindow(minecraft, window);
-                } else {
-                    selectMonitor(minecraft, window);
+            case PREPARE_DISPLAY -> {
+                String failure = this.display.advance(window, this.survivalGuardApplied);
+                if (failure != null) {
+                    fail(minecraft, failure);
+                } else if (this.display.ready()) {
+                    transition(Stage.WAIT_ROUTE);
                 }
             }
-            case EXIT_FULLSCREEN -> exitFullscreen(minecraft, window);
-            case MOVE_WINDOWED -> moveWindow(minecraft, window);
-            case WAIT_MOVED -> waitForMove(minecraft, window);
-            case ENTER_FULLSCREEN -> enterFullscreen(minecraft, window);
-            case WAIT_FRAMEBUFFER -> waitForFramebuffer(minecraft, window);
             case WAIT_ROUTE -> waitForRoute(minecraft);
             default -> {
             }
         }
     }
 
-    public void onPresentedFrame(final Minecraft minecraft) {
+    public void onPresentedFrame(final Minecraft minecraft,
+            final SourcePresentationDisposition disposition,
+            final FrameInterpolationCommitBoundary.Status preparationStatus) {
         if (this.stage != Stage.RUNNING) {
             return;
         }
+        MetalDevice l6Device = MetalDevice.getInstance();
+        if (l6Device != null && (disposition != SourcePresentationDisposition.SOURCE_SUBMITTED
+                || this.segmentPhase != SegmentPhase.MEASURE)) {
+            l6Device.consumeL6PreparedFrameForPresentedSource(0);
+        }
+        if (this.segmentPhase == SegmentPhase.WARMUP || this.segmentPhase == SegmentPhase.MEASURE) {
+            if (this.segmentPhase == SegmentPhase.MEASURE) {
+                this.measurementSourceDispositions[disposition.ordinal()]++;
+                this.measurementSourcePreparationStatuses[preparationStatus.ordinal()]++;
+            }
+            if (disposition == SourcePresentationDisposition.NOT_ATTEMPTED) {
+                fail(minecraft, "surface presentation hook has no source disposition");
+                return;
+            }
+            if (disposition != SourcePresentationDisposition.SOURCE_SUBMITTED) {
+                if (++this.consecutiveRejectedSourceFrames > this.route.timeoutFrames()) {
+                    fail(minecraft, "source presentation admission did not recover before timeout");
+                }
+                return;
+            }
+            this.consecutiveRejectedSourceFrames = 0;
+        }
         String lightingAdmissionFailure = verifyLightingAdmission();
         if (lightingAdmissionFailure != null) {
+            if (l6Device != null) {
+                l6Device.consumeL6PreparedFrameForPresentedSource(0);
+            }
             fail(minecraft, lightingAdmissionFailure);
             return;
+        }
+        if (this.advancedTelemetryRequalificationPending) {
+            if (l6Device != null) {
+                l6Device.consumeL6PreparedFrameForPresentedSource(0);
+            }
+            if (this.segmentPhase != SegmentPhase.WARMUP && this.sourceCapSequence.isEmpty()) {
+                fail(minecraft, "Advanced telemetry was lost outside warmup; measurement is invalid");
+                return;
+            }
+            this.advancedTelemetryRequalificationSourceFrames++;
+            if (this.advancedTelemetryRequalificationSourceFrames >= 120
+                    || System.nanoTime() - this.advancedTelemetryRequalificationStartedNanos
+                    >= 2_000_000_000L) {
+                fail(minecraft, "Advanced telemetry did not requalify within the bounded warmup window");
+            }
+            return;
+        }
+        if (this.advancedTelemetryRequalificationCompleted) {
+            this.advancedTelemetryRequalificationCompleted = false;
+            if (this.segmentPhase == SegmentPhase.WARMUP) {
+                this.segmentFrame = 0;
+                Metallum.LOGGER.info(
+                        "METALLUM_BENCHMARK EVENT=ADVANCED_REQUALIFICATION_WARMUP_RESTART "
+                                + "segment={} generation={} status=PASS",
+                        this.segmentIndex,
+                        AdvancedLightingRuntime.benchmarkStatus().frame().generationId()
+                );
+            } else if (!this.sourceCapSequence.isEmpty()) {
+                Metallum.LOGGER.info(
+                        "METALLUM_BENCHMARK EVENT=ADVANCED_REQUALIFICATION_CAP_PHASE_CONTINUE "
+                                + "phase={} measured_frame={} cap_fps={}",
+                        this.sourceCapSequenceIndex + 1,
+                        this.measuredFrames,
+                        this.sourceCapSequence.get(this.sourceCapSequenceIndex)
+                );
+            }
+        }
+        if (l6Device != null && disposition == SourcePresentationDisposition.SOURCE_SUBMITTED
+                && this.segmentPhase == SegmentPhase.MEASURE) {
+            l6Device.consumeL6PreparedFrameForPresentedSource(this.measuredFrames + 1);
         }
         String runtimeMismatch = runtimePacingMismatch(minecraft);
         if (runtimeMismatch != null) {
             fail(minecraft, runtimeMismatch);
             return;
         }
-        if (!isTargetFramebuffer(minecraft.getWindow())) {
+        if (!this.display.isTargetFramebuffer(minecraft.getWindow())) {
             fail(minecraft, "benchmark framebuffer changed during measurement");
             return;
         }
@@ -1310,6 +1501,7 @@ public final class MetalFxBenchmarkController {
             fail(minecraft, "G4 transport is not READY outside benchmark warmup");
             return;
         }
+        if (!driveVisualImageProbeLifecycle(minecraft)) return;
 
         switch (this.segmentPhase) {
             case WARMUP -> {
@@ -1332,9 +1524,35 @@ public final class MetalFxBenchmarkController {
                 }
             }
             case WAIT_MEASURE_START_CHECK, WAIT_MEASURE_END_CHECK -> pollBoundaryCheck(minecraft);
+            case WAIT_REPORTS -> pollBenchmarkReports(minecraft);
             case MEASURE -> {
                 this.segmentFrame++;
                 this.measuredFrames++;
+                TerrainBatchVolume.endFrame();
+                if (this.measurementTimingBoundary.closeAfterPresentedSource(
+                        this.measuredFrames, this.measureFrames)
+                        && MetalGpuTiming.isReportEnabled()) {
+                    // This hook runs after the final surface present. Close now, before
+                    // screenshot/readback work can register a next-frame command buffer.
+                    MetalGpuTiming.completeBenchmark(
+                            this.segmentIndex, this.sequence.get(this.segmentIndex).name()
+                    );
+                    Metallum.LOGGER.info(
+                            "METALLUM_BENCHMARK EVENT=GPU_TIMING_MEASURE_CLOSE index={} "
+                                    + "measured_frame={} reason=final_source_present",
+                            this.segmentIndex + 1, this.measuredFrames
+                    );
+                }
+                if (!advanceSpatialSourceCapSequence(minecraft)) {
+                    return;
+                }
+                if (this.nightStability != null) {
+                    this.nightStability.step(minecraft, this.measuredFrames, this.measureFrames);
+                    if (this.nightStability.failure() != null) {
+                        fail(minecraft, this.nightStability.failure());
+                        return;
+                    }
+                }
                 driveL6DynamicShadow(minecraft);
                 auditVisualProbeMotion(minecraft);
                 driveTorchEpoch(minecraft);
@@ -1373,14 +1591,22 @@ public final class MetalFxBenchmarkController {
                     );
                 }
                 VisualProbeConfig visualProbe = this.route.visualProbe();
-                if (this.captureScreenshots
+                boolean visualCaptureRequested = this.captureScreenshots || GiVisualImageProbe.enabled();
+                if (visualCaptureRequested
                         && visualProbe != null
                         && visualProbe.capturesFrame(this.measuredFrames)
                         && this.visualProbeReadyMeasuredFrame < 0) {
                     fail(minecraft, "GI visual probe reached a scheduled capture before its current G6 readiness barrier");
                     return;
                 }
-                if (this.captureScreenshots
+                if (visualCaptureRequested
+                        && visualProbe != null
+                        && visualProbe.capturesFrame(this.measuredFrames)
+                        && !visualProbePreparedPoseMatches(minecraft, this.measuredFrames)) {
+                    fail(minecraft, "GI visual probe capture does not match the pose prepared for this presented frame");
+                    return;
+                }
+                if (visualCaptureRequested
                         && visualProbe != null
                         && GiLiveRuntime.isRequested()
                         && visualProbe.capturesFrame(this.measuredFrames)
@@ -1389,7 +1615,7 @@ public final class MetalFxBenchmarkController {
                     fail(minecraft, "GI visual probe reached a scheduled capture before its G3/G6 GPU field probes completed");
                     return;
                 }
-                if (this.captureScreenshots
+                if (visualCaptureRequested
                         && visualProbe != null
                         && this.visualProbeReadyMeasuredFrame >= 0
                         && visualProbe.capturesFrame(this.measuredFrames)) {
@@ -1397,19 +1623,35 @@ public final class MetalFxBenchmarkController {
                     String receiptKind = "GI_DISABLED";
                     if (GiLiveRuntime.isRequested()) {
                         captureReceipt = GiLiveRuntime.finalSnapshot();
-                        boolean currentReceipt = visualProbeCurrentPostTorchReceipt(
+                        boolean currentReceipt = visualProbeCurrentExpectedReceipt(
                                 captureReceipt,
                                 GiLiveRuntime.deviceGeneration(),
                                 this.visualProbePreTorchFieldGeneration,
-                                this.visualProbePreTorchSourceTick
+                                this.visualProbePreTorchSourceTick,
+                                visualProbe
                         );
-                        if (!currentReceipt && !visualProbePostTorchContinuityReceipt(
+                        if (!currentReceipt && (visualProbe.sourceEnabled()
+                                ? !visualProbePostTorchContinuityReceipt(
                                 captureReceipt,
                                 GiLiveRuntime.deviceGeneration(),
                                 this.visualProbePreTorchFieldGeneration,
                                 this.visualProbePreTorchSourceTick
-                        )) {
+                        ) : true)) {
                             fail(minecraft, "GI visual probe capture lacks a current or retained post-torch all-cascade binding");
+                            return;
+                        }
+                        if (!visualProbeBindingCountersPass(
+                                this.visualProbeMotionBaselineZeroBindings,
+                                this.visualProbeMotionBaselineFieldBindings,
+                                captureReceipt.terrainZeroBindings(),
+                                captureReceipt.terrainFieldBindings(),
+                                captureReceipt.terrainBindings(),
+                                GiLiveRuntime.latestTerrainAllCascadeBindingIsUsable(
+                                        captureReceipt, GiLiveRuntime.deviceGeneration()
+                                )
+                        )) {
+                            fail(minecraft, "GI visual probe stationary/motion capture lacks a no-zero field-binding advance: "
+                                    + giG6CensusSummary(captureReceipt, GiLiveRuntime.deviceGeneration()));
                             return;
                         }
                         receiptKind = currentReceipt ? "G6_CURRENT" : "G6_RETAINED";
@@ -1420,7 +1662,7 @@ public final class MetalFxBenchmarkController {
                     }
                     if (minecraft.level == null
                             || !visualProbeRigMatches(minecraft.level, visualProbe)
-                            || !minecraft.level.getBlockState(visualProbe.torchEpoch().position()).is(Blocks.TORCH)) {
+                            || !visualProbeConfirmedSourceState(minecraft.level, visualProbe)) {
                         fail(minecraft, "GI visual probe lacks its synchronized rig or torch state");
                         return;
                     }
@@ -1428,17 +1670,28 @@ public final class MetalFxBenchmarkController {
                         fail(minecraft, "GI visual probe terrain rebuild is still pending");
                         return;
                     }
-                    Screenshot.grab(minecraft, false);
+                    if (this.captureScreenshots) Screenshot.grab(minecraft, false);
+                    String imageCaptureFailure = captureVisualImageProbe(
+                            minecraft, visualProbe, visualProbe.captureIndex(this.measuredFrames)
+                    );
+                    if (imageCaptureFailure != null) {
+                        fail(minecraft, imageCaptureFailure);
+                        return;
+                    }
                     Metallum.LOGGER.info(
                             "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_SCREENSHOT index={} "
-                                    + "phase=TORCH_ON measured_frame={} ready_frame={} "
+                                    + "phase=TORCH_ON pose_phase={} measured_frame={} pose_frame={} pose_match=true ready_frame={} "
                                     + "capture_after_ready_frames={} rig={} "
                                     + "direct_path=OCCLUDED bounce_path=OPEN receipt={} "
                                     + "field_generation={} source_tick={} ready_mask={} "
                                     + "zero_before={} zero_now={} field_before={} field_now={} "
-                                    + "camera_pose={},{},{};{},{}",
+                                    + "camera_pose={},{},{};{},{} camera_eye={},{},{} "
+                                    + "reflector={} source={}",
                             visualProbe.captureIndex(this.measuredFrames),
+                            this.measuredFrames < visualProbe.orbitStartFrame()
+                                    ? "STATIONARY_XPLUS" : "MOTION_XPLUS",
                             this.measuredFrames,
+                            this.visualProbePreparedPoseFrame,
                             this.visualProbeReadyMeasuredFrame,
                             this.measuredFrames - this.visualProbeReadyMeasuredFrame,
                             visualProbe.rigId(), receiptKind,
@@ -1450,8 +1703,15 @@ public final class MetalFxBenchmarkController {
                             captureReceipt == null ? 0L : this.visualProbeMotionBaselineFieldBindings,
                             captureReceipt == null ? 0L : captureReceipt.terrainFieldBindings(),
                             minecraft.player.getX(), minecraft.player.getY(), minecraft.player.getZ(),
-                            minecraft.player.getYRot(), minecraft.player.getXRot()
+                            minecraft.player.getYRot(), minecraft.player.getXRot(),
+                            minecraft.player.getX(), minecraft.player.getEyeY(), minecraft.player.getZ(),
+                            visualProbe.reflector(), visualProbe.sourceEnabled() ? "on" : "off"
                     );
+                }
+                String visualVideoFailure = driveVisualProbeVideoCapture(minecraft, visualProbe);
+                if (visualVideoFailure != null) {
+                    fail(minecraft, visualVideoFailure);
+                    return;
                 }
                 if (this.captureScreenshots
                         && this.fiValidationRequired
@@ -1465,6 +1725,7 @@ public final class MetalFxBenchmarkController {
                     );
                 }
                 if (this.measuredFrames >= this.measureFrames) {
+                    logSourcePresentationCensus();
                     if (this.route.visualProbe() != null
                             && GiLiveRuntime.isRequested()
                             && (!this.visualProbeMotionCompleted
@@ -1483,23 +1744,178 @@ public final class MetalFxBenchmarkController {
                         fail(minecraft, l6CoverageFailure);
                         return;
                     }
-                    if (this.fiValidationRequired
-                            && this.segmentIndex == this.sequence.size() - 1
-                            && !completeFiGeneratedValidation(minecraft)) {
-                        return;
+                    if (this.fiValidationRequired && this.segmentIndex == this.sequence.size() - 1) {
+                        String failure = this.fiMeasurement.finish();
+                        if (failure != null) {
+                            fail(minecraft, failure);
+                            return;
+                        }
                     }
-                    if (this.route != null && "nether-lava-stress-v1".equals(this.route.routeId())) {
+                    if (this.route != null && ("nether-lava-stress-v1".equals(this.route.routeId())
+                            || isPregeneratedNether())) {
                         Metallum.LOGGER.info(
                                 "METALLUM_BENCHMARK EVENT=NETHER_LAVA_TELEMETRY route={} {}",
                                 this.route.routeId(),
                                 com.metallum.client.lighting.AdvancedLightRegistry.getTelemetryString()
                         );
                     }
+                    TerrainBatchVolume.finish();
                     logSegmentEvent("MEASURE_END");
                     beginBoundaryCheck(minecraft, RouteCheckEvent.MEASURE_END);
                 }
             }
         }
+    }
+
+    private void logSourcePresentationCensus() {
+        StringJoiner dispositions = new StringJoiner(",");
+        for (SourcePresentationDisposition value : SourcePresentationDisposition.values()) {
+            dispositions.add(value.name().toLowerCase(Locale.ROOT) + "="
+                    + this.measurementSourceDispositions[value.ordinal()]);
+        }
+        StringJoiner preparationStatuses = new StringJoiner(",");
+        for (FrameInterpolationCommitBoundary.Status value : FrameInterpolationCommitBoundary.Status.values()) {
+            preparationStatuses.add(value.name().toLowerCase(Locale.ROOT) + "="
+                    + this.measurementSourcePreparationStatuses[value.ordinal()]);
+        }
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=SOURCE_PRESENT_CENSUS source_frames={} dispositions={} preparation_statuses={}",
+                java.util.Arrays.stream(this.measurementSourceDispositions).sum(),
+                dispositions,
+                preparationStatuses
+        );
+    }
+
+    private boolean advanceSpatialSourceCapSequence(final Minecraft minecraft) {
+        if (this.sourceCapSequence.isEmpty()
+                || this.measuredFrames - this.sourceCapPhaseStartFrame < this.sourceCapPhaseFrames) {
+            return true;
+        }
+        if (this.measuredFrames - this.sourceCapPhaseStartFrame != this.sourceCapPhaseFrames) {
+            fail(minecraft, "source-cap phase missed its exact 300-source-frame boundary");
+            return false;
+        }
+        if (!finishSpatialSourceCapPhase(minecraft)) {
+            return false;
+        }
+        if (this.sourceCapSequenceIndex + 1 >= this.sourceCapSequence.size()) {
+            return true;
+        }
+        this.sourceCapSequenceIndex++;
+        int nextCap = this.sourceCapSequence.get(this.sourceCapSequenceIndex);
+        minecraft.options.framerateLimit().set(nextCap);
+        minecraft.getFramerateLimitTracker().setFramerateLimit(nextCap);
+        this.expectedMaxFps = nextCap;
+        return beginSpatialSourceCapPhase(minecraft);
+    }
+
+    private boolean beginSpatialSourceCapPhase(final Minecraft minecraft) {
+        this.sourceCapPhaseStartFrame = this.measuredFrames;
+        this.sourceCapPhaseStartMonotonicNanos = System.nanoTime();
+        if ("1".equals(System.getenv("METALLUM_L2_TIMING_DETAIL"))) {
+            MetalNativeBridge.metallum_frame_interpolation_timed_interval_percentiles_reset_v1();
+        }
+        System.arraycopy(this.measurementSourceDispositions, 0,
+                this.sourceCapPhaseDispositionStart, 0, this.measurementSourceDispositions.length);
+        System.arraycopy(this.measurementSourcePreparationStatuses, 0,
+                this.sourceCapPhasePreparationStart, 0, this.measurementSourcePreparationStatuses.length);
+        try {
+            for (int index = 0; index < FI_SOURCE_CAP_PHASE_COUNTERS.length; index++) {
+                this.sourceCapPhaseCounterStart[index] =
+                        MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
+                                FI_SOURCE_CAP_PHASE_COUNTERS[index]);
+            }
+        } catch (RuntimeException | LinkageError unavailable) {
+            fail(minecraft, "source-cap phase telemetry counters are unavailable");
+            return false;
+        }
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=SOURCE_CAP_PHASE_START phase={} cap_fps={} source_frame_start={} phase_frames={} wallclock_unix_ms={} monotonic_nanos={}",
+                this.sourceCapSequenceIndex + 1,
+                this.sourceCapSequence.get(this.sourceCapSequenceIndex),
+                this.sourceCapPhaseStartFrame,
+                this.sourceCapPhaseFrames,
+                System.currentTimeMillis(),
+                this.sourceCapPhaseStartMonotonicNanos
+        );
+        return true;
+    }
+
+    private boolean finishSpatialSourceCapPhase(final Minecraft minecraft) {
+        long endedAt = System.nanoTime();
+        long intervalP50Nanos = 0;
+        long intervalP95Nanos = 0;
+        long intervalMaxNanos = 0;
+        long sourcePresentP50Nanos = 0;
+        long sourcePresentP95Nanos = 0;
+        long sourcePresentMaxNanos = 0;
+        if ("1".equals(System.getenv("METALLUM_L2_TIMING_DETAIL"))) {
+            intervalP50Nanos = MetalNativeBridge
+                    .metallum_frame_interpolation_timed_interval_percentile_v1(50);
+            intervalP95Nanos = MetalNativeBridge
+                    .metallum_frame_interpolation_timed_interval_percentile_v1(95);
+            intervalMaxNanos = MetalNativeBridge
+                    .metallum_frame_interpolation_timed_interval_percentile_v1(100);
+            sourcePresentP50Nanos = MetalNativeBridge
+                    .metallum_frame_interpolation_source_present_latency_percentile_v1(50);
+            sourcePresentP95Nanos = MetalNativeBridge
+                    .metallum_frame_interpolation_source_present_latency_percentile_v1(95);
+            sourcePresentMaxNanos = MetalNativeBridge
+                    .metallum_frame_interpolation_source_present_latency_percentile_v1(100);
+        }
+        long[] counterDeltas = new long[FI_SOURCE_CAP_PHASE_COUNTERS.length];
+        try {
+            for (int index = 0; index < FI_SOURCE_CAP_PHASE_COUNTERS.length; index++) {
+                long current = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
+                        FI_SOURCE_CAP_PHASE_COUNTERS[index]);
+                counterDeltas[index] = frameInterpolationTransportCounterDelta(
+                        this.sourceCapPhaseCounterStart[index], current);
+            }
+        } catch (RuntimeException | LinkageError unavailable) {
+            fail(minecraft, "source-cap phase telemetry counters became unavailable");
+            return false;
+        }
+        StringJoiner dispositions = new StringJoiner(",");
+        for (SourcePresentationDisposition value : SourcePresentationDisposition.values()) {
+            long count = this.measurementSourceDispositions[value.ordinal()]
+                    - this.sourceCapPhaseDispositionStart[value.ordinal()];
+            dispositions.add(value.name().toLowerCase(Locale.ROOT) + "=" + count);
+        }
+        StringJoiner preparationStatuses = new StringJoiner(",");
+        for (FrameInterpolationCommitBoundary.Status value : FrameInterpolationCommitBoundary.Status.values()) {
+            long count = this.measurementSourcePreparationStatuses[value.ordinal()]
+                    - this.sourceCapPhasePreparationStart[value.ordinal()];
+            preparationStatuses.add(value.name().toLowerCase(Locale.ROOT) + "=" + count);
+        }
+        StringJoiner nativeDeltas = new StringJoiner(",");
+        for (int index = 0; index < FI_SOURCE_CAP_PHASE_COUNTERS.length; index++) {
+            nativeDeltas.add(FI_SOURCE_CAP_PHASE_COUNTER_NAMES[index] + "=" + counterDeltas[index]);
+        }
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=SOURCE_CAP_PHASE_END phase={} cap_fps={} source_frame_start={} source_frame_end={} phase_frames={} wallclock_unix_ms={} monotonic_start_nanos={} monotonic_end_nanos={} elapsed_ms={} on_glass_p50_ms={} on_glass_p95_ms={} on_glass_max_ms={} source_present_latency_metric={} source_present_p50_ms={} source_present_p95_ms={} source_present_max_ms={} dispositions={} preparation_statuses={} native_deltas={}",
+                this.sourceCapSequenceIndex + 1,
+                this.sourceCapSequence.get(this.sourceCapSequenceIndex),
+                this.sourceCapPhaseStartFrame,
+                this.measuredFrames,
+                this.measuredFrames - this.sourceCapPhaseStartFrame,
+                System.currentTimeMillis(),
+                this.sourceCapPhaseStartMonotonicNanos,
+                endedAt,
+                (endedAt - this.sourceCapPhaseStartMonotonicNanos) / 1_000_000.0,
+                intervalP50Nanos / 1_000_000.0,
+                intervalP95Nanos / 1_000_000.0,
+                intervalMaxNanos / 1_000_000.0,
+                this.fiValidationRequired
+                        ? "FI_SOURCE_READY_TO_REAL_PRESENT"
+                        : "NOT_APPLICABLE_FI_DISABLED",
+                sourcePresentP50Nanos / 1_000_000.0,
+                sourcePresentP95Nanos / 1_000_000.0,
+                sourcePresentMaxNanos / 1_000_000.0,
+                dispositions,
+                preparationStatuses,
+                nativeDeltas
+        );
+        return true;
     }
 
     private void driveTorchEpoch(final Minecraft minecraft) {
@@ -1546,32 +1962,296 @@ public final class MetalFxBenchmarkController {
         if (config == null || minecraft.player == null) {
             return;
         }
+        double x = this.route.x();
+        double y = this.route.y();
+        double z = this.route.z();
+        float yaw = this.route.yaw();
+        float pitch = this.route.pitch();
         if (presentedFrame >= config.orbitStartFrame()
                 && presentedFrame < config.orbitEndFrame()) {
             double phase = (presentedFrame - config.orbitStartFrame())
                     * (Math.PI * 2.0D / config.orbitPeriodFrames());
-            double x = this.route.x() + config.orbitTranslationRadiusBlocks()
+            x += config.orbitTranslationRadiusBlocks()
                     * (Math.cos(phase) - 1.0D);
-            double z = this.route.z() + config.orbitTranslationRadiusBlocks()
+            z += config.orbitTranslationRadiusBlocks()
                     * Math.sin(phase);
-            float yaw = this.route.yaw()
-                    + (float) (Math.sin(phase) * config.orbitYawAmplitudeDegrees());
-            float pitch = Mth.clamp(
-                    this.route.pitch()
-                            + (float) (Math.sin(phase * 0.5D) * config.orbitPitchAmplitudeDegrees()),
-                    -90.0F,
-                    90.0F
+            yaw += (float) (Math.sin(phase) * config.orbitYawAmplitudeDegrees());
+            pitch = Mth.clamp(
+                    pitch + (float) (Math.sin(phase * 0.5D)
+                            * config.orbitPitchAmplitudeDegrees()),
+                    -90.0F, 90.0F
             );
-            minecraft.player.setPos(x, this.route.y(), z);
-            minecraft.player.xOld = x;
-            minecraft.player.yOld = this.route.y();
-            minecraft.player.zOld = z;
-            minecraft.player.setDeltaMovement(0.0D, 0.0D, 0.0D);
-            minecraft.player.setYRot(yaw);
-            minecraft.player.setXRot(pitch);
-            minecraft.player.yRotO = yaw;
-            minecraft.player.xRotO = pitch;
         }
+        minecraft.player.setPos(x, y, z);
+        // Camera.update uses Entity.getPosition(partialTick), which interpolates xo/yo/zo
+        // rather than only the renderer's xOld/yOld/zOld fields. Pin both pairs so the
+        // actual GameRenderer camera follows the declared pose on this rendered frame.
+        minecraft.player.xo = x;
+        minecraft.player.yo = y;
+        minecraft.player.zo = z;
+        minecraft.player.xOld = x;
+        minecraft.player.yOld = y;
+        minecraft.player.zOld = z;
+        minecraft.player.setDeltaMovement(0.0D, 0.0D, 0.0D);
+        minecraft.player.setYRot(yaw);
+        minecraft.player.setXRot(pitch);
+        minecraft.player.yRotO = yaw;
+        minecraft.player.xRotO = pitch;
+        this.visualProbePreparedPoseFrame = presentedFrame;
+        this.visualProbePreparedPoseX = x;
+        this.visualProbePreparedPoseY = y;
+        this.visualProbePreparedPoseZ = z;
+        this.visualProbePreparedPoseYaw = yaw;
+        this.visualProbePreparedPosePitch = pitch;
+    }
+
+    private boolean visualProbePreparedPoseMatches(
+            final Minecraft minecraft,
+            final int presentedFrame
+    ) {
+        if (minecraft.player == null || this.visualProbePreparedPoseFrame != presentedFrame) {
+            return false;
+        }
+        return Math.abs(minecraft.player.getX() - this.visualProbePreparedPoseX) <= 0.0001D
+                && Math.abs(minecraft.player.getY() - this.visualProbePreparedPoseY) <= 0.0001D
+                && Math.abs(minecraft.player.getZ() - this.visualProbePreparedPoseZ) <= 0.0001D
+                && Math.abs(Mth.wrapDegrees(
+                        minecraft.player.getYRot() - this.visualProbePreparedPoseYaw
+                )) <= 0.001F
+                && Math.abs(minecraft.player.getXRot() - this.visualProbePreparedPosePitch)
+                        <= 0.001F;
+    }
+
+    private boolean driveVisualImageProbeLifecycle(final Minecraft minecraft) {
+        if (visualImageProbeLifecycleComplete(
+                GiVisualImageProbe.enabled(), this.visualImageProbeArtifactsValidated
+        )) return true;
+        if (!this.visualProbeVideoResolved) {
+            String videoFlag = System.getenv("METALLUM_GI_VISUAL_VIDEO");
+            if (videoFlag == null || videoFlag.equals("0")) {
+                this.visualProbeVideoEnabled = false;
+            } else if (videoFlag.equals("1")) {
+                this.visualProbeVideoEnabled = true;
+            } else {
+                fail(minecraft, "METALLUM_GI_VISUAL_VIDEO must be 0 or 1");
+                return false;
+            }
+            this.visualProbeVideoResolved = true;
+        }
+        if (this.route == null || this.route.visualProbe() == null) {
+            fail(minecraft, "GI raw image probe is only valid on the isolated GI visual fixture");
+            return false;
+        }
+        if (this.visualImageProbe != null && this.visualImageProbe.failure() != null) {
+            fail(minecraft, "GI raw image probe failed: " + this.visualImageProbe.failure());
+            return false;
+        }
+        if (this.visualImageProbe == null) {
+            if (this.segmentPhase != SegmentPhase.WARMUP) {
+                fail(minecraft, "GI raw image probe was not allocated during warm-up");
+                return false;
+            }
+            String directory = System.getenv("METALLUM_GI_VISUAL_IMAGE_DIR");
+            if (directory == null || directory.isBlank()) {
+                fail(minecraft, "METALLUM_GI_VISUAL_IMAGE_DIR is required when GI image probing is enabled");
+                return false;
+            }
+            try {
+                this.visualImageProbeDirectory = Path.of(directory).toAbsolutePath();
+                this.visualImageProbe = GiVisualImageProbe.create(
+                        RenderSystem.getDevice(), this.visualImageProbeDirectory
+                );
+                if (this.visualImageProbe == null) {
+                    fail(minecraft, "GI raw image probe was enabled but its staging buffer was not created");
+                    return false;
+                }
+                Metallum.LOGGER.info(
+                        "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_GPU_IMAGE_READY route={} directory={} capacity={} status=PASS",
+                        this.route.routeId(), this.visualImageProbeDirectory,
+                        GiVisualImageProbe.STAGING_BYTES
+                );
+            } catch (RuntimeException exception) {
+                fail(minecraft, "could not allocate GI raw image probe: " + exception);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean visualImageProbeLifecycleComplete(
+            final boolean enabled, final boolean artifactsValidated
+    ) {
+        return !enabled || artifactsValidated;
+    }
+
+    static boolean visualProbeVideoFrameIsScheduled(
+            final int measuredFrame, final int startFrame, final int endFrameExclusive,
+            final int stepFrames
+    ) {
+        return stepFrames > 0 && measuredFrame >= startFrame && measuredFrame < endFrameExclusive
+                && Math.floorMod(measuredFrame - startFrame, stepFrames) == 0;
+    }
+
+    private String captureVisualImageProbe(
+            final Minecraft minecraft, final VisualProbeConfig config, final int captureIndex
+    ) {
+        if (captureIndex != this.visualImageProbeCaptureCount + 1
+                || captureIndex < 1 || captureIndex > this.visualImageProbeLabels.length) {
+            return "GI raw image capture index is not the next exact fixture capture";
+        }
+        String label = "gi-" + (GiLiveRuntime.isRequested() ? "on" : "off")
+                + "-" + config.reflector() + "-" + (config.sourceEnabled() ? "on" : "off")
+                + "-" + String.format(Locale.ROOT, "%02d", captureIndex)
+                + "-" + this.sequence.get(this.segmentIndex).name().toLowerCase(Locale.ROOT);
+        String failure = submitVisualImageProbe(minecraft, config, label, captureIndex, "fixed");
+        if (failure != null) return failure;
+        this.visualImageProbeLabels[captureIndex - 1] = label;
+        this.visualImageProbeCaptureCount++;
+        return null;
+    }
+
+    /**
+     * Optional, bounded motion preview. It reuses the single 128x128 staging allocation used
+     * by the four fixed captures, skipping a scheduled frame whenever the prior copy is pending.
+     */
+    private String driveVisualProbeVideoCapture(
+            final Minecraft minecraft, final VisualProbeConfig config
+    ) {
+        if (!this.visualProbeVideoEnabled || config == null || !GiVisualImageProbe.enabled()
+                || !visualProbeVideoFrameIsScheduled(
+                this.measuredFrames, VISUAL_PROBE_VIDEO_START_FRAME,
+                VISUAL_PROBE_VIDEO_END_FRAME, VISUAL_PROBE_VIDEO_STEP_FRAMES
+        )) return null;
+        if (this.visualProbeVideoCaptureCount + this.visualProbeVideoSkippedPending
+                + this.visualProbeVideoSkippedFixedCapture >= this.visualProbeVideoFrames.length) {
+            return "GI visual motion preview exceeded its fixed 40-frame schedule";
+        }
+        if (config.captureIndex(this.measuredFrames) > 0) {
+            this.visualProbeVideoSkippedFixedCapture++;
+            return null;
+        }
+        if (this.visualImageProbe == null || this.visualImageProbe.pending()) {
+            this.visualProbeVideoSkippedPending++;
+            return null;
+        }
+        if (this.visualImageProbe.failure() != null) {
+            return "GI visual motion preview probe failed: " + this.visualImageProbe.failure();
+        }
+        if (!visualProbePreparedPoseMatches(minecraft, this.measuredFrames)) {
+            return "GI visual motion preview camera did not match the prepared rendered pose";
+        }
+        if (minecraft.level == null || !visualProbeRigMatches(minecraft.level, config)
+                || !visualProbeConfirmedSourceState(minecraft.level, config)
+                || !minecraft.levelRenderer.hasRenderedAllSections()) {
+            return "GI visual motion preview lost its synchronized fixture or terrain";
+        }
+        GiLiveRuntime.FinalSnapshot snapshot = null;
+        if (GiLiveRuntime.isRequested()) {
+            snapshot = GiLiveRuntime.finalSnapshot();
+            if (!visualProbeCurrentAllCascadeReceipt(snapshot, GiLiveRuntime.deviceGeneration())
+                    || !visualProbeBindingCountersPass(
+                    this.visualProbeMotionBaselineZeroBindings,
+                    this.visualProbeMotionBaselineFieldBindings,
+                    snapshot.terrainZeroBindings(), snapshot.terrainFieldBindings(),
+                    snapshot.terrainBindings(), GiLiveRuntime.latestTerrainAllCascadeBindingIsUsable(
+                            snapshot, GiLiveRuntime.deviceGeneration()
+                    ))) {
+                return "GI visual motion preview lacks a current no-zero all-cascade field binding";
+            }
+        }
+        int index = this.visualProbeVideoCaptureCount + 1;
+        String label = "motion-" + config.reflector() + "-"
+                + (config.sourceEnabled() ? "on" : "off") + "-f"
+                + String.format(Locale.ROOT, "%04d", this.measuredFrames);
+        String failure = submitVisualImageProbe(minecraft, config, label, index, "video");
+        if (failure != null) return failure;
+        this.visualProbeVideoFrames[this.visualProbeVideoCaptureCount] = this.measuredFrames;
+        this.visualProbeVideoLabels[this.visualProbeVideoCaptureCount] = label;
+        this.visualProbeVideoCaptureCount++;
+        return null;
+    }
+
+    private String submitVisualImageProbe(
+            final Minecraft minecraft, final VisualProbeConfig config,
+            final String label, final int captureIndex, final String captureKind
+    ) {
+        if (!GiVisualImageProbe.enabled()) return null;
+        if (this.visualImageProbe == null || this.visualImageProbe.failure() != null) {
+            return "GI raw image probe is unavailable at its scheduled capture";
+        }
+        if (this.visualImageProbe.pending()) {
+            return "previous GI raw image capture is still pending at the next scheduled frame";
+        }
+        var target = minecraft.gameRenderer.mainRenderTarget();
+        var source = target.getColorTexture();
+        if (source == null || source.getFormat() != GpuFormat.RGBA16_FLOAT
+                || target.width < GiVisualImageProbe.MAX_EDGE
+                || target.height < GiVisualImageProbe.MAX_EDGE) {
+            return "GI raw image capture requires the actual RGBA16F scene target";
+        }
+        var camera = minecraft.gameRenderer.mainCamera();
+        var cameraPosition = camera.position();
+        if (!visualProbeActualCameraMatchesPlayer(minecraft, camera)) {
+            return "GI raw image capture camera differs from its prepared first-person player pose";
+        }
+        GiLiveRuntime.FinalSnapshot snapshot = GiLiveRuntime.isRequested()
+                ? GiLiveRuntime.finalSnapshot() : null;
+        String component = GiLiveReceiverShaderPatcher.visualProbeComponent();
+        int sourceEncoding = component == null
+                ? HdrSceneState.sourceEncoding().nativeValue(true) : 2;
+        long captureNanos = System.nanoTime();
+        Map<String, Object> fieldIdentity = Map.ofEntries(
+                Map.entry("capture_kind", captureKind),
+                Map.entry("capture_index", captureIndex),
+                Map.entry("capture_nanos", captureNanos),
+                Map.entry("reflector", config.reflector()),
+                Map.entry("source", config.sourceEnabled() ? "on" : "off"),
+                Map.entry("component", component == null ? "none" : component),
+                Map.entry("gi_enabled", GiLiveRuntime.isRequested()),
+                Map.entry("device_generation", snapshot == null ? 0L : snapshot.deviceGeneration()),
+                Map.entry("field_generation", snapshot == null ? 0L : snapshot.fieldGeneration()),
+                Map.entry("source_tick", snapshot == null ? -1L : snapshot.sourceTick()),
+                Map.entry("ready_mask", snapshot == null ? 0 : snapshot.readyMask()),
+                Map.entry("latest_terrain_submit", snapshot == null ? -1L : snapshot.latestTerrainSubmitIndex()),
+                Map.entry("latest_terrain_ready_mask", snapshot == null ? 0 : snapshot.latestTerrainReadyMask()),
+                Map.entry("latest_terrain_visible_mask", snapshot == null ? 0 : snapshot.latestTerrainVisibleMask()),
+                Map.entry("latest_exact_mask_nonzero", snapshot != null && snapshot.latestTerrainExactMaskNonzero()),
+                Map.entry("latest_terrain_field_generation", snapshot == null ? 0L : snapshot.latestTerrainFieldGeneration()),
+                Map.entry("latest_terrain_source_tick", snapshot == null ? -1L : snapshot.latestTerrainSourceTick())
+        );
+        GiVisualImageProbe.CaptureIdentity identity = new GiVisualImageProbe.CaptureIdentity(
+                label, this.measuredFrames,
+                cameraPosition.x, cameraPosition.y, cameraPosition.z,
+                camera.yaw(), camera.xRot(), sourceEncoding, fieldIdentity
+        );
+        int x = target.width / 2 - GiVisualImageProbe.MAX_EDGE / 2;
+        int y = target.height / 2 - GiVisualImageProbe.MAX_EDGE / 2;
+        if (!this.visualImageProbe.capture(source, x, y,
+                GiVisualImageProbe.MAX_EDGE, GiVisualImageProbe.MAX_EDGE, identity)) {
+            return "GI raw image capture could not submit its asynchronous scene copy";
+        }
+        String event = "video".equals(captureKind)
+                ? "GI_VISUAL_PROBE_VIDEO_FRAME" : "GI_VISUAL_PROBE_GPU_IMAGE";
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT={} route={} label={} index={} frame={} nanos={} component={} encoding={} crop={},{}+{}x{} camera={},{},{};{},{} status=SUBMITTED",
+                event, this.route.routeId(), label, captureIndex, this.measuredFrames,
+                captureNanos, component == null ? "none" : component, sourceEncoding, x, y,
+                GiVisualImageProbe.MAX_EDGE, GiVisualImageProbe.MAX_EDGE,
+                cameraPosition.x, cameraPosition.y, cameraPosition.z, camera.yaw(), camera.xRot()
+        );
+        return null;
+    }
+
+    private boolean visualProbeActualCameraMatchesPlayer(
+            final Minecraft minecraft, final net.minecraft.client.Camera camera
+    ) {
+        if (minecraft.player == null || camera == null) return false;
+        var position = camera.position();
+        return Math.abs(position.x - minecraft.player.getX()) <= 0.00001D
+                && Math.abs(position.y - minecraft.player.getEyeY()) <= 0.00001D
+                && Math.abs(position.z - minecraft.player.getZ()) <= 0.00001D
+                && Math.abs(Mth.wrapDegrees(camera.yaw() - minecraft.player.getYRot())) <= 0.0001F
+                && Math.abs(camera.xRot() - minecraft.player.getXRot()) <= 0.0001F;
     }
 
     /**
@@ -1585,26 +2265,27 @@ public final class MetalFxBenchmarkController {
         }
         if (this.measuredFrames == config.orbitStartFrame() - 1) {
             GiLiveRuntime.FinalSnapshot baseline = GiLiveRuntime.finalSnapshot();
-            if (!visualProbeCurrentAllCascadeReceipt(
+        if (!visualProbeCurrentAllCascadeReceipt(
                     baseline, GiLiveRuntime.deviceGeneration())) {
                 fail(minecraft, "GI visual probe motion lacks a current all-cascade baseline");
                 return;
             }
-            if (baseline.terrainBindings()
-                    != baseline.terrainZeroBindings() + baseline.terrainFieldBindings()) {
-                fail(minecraft, "GI visual probe terrain binding counters are inconsistent");
+            if (!visualProbeBindingCountersPass(
+                    this.visualProbeMotionBaselineZeroBindings,
+                    this.visualProbeMotionBaselineFieldBindings,
+                    baseline.terrainZeroBindings(), baseline.terrainFieldBindings(),
+                    baseline.terrainBindings(), true
+            )) {
+                fail(minecraft, "GI visual probe motion did not preserve its readiness binding baseline");
                 return;
             }
-            this.visualProbeMotionBaselineBindings = baseline.terrainBindings();
-            this.visualProbeMotionBaselineZeroBindings = baseline.terrainZeroBindings();
-            this.visualProbeMotionBaselineFieldBindings = baseline.terrainFieldBindings();
             Metallum.LOGGER.info(
                     "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_MOTION_BEGIN route={} rig={} "
                             + "next_measured_frame={} bindings={} zero_bindings={} "
-                            + "field_bindings={} status=PASS",
+                            + "field_bindings={} baseline_frame={} status=PASS",
                     this.route.routeId(), config.rigId(), config.orbitStartFrame(),
                     baseline.terrainBindings(), baseline.terrainZeroBindings(),
-                    baseline.terrainFieldBindings()
+                    baseline.terrainFieldBindings(), this.visualProbeReadyMeasuredFrame
             );
             return;
         }
@@ -1613,14 +2294,14 @@ public final class MetalFxBenchmarkController {
             return;
         }
         GiLiveRuntime.FinalSnapshot snapshot = GiLiveRuntime.finalSnapshot();
-        boolean countersConsistent = snapshot.terrainBindings()
-                == snapshot.terrainZeroBindings() + snapshot.terrainFieldBindings();
+        boolean countersValid = visualProbeBindingCountersPass(
+                this.visualProbeMotionBaselineZeroBindings,
+                this.visualProbeMotionBaselineFieldBindings,
+                snapshot.terrainZeroBindings(), snapshot.terrainFieldBindings(),
+                snapshot.terrainBindings(), true
+        );
         if (this.visualProbeMotionBaselineBindings < 0L
-                || !countersConsistent
-                || snapshot.terrainZeroBindings()
-                != this.visualProbeMotionBaselineZeroBindings
-                || snapshot.terrainFieldBindings()
-                <= this.visualProbeMotionBaselineFieldBindings
+                || !countersValid
                 || GiLiveRuntime.admissionState() != GiLiveRuntime.AdmissionState.READY
                 || !GiLiveRuntime.latestTerrainAllCascadeBindingIsUsable(
                 snapshot, GiLiveRuntime.deviceGeneration())) {
@@ -1628,7 +2309,7 @@ public final class MetalFxBenchmarkController {
                     + this.visualProbeMotionBaselineBindings
                     + " baseline_zero=" + this.visualProbeMotionBaselineZeroBindings
                     + " baseline_field=" + this.visualProbeMotionBaselineFieldBindings
-                    + " counters_consistent=" + countersConsistent
+                    + " counters_valid=" + countersValid
                     + " bindings=" + snapshot.terrainBindings()
                     + " zero=" + snapshot.terrainZeroBindings()
                     + " field_bindings=" + snapshot.terrainFieldBindings()
@@ -1671,6 +2352,39 @@ public final class MetalFxBenchmarkController {
             this.visualProbeReadyMeasuredFrame = this.torchEpochAppliedMeasuredFrame;
             return;
         }
+        if (!config.sourceEnabled()) {
+            if (visualProbeReadinessDeadlineExpired(
+                    this.measuredFrames, this.torchEpochAppliedMeasuredFrame)) {
+                fail(minecraft, "GI visual source-off G2 rig cells did not become known within 260 frames of AIR confirmation: "
+                        + visualProbeCpuCoverageSummary(minecraft));
+                return;
+            }
+            GiLiveRuntime.FinalSnapshot snapshot = GiLiveRuntime.finalSnapshot();
+            if (!visualProbeCurrentAllCascadeReceipt(snapshot, GiLiveRuntime.deviceGeneration())) return;
+            if (!visualProbeCpuSemanticCoverageKnown(minecraft)) {
+                if (this.visualProbeCpuCoverageWaitStartedMeasuredFrame < 0) {
+                    this.visualProbeCpuCoverageWaitStartedMeasuredFrame = this.measuredFrames;
+                    Metallum.LOGGER.info(
+                            "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_G2_WAIT route={} rig={} measured_frame={} source=off reason=exact_rig_cells_unknown status=WAIT",
+                            this.route.routeId(), config.rigId(), this.measuredFrames
+                    );
+                }
+                return;
+            }
+            String cpuChainFailure = verifyVisualProbeCpuChain(minecraft, config);
+            if (cpuChainFailure != null) {
+                fail(minecraft, cpuChainFailure);
+                return;
+            }
+            if (!recordVisualProbeBindingBaseline(minecraft, config, snapshot)) return;
+            this.visualProbeReadyMeasuredFrame = this.measuredFrames;
+            Metallum.LOGGER.info(
+                    "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_READY route={} rig={} measured_frame={} field_generation={} source_tick={} ready_mask={} exact_bind=true all_cascades=true reflector={} source=off status=PASS",
+                    this.route.routeId(), config.rigId(), this.visualProbeReadyMeasuredFrame,
+                    snapshot.fieldGeneration(), snapshot.sourceTick(), snapshot.readyMask(), config.reflector()
+            );
+            return;
+        }
         if (this.visualProbePreTorchFieldGeneration <= 0L || this.visualProbePreTorchSourceTick < 0L) {
             fail(minecraft, "GI visual probe lacks a current pre-torch G6 receipt");
             return;
@@ -1682,22 +2396,133 @@ public final class MetalFxBenchmarkController {
         }
         GiLiveRuntime.FinalSnapshot snapshot = GiLiveRuntime.finalSnapshot();
         long deviceGeneration = GiLiveRuntime.deviceGeneration();
-        if (!visualProbeCurrentPostTorchReceipt(
+        if (!visualProbeCurrentExpectedReceipt(
                 snapshot, deviceGeneration,
                 this.visualProbePreTorchFieldGeneration,
-                this.visualProbePreTorchSourceTick
+                this.visualProbePreTorchSourceTick, config
         )) return;
         String cpuChainFailure = verifyVisualProbeCpuChain(minecraft, config);
         if (cpuChainFailure != null) {
             fail(minecraft, cpuChainFailure);
             return;
         }
+        if (!recordVisualProbeBindingBaseline(minecraft, config, snapshot)) return;
         this.visualProbeReadyMeasuredFrame = this.measuredFrames;
         Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_READY route={} rig={} measured_frame={} field_generation={} source_tick={} ready_mask={} exact_bind=true all_cascades=true status=PASS",
+                "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_READY route={} rig={} measured_frame={} field_generation={} source_tick={} ready_mask={} exact_bind=true all_cascades=true reflector={} source=on status=PASS",
                 this.route.routeId(), config.rigId(), this.visualProbeReadyMeasuredFrame,
-                snapshot.fieldGeneration(), snapshot.sourceTick(), snapshot.readyMask()
+                snapshot.fieldGeneration(), snapshot.sourceTick(), snapshot.readyMask(), config.reflector()
         );
+    }
+
+    private boolean visualProbeCpuSemanticCoverageKnown(final Minecraft minecraft) {
+        if (minecraft.level == null) return false;
+        AdvancedLightRegistry registry = AdvancedLightRegistry.global();
+        Object worldIdentity = registry.activeWorldIdentityForGi();
+        if (worldIdentity != minecraft.level) return false;
+        GiSemanticController controller = GiSemanticController.global();
+        GiSemanticTransportFieldView field = controller.transportField(worldIdentity);
+        GiSemanticFieldSnapshot semantic = controller.fieldSnapshot(worldIdentity);
+        if (field == null || semantic == null || !field.world().equals(semantic.world())
+                || field.clipmapGeneration() != semantic.clipmapGeneration()
+                || field.paletteGeneration() != semantic.paletteGeneration()
+                || field.contentGeneration() != semantic.contentGeneration()) {
+            return false;
+        }
+        int torch = semantic.cellIndexForWorld(0, 80, 75, -112);
+        int reflector = semantic.cellIndexForWorld(0, 84, 77, -110);
+        int white = semantic.cellIndexForWorld(0, 82, 77, -110);
+        int empty = semantic.cellIndexForWorld(0, 83, 77, -110);
+        int baffle = semantic.cellIndexForWorld(0, 81, 76, -111);
+        return visualProbeSemanticCellsKnown(
+                torch, torch < 0 ? GiSemanticValidity.UNKNOWN : semantic.validity(torch),
+                reflector, reflector < 0 ? GiSemanticValidity.UNKNOWN : semantic.validity(reflector),
+                white, white < 0 ? GiSemanticValidity.UNKNOWN : semantic.validity(white),
+                empty, empty < 0 ? GiSemanticValidity.UNKNOWN : semantic.validity(empty),
+                baffle, baffle < 0 ? GiSemanticValidity.UNKNOWN : semantic.validity(baffle)
+        );
+    }
+
+    private String visualProbeCpuCoverageSummary(final Minecraft minecraft) {
+        if (minecraft.level == null) return "level=absent";
+        Object worldIdentity = AdvancedLightRegistry.global().activeWorldIdentityForGi();
+        if (worldIdentity != minecraft.level) return "world_identity=current_level_mismatch";
+        GiSemanticFieldSnapshot semantic = GiSemanticController.global().fieldSnapshot(worldIdentity);
+        if (semantic == null) return "semantic_snapshot=absent";
+        return "generation=" + semantic.contentGeneration()
+                + " origin=" + java.util.Arrays.toString(semantic.origins())
+                + " torch=" + visualProbeSemanticCellSummary(semantic, 80, 75, -112)
+                + " reflector=" + visualProbeSemanticCellSummary(semantic, 84, 77, -110)
+                + " white=" + visualProbeSemanticCellSummary(semantic, 82, 77, -110)
+                + " empty=" + visualProbeSemanticCellSummary(semantic, 83, 77, -110)
+                + " baffle=" + visualProbeSemanticCellSummary(semantic, 81, 76, -111);
+    }
+
+    private static String visualProbeSemanticCellSummary(
+            final GiSemanticFieldSnapshot semantic, final int x, final int y, final int z
+    ) {
+        int cell = semantic.cellIndexForWorld(0, x, y, z);
+        return cell < 0 ? "outside" : cell + ":" + semantic.validity(cell);
+    }
+
+    static boolean visualProbeSemanticCellsKnown(
+            final int torchIndex, final GiSemanticValidity torch,
+            final int reflectorIndex, final GiSemanticValidity reflector,
+            final int whiteIndex, final GiSemanticValidity white,
+            final int emptyIndex, final GiSemanticValidity empty,
+            final int baffleIndex, final GiSemanticValidity baffle
+    ) {
+        return knownSemanticCell(torchIndex, torch)
+                && knownSemanticCell(reflectorIndex, reflector)
+                && knownSemanticCell(whiteIndex, white)
+                && knownSemanticCell(emptyIndex, empty)
+                && knownSemanticCell(baffleIndex, baffle);
+    }
+
+    private static boolean knownSemanticCell(
+            final int index, final GiSemanticValidity validity
+    ) {
+        return index >= 0 && validity != null && validity != GiSemanticValidity.UNKNOWN;
+    }
+
+    private boolean recordVisualProbeBindingBaseline(
+            final Minecraft minecraft,
+            final VisualProbeConfig config,
+            final GiLiveRuntime.FinalSnapshot snapshot
+    ) {
+        if (snapshot == null || snapshot.terrainBindings() <= 0L
+                || snapshot.terrainFieldBindings() <= 0L
+                || snapshot.terrainBindings() != snapshot.terrainZeroBindings()
+                + snapshot.terrainFieldBindings()
+                || !visualProbeCurrentAllCascadeReceipt(snapshot, GiLiveRuntime.deviceGeneration())) {
+            fail(minecraft, "GI visual probe readiness lacks a current field-binding baseline");
+            return false;
+        }
+        this.visualProbeMotionBaselineBindings = snapshot.terrainBindings();
+        this.visualProbeMotionBaselineZeroBindings = snapshot.terrainZeroBindings();
+        this.visualProbeMotionBaselineFieldBindings = snapshot.terrainFieldBindings();
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_BINDING_BASELINE route={} rig={} measured_frame={} bindings={} zero_bindings={} field_bindings={} status=PASS",
+                this.route.routeId(), config.rigId(), this.measuredFrames,
+                snapshot.terrainBindings(), snapshot.terrainZeroBindings(),
+                snapshot.terrainFieldBindings()
+        );
+        return true;
+    }
+
+    static boolean visualProbeBindingCountersPass(
+            final long baselineZeroBindings,
+            final long baselineFieldBindings,
+            final long currentZeroBindings,
+            final long currentFieldBindings,
+            final long currentBindings,
+            final boolean latestBindingUsable
+    ) {
+        return baselineZeroBindings >= 0L && baselineFieldBindings >= 0L
+                && currentZeroBindings == baselineZeroBindings
+                && currentFieldBindings > baselineFieldBindings
+                && currentBindings == currentZeroBindings + currentFieldBindings
+                && latestBindingUsable;
     }
 
     /**
@@ -1729,10 +2554,10 @@ public final class MetalFxBenchmarkController {
         }
         if (this.visualProbeGpuDirectProbeRequestedMeasuredFrame < 0) {
             GiLiveRuntime.FinalSnapshot snapshot = GiLiveRuntime.finalSnapshot();
-            if (!visualProbeCurrentPostTorchReceipt(
+            if (!visualProbeCurrentExpectedReceipt(
                     snapshot, GiLiveRuntime.deviceGeneration(),
                     this.visualProbePreTorchFieldGeneration,
-                    this.visualProbePreTorchSourceTick
+                    this.visualProbePreTorchSourceTick, config
             )) {
                 return;
             }
@@ -1785,24 +2610,46 @@ public final class MetalFxBenchmarkController {
             return;
         }
         int latencyFrames = this.measuredFrames - this.visualProbeGpuDirectProbeRequestedMeasuredFrame;
-        if (!visualProbeGpuDirectProbePasses(capture)) {
+        if (!visualProbeGpuDirectProbePasses(capture, config)) {
             fail(minecraft, "GI visual probe G3 GPU direct probe did not prove direct red source/geometry: "
                     + visualProbeGpuDirectProbeSummary(capture));
             return;
         }
+        GiDirectSourceGpuResources.DebugProbeSample reflectorSample = capture.samples()[1];
+        float[] strongestFace = reflectorSample.strongestFaceRgb();
+        this.visualProbeIncidentRed = strongestFace[0];
+        this.visualProbeIncidentGreen = strongestFace[1];
+        this.visualProbeIncidentBlue = strongestFace[2];
         this.visualProbeGpuDirectProbeCompleted = true;
         Metallum.LOGGER.info(
                 "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_GPU_DIRECT route={} rig={} "
                         + "measured_frame={} requested_frame={} latency_frames={} identity={} "
-                        + "red_direct=true red_dominates=true white=OCCLUDED baffle=SOLID empty=AIR {} status=PASS",
+                        + "red_direct={} red_dominates={} white=OCCLUDED baffle=SOLID empty=AIR "
+                        + "reflector={} source={} {} status=PASS",
                 this.route.routeId(), config.rigId(), this.measuredFrames,
                 this.visualProbeGpuDirectProbeRequestedMeasuredFrame, latencyFrames,
-                visualProbeGpuDirectProbeIdentity(capture), visualProbeGpuDirectProbeSamples(capture)
+                visualProbeGpuDirectProbeIdentity(capture), config.sourceEnabled(), config.sourceEnabled(),
+                config.reflector(), config.sourceEnabled() ? "on" : "off",
+                visualProbeGpuDirectProbeSamples(capture)
         );
     }
 
     static boolean visualProbeGpuDirectProbePasses(
             final GiDirectSourceGpuResources.DebugProbeCapture capture
+    ) {
+        return visualProbeGpuDirectProbePasses(capture, null);
+    }
+
+    static boolean visualProbeGpuDirectProbePasses(
+            final GiDirectSourceGpuResources.DebugProbeCapture capture,
+            final VisualProbeConfig config
+    ) {
+        return visualProbeGpuDirectProbePasses(capture, config == null || config.sourceEnabled());
+    }
+
+    static boolean visualProbeGpuDirectProbePasses(
+            final GiDirectSourceGpuResources.DebugProbeCapture capture,
+            final boolean sourceEnabled
     ) {
         if (capture == null || capture.sampleValidMask() != 0x7F || capture.samples().length != 7) {
             return false;
@@ -1824,30 +2671,33 @@ public final class MetalFxBenchmarkController {
         GiDirectSourceGpuResources.DebugProbeSample red = samples[1];
         GiDirectSourceGpuResources.DebugProbeSample baffle = samples[2];
         GiDirectSourceGpuResources.DebugProbeSample empty = samples[3];
-        return white.geometryState() == GiDirectSourceGpuResources.GEOMETRY_CONTENT
+        boolean geometryPasses = white.geometryState() == GiDirectSourceGpuResources.GEOMETRY_CONTENT
                 && red.geometryState() == GiDirectSourceGpuResources.GEOMETRY_CONTENT
                 && baffle.geometryState() == GiDirectSourceGpuResources.GEOMETRY_CONTENT
                 && empty.geometryState() == GiDirectSourceGpuResources.GEOMETRY_EMPTY
                 // The white receiver is physically occluded from the torch.  A nonzero direct
                 // term here would make a later red bounce result non-causal.
-                && directProbeIsZero(white)
-                && red.directAlpha() > 0.0F
-                && red.directRed() > 0.0F && red.directRed() > red.directGreen()
-                && red.directRed() > red.directBlue();
+                && directProbeIsZero(white);
+        if (!geometryPasses) return false;
+        if (!sourceEnabled) {
+            for (GiDirectSourceGpuResources.DebugProbeSample sample : samples) {
+                if (!directProbeIsZero(sample)) return false;
+            }
+            return true;
+        }
+        return red.hasRedDominantFace();
     }
 
     private static boolean directProbeSampleIsFinite(
             final GiDirectSourceGpuResources.DebugProbeSample sample
     ) {
-        return Float.isFinite(sample.directRed()) && Float.isFinite(sample.directGreen())
-                && Float.isFinite(sample.directBlue()) && Float.isFinite(sample.directAlpha());
+        return sample.directFacesAreFinite();
     }
 
     private static boolean directProbeIsZero(
             final GiDirectSourceGpuResources.DebugProbeSample sample
     ) {
-        return sample.directRed() == 0.0F && sample.directGreen() == 0.0F
-                && sample.directBlue() == 0.0F && sample.directAlpha() == 0.0F;
+        return sample.directFacesAreZero();
     }
 
     static boolean visualProbeGpuDirectProbeShouldRetry(final int status, final int attempts) {
@@ -1862,6 +2712,20 @@ public final class MetalFxBenchmarkController {
             final long preTorchFieldGeneration,
             final long preTorchSourceTick
     ) {
+        return visualProbeGpuDirectProbeMatchesCurrentReceipt(
+                capture, snapshot, deviceGeneration, preTorchFieldGeneration,
+                preTorchSourceTick, null
+        );
+    }
+
+    static boolean visualProbeGpuDirectProbeMatchesCurrentReceipt(
+            final GiDirectSourceGpuResources.DebugProbeCapture capture,
+            final GiLiveRuntime.FinalSnapshot snapshot,
+            final long deviceGeneration,
+            final long preTorchFieldGeneration,
+            final long preTorchSourceTick,
+            final VisualProbeConfig config
+    ) {
         return capture != null
                 && capture.worldGeneration() > 0L
                 && capture.clipmapGeneration() > 0L
@@ -1871,8 +2735,8 @@ public final class MetalFxBenchmarkController {
                 && capture.environmentEpoch() > 0L
                 && capture.nearOrigin().length == 3
                 && snapshot != null
-                && visualProbeCurrentPostTorchReceipt(
-                        snapshot, deviceGeneration, preTorchFieldGeneration, preTorchSourceTick
+                && visualProbeCurrentExpectedReceipt(
+                        snapshot, deviceGeneration, preTorchFieldGeneration, preTorchSourceTick, config
                 );
     }
 
@@ -1883,7 +2747,8 @@ public final class MetalFxBenchmarkController {
         return visualProbeGpuDirectProbeMatchesCurrentReceipt(
                 capture, snapshot, GiLiveRuntime.deviceGeneration(),
                 this.visualProbePreTorchFieldGeneration,
-                this.visualProbePreTorchSourceTick
+                this.visualProbePreTorchSourceTick,
+                this.route.visualProbe()
         );
     }
 
@@ -1912,9 +2777,8 @@ public final class MetalFxBenchmarkController {
                     .append(sample.worldX()).append(',').append(sample.worldY()).append(',')
                     .append(sample.worldZ()).append("/local=")
                     .append(sample.localX()).append(',').append(sample.localY()).append(',')
-                    .append(sample.localZ()).append("/direct=")
-                    .append(sample.directRed()).append(',').append(sample.directGreen()).append(',')
-                    .append(sample.directBlue()).append(',').append(sample.directAlpha())
+                    .append(sample.localZ()).append("/faces=")
+                    .append(sample.directFacesSummary())
                     .append("/geometry=").append(sample.geometryState())
                     .append("/flags=").append(sample.flags());
         }
@@ -1956,10 +2820,10 @@ public final class MetalFxBenchmarkController {
         }
         if (this.visualProbeGpuFieldProbeRequestedMeasuredFrame < 0) {
             GiLiveRuntime.FinalSnapshot snapshot = GiLiveRuntime.finalSnapshot();
-            if (!visualProbeCurrentPostTorchReceipt(
+            if (!visualProbeCurrentExpectedReceipt(
                     snapshot, GiLiveRuntime.deviceGeneration(),
                     this.visualProbePreTorchFieldGeneration,
-                    this.visualProbePreTorchSourceTick
+                    this.visualProbePreTorchSourceTick, config
             )) {
                 // A STALE readback is permitted to wait for the successor's exact tuple. The
                 // single wall-clock budget below still makes a non-converging successor fail.
@@ -2010,7 +2874,15 @@ public final class MetalFxBenchmarkController {
             return;
         }
         int latencyFrames = this.measuredFrames - this.visualProbeGpuFieldProbeRequestedMeasuredFrame;
-        if (!visualProbeGpuFieldProbePasses(capture)) {
+        if (!visualProbeGpuFieldProbePasses(
+                capture, config,
+                this.visualProbeReflectorAlbedoRed,
+                this.visualProbeReflectorAlbedoGreen,
+                this.visualProbeReflectorAlbedoBlue,
+                this.visualProbeIncidentRed,
+                this.visualProbeIncidentGreen,
+                this.visualProbeIncidentBlue
+        )) {
             fail(minecraft, "GI visual probe G6 GPU field probe did not prove sampleable colored bounce: "
                     + visualProbeGpuFieldProbeSummary(capture));
             return;
@@ -2019,16 +2891,74 @@ public final class MetalFxBenchmarkController {
         Metallum.LOGGER.info(
                 "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_GPU_FIELD route={} rig={} "
                         + "measured_frame={} requested_frame={} latency_frames={} identity={} "
-                        + "samples=7 c0_white_nonzero=true c0_red_nonzero=true red_dominates=true "
-                        + "baffle=DIAGNOSTIC sampleable=true {} status=PASS",
+                        + "samples=7 c0_white_nonzero={} c0_red_nonzero={} "
+                        + "expected_rgb={},{},{} measured_rgb={},{},{} "
+                        + "baffle=DIAGNOSTIC sampleable=true reflector={} source={} {} status=PASS",
                 this.route.routeId(), config.rigId(), this.measuredFrames,
                 this.visualProbeGpuFieldProbeRequestedMeasuredFrame, latencyFrames,
-                visualProbeGpuFieldProbeIdentity(capture), visualProbeGpuFieldProbeSamples(capture)
+                visualProbeGpuFieldProbeIdentity(capture),
+                hasNonzeroSh(capture.samples()[1]),
+                hasNonzeroSh(capture.samples()[3]),
+                config.sourceEnabled() ? this.visualProbeReflectorAlbedoRed * this.visualProbeIncidentRed : 0.0F,
+                config.sourceEnabled() ? this.visualProbeReflectorAlbedoGreen * this.visualProbeIncidentGreen : 0.0F,
+                config.sourceEnabled() ? this.visualProbeReflectorAlbedoBlue * this.visualProbeIncidentBlue : 0.0F,
+                capture.samples()[1].meanFaceChannel(0),
+                capture.samples()[1].meanFaceChannel(1),
+                capture.samples()[1].meanFaceChannel(2),
+                config.reflector(),
+                config.sourceEnabled() ? "on" : "off",
+                visualProbeGpuFieldProbeSamples(capture)
         );
     }
 
     static boolean visualProbeGpuFieldProbePasses(
             final GiLiveGpuResources.DebugProbeCapture capture
+    ) {
+        return visualProbeGpuFieldProbePasses(capture, null);
+    }
+
+    static boolean visualProbeGpuFieldProbePasses(
+            final GiLiveGpuResources.DebugProbeCapture capture,
+            final VisualProbeConfig config
+    ) {
+        return config == null
+                ? visualProbeGpuFieldProbePasses(capture, "red", true)
+                : visualProbeGpuFieldProbePasses(capture, config.reflector(), config.sourceEnabled());
+    }
+
+    static boolean visualProbeGpuFieldProbePasses(
+            final GiLiveGpuResources.DebugProbeCapture capture,
+            final VisualProbeConfig config,
+            final float albedoRed, final float albedoGreen, final float albedoBlue,
+            final float incidentRed, final float incidentGreen, final float incidentBlue
+    ) {
+        return config != null && visualProbeGpuFieldProbePasses(
+                capture, config.reflector(), config.sourceEnabled(),
+                albedoRed, albedoGreen, albedoBlue,
+                incidentRed, incidentGreen, incidentBlue
+        );
+    }
+
+    static boolean visualProbeGpuFieldProbePasses(
+            final GiLiveGpuResources.DebugProbeCapture capture,
+            final String reflector,
+            final boolean sourceEnabled
+    ) {
+        return visualProbeGpuFieldProbePasses(
+                capture, reflector, sourceEnabled,
+                "green".equals(reflector) ? 0.38F : "black".equals(reflector) ? 0.01F : 0.80F,
+                "green".equals(reflector) ? 0.52F : "black".equals(reflector) ? 0.01F : 0.12F,
+                "green".equals(reflector) ? 0.11F : "black".equals(reflector) ? 0.005F : 0.06F,
+                1.0F, 0.26F, 0.035F
+        );
+    }
+
+    static boolean visualProbeGpuFieldProbePasses(
+            final GiLiveGpuResources.DebugProbeCapture capture,
+            final String reflector,
+            final boolean sourceEnabled,
+            final float albedoRed, final float albedoGreen, final float albedoBlue,
+            final float incidentRed, final float incidentGreen, final float incidentBlue
     ) {
         if (capture == null || capture.readyMask() != GiLiveLayout.READY_MASK_ALL
                 || capture.receiverVisibleMask() != GiLiveLayout.READY_MASK_ALL
@@ -2043,7 +2973,8 @@ public final class MetalFxBenchmarkController {
                     || sample.worldX() != VISUAL_PROBE_GPU_FIELD_WORLD_XS[index]
                     || sample.worldY() != VISUAL_PROBE_GPU_FIELD_WORLD_YS[index]
                     || sample.worldZ() != VISUAL_PROBE_GPU_FIELD_WORLD_ZS[index]
-                    || sample.confidence() == 0 || sample.surfaceCoverage() == 0) {
+                    || sample.confidence() == 0 || sample.faceSupportMask() == 0
+                    || !visualProbeAllShFinite(sample)) {
                 return false;
             }
         }
@@ -2053,7 +2984,95 @@ public final class MetalFxBenchmarkController {
         // that raw L0 must therefore carry the reflector's red-dominant energy.
         // Samples 0 and 2 deliberately exercise adjacent geometry and may be
         // occluded by the conservative supercover rule.
-        return hasNonzeroSh(samples[1]) && hasRedDominance(samples[1]);
+        GiLiveGpuResources.DebugProbeSample receiver = samples[1];
+        if (!sourceEnabled) {
+            for (GiLiveGpuResources.DebugProbeSample sample : samples) {
+                if (!visualProbeAllShExactlyZero(sample)) return false;
+            }
+            return true;
+        }
+        return switch (reflector) {
+            case "red" -> hasNonzeroSh(receiver) && hasRedDominance(receiver)
+                    && visualProbeExpectedBounceColorMatches(receiver,
+                    albedoRed, albedoGreen, albedoBlue,
+                    incidentRed, incidentGreen, incidentBlue, 0.24F);
+            case "green" -> hasNonzeroSh(receiver)
+                    && visualProbeExpectedBounceColorMatches(receiver,
+                    albedoRed, albedoGreen, albedoBlue,
+                    incidentRed, incidentGreen, incidentBlue, 0.24F);
+            // Black concrete is a low-reflectance control, not an asserted perfect absorber.
+            case "black" -> hasNonzeroSh(receiver) && visualProbeHasLowShEnergy(receiver)
+                    && visualProbeExpectedBounceColorMatches(receiver,
+                    albedoRed, albedoGreen, albedoBlue,
+                    incidentRed, incidentGreen, incidentBlue, 0.24F);
+            default -> false;
+        };
+    }
+
+    static boolean visualProbeExpectedBounceColorMatches(
+            final GiLiveGpuResources.DebugProbeSample receiver,
+            final float albedoRed, final float albedoGreen, final float albedoBlue,
+            final float incidentRed, final float incidentGreen, final float incidentBlue,
+            final float maximumChannelFractionError
+    ) {
+        if (receiver == null || !Float.isFinite(maximumChannelFractionError)
+                || maximumChannelFractionError < 0.0F
+                || !finiteNonNegative(albedoRed) || !finiteNonNegative(albedoGreen)
+                || !finiteNonNegative(albedoBlue) || !finiteNonNegative(incidentRed)
+                || !finiteNonNegative(incidentGreen) || !finiteNonNegative(incidentBlue)) {
+            return false;
+        }
+        float expectedRed = albedoRed * incidentRed;
+        float expectedGreen = albedoGreen * incidentGreen;
+        float expectedBlue = albedoBlue * incidentBlue;
+        float expectedTotal = expectedRed + expectedGreen + expectedBlue;
+        float[] sh = receiver.faceIrradiance();
+        float measuredRed = receiver.meanFaceChannel(0);
+        float measuredGreen = receiver.meanFaceChannel(1);
+        float measuredBlue = receiver.meanFaceChannel(2);
+        float measuredTotal = measuredRed + measuredGreen + measuredBlue;
+        if (!Float.isFinite(expectedTotal) || expectedTotal <= 0.0F
+                || !Float.isFinite(measuredTotal) || measuredTotal <= 0.0F) return false;
+        return Math.abs(expectedRed / expectedTotal - measuredRed / measuredTotal)
+                        <= maximumChannelFractionError
+                && Math.abs(expectedGreen / expectedTotal - measuredGreen / measuredTotal)
+                        <= maximumChannelFractionError
+                && Math.abs(expectedBlue / expectedTotal - measuredBlue / measuredTotal)
+                        <= maximumChannelFractionError;
+    }
+
+    private static boolean finiteNonNegative(final float value) {
+        return Float.isFinite(value) && value >= 0.0F;
+    }
+
+    private static boolean visualProbeAllShExactlyZero(
+            final GiLiveGpuResources.DebugProbeSample sample
+    ) {
+        for (float coefficient : sample.faceIrradiance()) {
+            // All face irradiances are decoded from RGB9E5; zero is exactly representable.
+            if (coefficient != 0.0F) return false;
+        }
+        return true;
+    }
+
+    private static boolean visualProbeAllShFinite(
+            final GiLiveGpuResources.DebugProbeSample sample
+    ) {
+        for (float coefficient : sample.faceIrradiance()) {
+            if (!Float.isFinite(coefficient)) return false;
+        }
+        return true;
+    }
+
+    private static boolean visualProbeHasLowShEnergy(
+            final GiLiveGpuResources.DebugProbeSample sample
+    ) {
+        float maxAbs = 0.0F;
+        for (float coefficient : sample.faceIrradiance()) {
+            if (!Float.isFinite(coefficient)) return false;
+            maxAbs = Math.max(maxAbs, Math.abs(coefficient));
+        }
+        return maxAbs <= 0.01F;
     }
 
     static boolean visualProbeGpuFieldProbeShouldRetry(final int status, final int attempts) {
@@ -2062,16 +3081,17 @@ public final class MetalFxBenchmarkController {
     }
 
     private static boolean hasNonzeroSh(final GiLiveGpuResources.DebugProbeSample sample) {
-        for (float coefficient : sample.shCoefficients()) {
+        for (float coefficient : sample.faceIrradiance()) {
             if (coefficient != 0.0F) return true;
         }
         return false;
     }
 
-    /** The RGB L0 terms are raw FP16-decoded field values; no visual gain is applied here. */
+    /** The mean face RGB terms are raw RGB9E5-decoded field values; no visual gain is applied here. */
     private static boolean hasRedDominance(final GiLiveGpuResources.DebugProbeSample sample) {
-        float[] coefficients = sample.shCoefficients();
-        return coefficients[0] > coefficients[4] && coefficients[0] > coefficients[8];
+        float[] coefficients = sample.faceIrradiance();
+        return sample.meanFaceChannel(0) > sample.meanFaceChannel(1)
+                && sample.meanFaceChannel(0) > sample.meanFaceChannel(2);
     }
 
     private static String visualProbeGpuFieldProbeIdentity(
@@ -2100,7 +3120,7 @@ public final class MetalFxBenchmarkController {
         for (int index = 0; index < samples.length; index++) {
             if (index != 0) out.append(' ');
             GiLiveGpuResources.DebugProbeSample sample = samples[index];
-            float[] sh = sample.shCoefficients();
+            float[] sh = sample.faceIrradiance();
             out.append("sample").append(index)
                     .append("=c").append(sample.cascade())
                     .append('@').append(sample.worldX()).append(',')
@@ -2108,14 +3128,9 @@ public final class MetalFxBenchmarkController {
                     .append("/local=").append(sample.localX()).append(',')
                     .append(sample.localY()).append(',').append(sample.localZ())
                     .append("/flags=").append(sample.flags())
-                    .append("/sh_r=").append(sh[0]).append(',').append(sh[1])
-                    .append(',').append(sh[2]).append(',').append(sh[3])
-                    .append("/sh_g=").append(sh[4]).append(',').append(sh[5])
-                    .append(',').append(sh[6]).append(',').append(sh[7])
-                    .append("/sh_b=").append(sh[8]).append(',').append(sh[9])
-                    .append(',').append(sh[10]).append(',').append(sh[11])
+                    .append("/face_rgb=").append(Arrays.toString(sh))
                     .append("/confidence=").append(sample.confidence())
-                    .append("/coverage=").append(sample.surfaceCoverage());
+                    .append("/face_support_mask=").append(sample.faceSupportMask());
         }
         return out.toString();
     }
@@ -2196,8 +3211,11 @@ public final class MetalFxBenchmarkController {
                 break;
             }
         }
-        if (torch == null) {
+        if (torch == null && config.sourceEnabled()) {
             return "GI visual probe G3 reflector brick does not contain the synchronized torch source";
+        }
+        if (torch != null && !config.sourceEnabled()) {
+            return "GI visual source-off CPU chain found a hidden torch source in the reflector brick";
         }
 
         int[] origins = semantic.origins();
@@ -2233,10 +3251,22 @@ public final class MetalFxBenchmarkController {
                 || emptyCell == null || baffleCell == null) {
             return "GI visual probe CPU semantic cells left cascade zero";
         }
-        if (!torchCell.isContent()
+        boolean reflectorColorMatches = switch (config.reflector()) {
+            case "red" -> redCell.albedoRed() > redCell.albedoGreen()
+                    && redCell.albedoRed() > redCell.albedoBlue();
+            case "green" -> redCell.albedoGreen() > redCell.albedoRed()
+                    && redCell.albedoGreen() > redCell.albedoBlue();
+            case "black" -> redCell.albedoRed() + redCell.albedoGreen() + redCell.albedoBlue() < 4096;
+            default -> false;
+        };
+        boolean sourceStateMatches = config.sourceEnabled()
+                ? torchCell.isContent()
+                : torchCell.validity() == GiSemanticValidity.KNOWN_EMPTY
+                && torchCell.emissionRed() == 0 && torchCell.emissionGreen() == 0
+                && torchCell.emissionBlue() == 0 && selected == 0;
+        if (!sourceStateMatches
                 || !redCell.isContent() || redCell.occupancy() == 0
-                || redCell.coverage() == 0 || redCell.albedoRed() <= redCell.albedoGreen()
-                || redCell.albedoRed() <= redCell.albedoBlue()
+                || redCell.coverage() == 0 || !reflectorColorMatches
                 || redCell.faceNegX() == 0
                 || !whiteCell.isContent() || whiteCell.occupancy() == 0
                 || whiteCell.coverage() == 0 || whiteCell.albedoRed() == 0
@@ -2247,9 +3277,13 @@ public final class MetalFxBenchmarkController {
                 || !baffleCell.isContent() || baffleCell.occupancy() == 0
                 || baffleCell.coverage() == 0) {
             return "GI visual probe CPU semantic chain does not match the tracked one-bounce rig: "
-                    + "torch=" + torchCell + " red=" + redCell + " white=" + whiteCell
+                    + "torch=" + torchCell + " reflector=" + redCell + " white=" + whiteCell
                     + " empty=" + emptyCell + " baffle=" + baffleCell;
         }
+
+        this.visualProbeReflectorAlbedoRed = redCell.albedoRed() / 65535.0F;
+        this.visualProbeReflectorAlbedoGreen = redCell.albedoGreen() / 65535.0F;
+        this.visualProbeReflectorAlbedoBlue = redCell.albedoBlue() / 65535.0F;
 
         Metallum.LOGGER.info(
                 "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_CPU_CHAIN route={} rig={} "
@@ -2263,12 +3297,32 @@ public final class MetalFxBenchmarkController {
                 semantic.clipmapGeneration(), semantic.paletteGeneration(),
                 semantic.contentGeneration(), origins[0], origins[1], origins[2],
                 reflectorBrick, minX, minY, minZ, minX + span, minY + span, minZ + span,
-                selected, Long.toUnsignedString(torch.stableId()), torch.x(), torch.y(), torch.z(),
-                torch.radius(), torch.red(), torch.green(), torch.blue(), torch.intensity(),
+                selected, torch == null ? "none" : Long.toUnsignedString(torch.stableId()),
+                torch == null ? 0.0 : torch.x(), torch == null ? 0.0 : torch.y(), torch == null ? 0.0 : torch.z(),
+                torch == null ? 0.0 : torch.radius(), torch == null ? 0.0F : torch.red(),
+                torch == null ? 0.0F : torch.green(), torch == null ? 0.0F : torch.blue(),
+                torch == null ? 0.0F : torch.intensity(),
                 torchCell, redCell, whiteCell, emptyCell, baffleCell
         );
         Arrays.fill(this.visualProbeStaticSourceScratch, 0, selected, null);
         return null;
+    }
+
+    private static Block visualProbeReflector(final VisualProbeConfig config) {
+        return switch (config.reflector()) {
+            case "red" -> visualProbeRed();
+            case "green" -> visualProbeGreen();
+            case "black" -> visualProbeBlack();
+            default -> throw new IllegalArgumentException("unsupported GI visual reflector " + config.reflector());
+        };
+    }
+
+    private static boolean visualProbeConfirmedSourceState(
+            final Level level, final VisualProbeConfig config
+    ) {
+        return level != null && (config.sourceEnabled()
+                ? level.getBlockState(config.torchEpoch().position()).is(Blocks.TORCH)
+                : level.getBlockState(config.torchEpoch().position()).is(Blocks.AIR));
     }
 
     private static VisualProbeSemanticCell visualProbeSemanticCell(
@@ -2356,6 +3410,24 @@ public final class MetalFxBenchmarkController {
                 || snapshot.sourceTick() > preTorchSourceTick);
     }
 
+    private static boolean visualProbeCurrentExpectedReceipt(
+            final GiLiveRuntime.FinalSnapshot snapshot,
+            final long deviceGeneration,
+            final long preTorchFieldGeneration,
+            final long preTorchSourceTick,
+            final VisualProbeConfig config
+    ) {
+        return config == null
+                ? visualProbeCurrentPostTorchReceipt(
+                snapshot, deviceGeneration, preTorchFieldGeneration, preTorchSourceTick
+                )
+                : visualProbeCurrentAllCascadeReceipt(snapshot, deviceGeneration)
+                && (!config.sourceEnabled() || (preTorchFieldGeneration > 0L
+                && preTorchSourceTick >= 0L
+                && (snapshot.fieldGeneration() > preTorchFieldGeneration
+                || snapshot.sourceTick() > preTorchSourceTick)));
+    }
+
     /**
      * A moving capture may observe the post-torch field through a compatible remapped receiver
      * while its authoritative successor is still rebuilding. Readiness was already proven before
@@ -2383,6 +3455,13 @@ public final class MetalFxBenchmarkController {
         return measuredFrame > torchAppliedMeasuredFrame + VISUAL_PROBE_READY_TIMEOUT_FRAMES;
     }
 
+    /** The source-off visual arm confirms AIR and deliberately causes no world mutation. */
+    static boolean visualProbeAirNegativeControl(
+            final boolean visualProbeEnabled, final boolean sourceEnabled
+    ) {
+        return visualProbeEnabled && !sourceEnabled;
+    }
+
     private void beginTorchEpoch(
             final Minecraft minecraft,
             final TorchEpochConfig config
@@ -2408,9 +3487,15 @@ public final class MetalFxBenchmarkController {
 
         this.torchEpochRequested = true;
         this.torchEpochToken = ++this.nextTorchEpochToken;
-        TorchEpochTelemetry.begin(this.torchEpochToken);
-        SodiumRelightOracle.beginObservation(this.torchEpochToken);
-        SodiumRelightFastPath.beginObservation(this.torchEpochToken);
+        VisualProbeConfig visual = this.route.visualProbe();
+        boolean airNegativeControl = visualProbeAirNegativeControl(
+                visual != null, visual == null || visual.sourceEnabled()
+        );
+        if (!airNegativeControl) {
+            TorchEpochTelemetry.begin(this.torchEpochToken);
+            SodiumRelightOracle.beginObservation(this.torchEpochToken);
+            SodiumRelightFastPath.beginObservation(this.torchEpochToken);
+        }
         Metallum.LOGGER.info(
                 "METALLUM_BENCHMARK EVENT=TORCH_EPOCH_BEGIN route={} position={},{},{} measured_frame={} observation_frames={}",
                 this.route.routeId(),
@@ -2469,6 +3554,11 @@ public final class MetalFxBenchmarkController {
         if (!level.getBlockState(position.below()).is(Blocks.GRASS_BLOCK)) {
             return "TORCH_EPOCH support block is not grass_block";
         }
+        VisualProbeConfig visual = this.route.visualProbe();
+        if (visual != null && !visual.sourceEnabled()) {
+            return level.getBlockState(position).is(Blocks.AIR)
+                    ? null : "GI visual source-off marker found a non-air source cell";
+        }
         var torch = Blocks.TORCH.defaultBlockState();
         if (!torch.canSurvive(level, position)) {
             return "TORCH_EPOCH torch cannot survive at the tracked position";
@@ -2497,13 +3587,15 @@ public final class MetalFxBenchmarkController {
         this.torchEpochAppliedLogged = true;
         this.torchEpochAppliedMeasuredFrame = this.measuredFrames;
         Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=TORCH_EPOCH_APPLIED route={} position={},{},{} measured_frame={} requested_frame={}",
+                "METALLUM_BENCHMARK EVENT=TORCH_EPOCH_APPLIED route={} position={},{},{} measured_frame={} requested_frame={} source_state={} reflector={}",
                 this.route.routeId(),
                 config.x(),
                 config.y(),
                 config.z(),
                 this.torchEpochAppliedMeasuredFrame,
-                config.applyAfterMeasuredFrames()
+                config.applyAfterMeasuredFrames(),
+                this.route.visualProbe() == null ? "torch" : this.route.visualProbe().sourceEnabled() ? "torch" : "air-confirmed",
+                this.route.visualProbe() == null ? "none" : this.route.visualProbe().reflector()
         );
     }
 
@@ -2511,6 +3603,24 @@ public final class MetalFxBenchmarkController {
             final Minecraft minecraft,
             final TorchEpochConfig config
     ) {
+        VisualProbeConfig visual = this.route.visualProbe();
+        if (visual != null && !visual.sourceEnabled()) {
+            if (minecraft.level == null || !minecraft.level.getBlockState(config.position()).is(Blocks.AIR)) {
+                fail(minecraft, "GI visual source-off removal marker found a non-air source cell");
+                return;
+            }
+            this.torchEpochRemovalRequested = true;
+            this.torchEpochRemovalToken = ++this.nextTorchEpochToken;
+            this.completedTorchEpochToken = this.torchEpochRemovalToken;
+            this.torchEpochRemovedLogged = true;
+            this.torchEpochRemovedMeasuredFrame = this.measuredFrames;
+            Metallum.LOGGER.info(
+                    "METALLUM_BENCHMARK EVENT=TORCH_EPOCH_REMOVED route={} position={},{},{} measured_frame={} requested_frame={} source_state=air-confirmed reflector={}",
+                    this.route.routeId(), config.x(), config.y(), config.z(),
+                    this.torchEpochRemovedMeasuredFrame, config.removeAfterMeasuredFrames(), visual.reflector()
+            );
+            return;
+        }
         IntegratedServer server = minecraft.getSingleplayerServer();
         if (server == null) {
             fail(minecraft, "TORCH_TOGGLE requires an integrated singleplayer server");
@@ -2645,10 +3755,40 @@ public final class MetalFxBenchmarkController {
                 fail(minecraft, "TORCH_EPOCH placement did not complete inside its observation window");
                 return;
             }
-            if (!minecraft.level.getBlockState(config.position()).is(Blocks.TORCH)) {
+            VisualProbeConfig visual = this.route.visualProbe();
+            if (visual != null && !visual.sourceEnabled()) {
+                if (!minecraft.level.getBlockState(config.position()).is(Blocks.AIR)) {
+                    fail(minecraft, "GI visual source-off route did not retain air through its observation window");
+                    return;
+                }
+            } else if (!minecraft.level.getBlockState(config.position()).is(Blocks.TORCH)) {
                 fail(minecraft, "TORCH_EPOCH client did not receive the torch state");
                 return;
             }
+        }
+        VisualProbeConfig visual = this.route.visualProbe();
+        boolean airNegativeControl = visualProbeAirNegativeControl(
+                visual != null, visual == null || visual.sourceEnabled()
+        );
+        if (airNegativeControl) {
+            if (minecraft.level == null
+                    || !minecraft.level.getBlockState(config.position()).is(Blocks.AIR)) {
+                fail(minecraft, "GI visual source-off control did not retain AIR through its observation window");
+                return;
+            }
+            // This arm is a negative control, not a failed positive torch epoch. Nothing changed
+            // in the world, so discard any incidental counters and report that no rebuild was
+            // expected instead of requiring a fabricated mesh lifecycle.
+            TorchEpochTelemetry.abort();
+            SodiumRelightOracle.abortObservation();
+            SodiumRelightFastPath.abortObservation();
+            this.torchEpochFinished = true;
+            Metallum.LOGGER.info(
+                    "METALLUM_BENCHMARK EVENT=TORCH_EPOCH_PASS_NO_SOURCE_MUTATION route={} position={},{},{} measured_frame={} requested_frame={} source_state=air-confirmed world_mutation=false rebuild_expected=false mutation_telemetry_started=false status=PASS",
+                    this.route.routeId(), config.x(), config.y(), config.z(), this.measuredFrames,
+                    config.endMeasuredFrame()
+            );
+            return;
         }
         if (!minecraft.levelRenderer.hasRenderedAllSections()) {
             fail(minecraft, "TORCH_EPOCH terrain rebuild queue did not drain");
@@ -3035,230 +4175,6 @@ public final class MetalFxBenchmarkController {
         );
     }
 
-    private void selectMonitor(final Minecraft minecraft, final Window window) {
-        PointerBuffer monitors = GLFW.glfwGetMonitors();
-        if (monitors == null) {
-            // GLFW may temporarily fail to materialize the monitor list on
-            // macOS even though the primary display remains queryable. The
-            // built-in Retina benchmark targets that primary display, so use
-            // it as a safe fallback instead of failing a valid run.
-            long primaryMonitor = GLFW.glfwGetPrimaryMonitor();
-            if (primaryMonitor != 0L && selectMonitorCandidate(window, primaryMonitor)) {
-                return;
-            }
-            if (this.stageFrames >= WINDOW_TRANSITION_TIMEOUT_FRAMES) {
-                fail(minecraft, "GLFW returned no monitors before timeout");
-            }
-            return;
-        }
-
-        for (int index = 0; index < monitors.limit(); index++) {
-            if (selectMonitorCandidate(window, monitors.get(index))) {
-                return;
-            }
-        }
-        fail(minecraft, "requested external monitor or exact video mode was not found");
-    }
-
-    private boolean selectMonitorCandidate(final Window window, final long monitor) {
-        String name = GLFW.glfwGetMonitorName(monitor);
-        GLFWVidMode.Buffer modes = GLFW.glfwGetVideoModes(monitor);
-        Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=MONITOR handle={} name={} modes={}",
-                monitor,
-                name,
-                summarizeModes(modes)
-        );
-        if (name == null
-                || !name.toLowerCase(Locale.ROOT).contains(this.monitorName.toLowerCase(Locale.ROOT))) {
-            return false;
-        }
-        VideoMode best = bestExactMode(monitor, modes);
-        if (best == null) {
-            return false;
-        }
-        this.targetMonitor = monitor;
-        this.targetVideoMode = best;
-        transition(GLFW.glfwGetWindowMonitor(window.handle()) == 0L
-                ? Stage.MOVE_WINDOWED
-                : Stage.EXIT_FULLSCREEN);
-        return true;
-    }
-
-    private void selectCurrentWindow(final Minecraft minecraft, final Window window) {
-        int[] framebufferWidth = new int[1];
-        int[] framebufferHeight = new int[1];
-        GLFW.glfwGetFramebufferSize(window.handle(), framebufferWidth, framebufferHeight);
-        boolean ready = framebufferWidth[0] > 0
-                && framebufferHeight[0] > 0
-                && window.getWidth() == framebufferWidth[0]
-                && window.getHeight() == framebufferHeight[0]
-                && this.survivalGuardApplied;
-        if (!ready) {
-            if (this.stageFrames >= WINDOW_TRANSITION_TIMEOUT_FRAMES) {
-                fail(minecraft, "current benchmark window did not become stable before timeout");
-            }
-            return;
-        }
-        this.targetMonitor = GLFW.glfwGetWindowMonitor(window.handle());
-        this.expectedFramebufferWidth = framebufferWidth[0];
-        this.expectedFramebufferHeight = framebufferHeight[0];
-        Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=WINDOW_READY monitor=current framebuffer={}x{} window={}x{} screen={}x{}",
-                framebufferWidth[0],
-                framebufferHeight[0],
-                window.getWidth(),
-                window.getHeight(),
-                window.getScreenWidth(),
-                window.getScreenHeight()
-        );
-        transition(Stage.WAIT_ROUTE);
-    }
-
-    private VideoMode bestExactMode(final long monitor, final GLFWVidMode.Buffer modes) {
-        if (modes == null) {
-            return null;
-        }
-        float[] scaleX = new float[1];
-        float[] scaleY = new float[1];
-        GLFW.glfwGetMonitorContentScale(monitor, scaleX, scaleY);
-        if (!(scaleX[0] > 0.0f) || !(scaleY[0] > 0.0f)) {
-            return null;
-        }
-        VideoMode best = null;
-        for (int index = 0; index < modes.limit(); index++) {
-            GLFWVidMode mode = modes.get(index);
-            int framebufferWidth = Math.round(mode.width() * scaleX[0]);
-            int framebufferHeight = Math.round(mode.height() * scaleY[0]);
-            boolean scaledMatch = framebufferWidth == this.targetWidth
-                    && framebufferHeight == this.targetHeight;
-            // GLFW reports the built-in Retina display modes in backing
-            // pixels, while some external HiDPI displays expose logical mode
-            // dimensions that still need the monitor content scale. Accept
-            // either representation and verify the actual framebuffer after
-            // entering fullscreen.
-            boolean backingPixelMatch = mode.width() == this.targetWidth
-                    && mode.height() == this.targetHeight;
-            if (!scaledMatch && !backingPixelMatch) {
-                continue;
-            }
-            VideoMode candidate = new VideoMode(
-                    mode.width(),
-                    mode.height(),
-                    mode.redBits(),
-                    mode.greenBits(),
-                    mode.blueBits(),
-                    mode.refreshRate()
-            );
-            if (best == null || candidate.getRefreshRate() > best.getRefreshRate()) {
-                best = candidate;
-            }
-        }
-        return best;
-    }
-
-    private static String summarizeModes(final GLFWVidMode.Buffer modes) {
-        if (modes == null) {
-            return "[]";
-        }
-        List<String> summaries = new ArrayList<>();
-        for (int index = 0; index < modes.limit(); index++) {
-            GLFWVidMode mode = modes.get(index);
-            summaries.add(mode.width() + "x" + mode.height() + "@" + mode.refreshRate());
-        }
-        return summaries.toString();
-    }
-
-    private void exitFullscreen(final Minecraft minecraft, final Window window) {
-        if (GLFW.glfwGetWindowMonitor(window.handle()) == 0L) {
-            transition(Stage.MOVE_WINDOWED);
-            return;
-        }
-        if (window.isFullscreen()) {
-            window.toggleFullScreen();
-            window.updateFullscreenIfChanged();
-        } else {
-            fail(minecraft, "GLFW window is fullscreen while Minecraft window state is windowed");
-            return;
-        }
-        if (this.stageFrames >= WINDOW_TRANSITION_TIMEOUT_FRAMES) {
-            fail(minecraft, "timed out leaving fullscreen");
-        }
-    }
-
-    private void moveWindow(final Minecraft minecraft, final Window window) {
-        int[] x = new int[1];
-        int[] y = new int[1];
-        int[] width = new int[1];
-        int[] height = new int[1];
-        GLFW.glfwGetMonitorWorkarea(this.targetMonitor, x, y, width, height);
-        if (width[0] <= 0 || height[0] <= 0) {
-            fail(minecraft, "target monitor has an invalid work area");
-            return;
-        }
-        GLFW.glfwRestoreWindow(window.handle());
-        GLFW.glfwSetWindowSize(window.handle(), Math.min(WINDOWED_WIDTH, width[0]), Math.min(WINDOWED_HEIGHT, height[0]));
-        GLFW.glfwSetWindowPos(window.handle(), x[0] + 32, y[0] + 32);
-        Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=MOVE_WINDOW monitor={} workarea={},{} {}x{}",
-                this.targetVideoMode,
-                x[0],
-                y[0],
-                width[0],
-                height[0]
-        );
-        transition(Stage.WAIT_MOVED);
-    }
-
-    private void waitForMove(final Minecraft minecraft, final Window window) {
-        Monitor bestMonitor = window.findBestMonitor();
-        if (bestMonitor != null && bestMonitor.monitor() == this.targetMonitor) {
-            transition(Stage.ENTER_FULLSCREEN);
-            return;
-        }
-        if (this.stageFrames >= WINDOW_TRANSITION_TIMEOUT_FRAMES) {
-            fail(minecraft, "timed out moving the window to the external monitor");
-        }
-    }
-
-    private void enterFullscreen(final Minecraft minecraft, final Window window) {
-        Monitor bestMonitor = window.findBestMonitor();
-        if (bestMonitor == null || bestMonitor.monitor() != this.targetMonitor) {
-            fail(minecraft, "external monitor stopped being the window's best monitor");
-            return;
-        }
-        window.setPreferredFullscreenVideoMode(Optional.of(this.targetVideoMode));
-        if (!window.isFullscreen()) {
-            window.toggleFullScreen();
-        }
-        window.updateFullscreenIfChanged();
-        transition(Stage.WAIT_FRAMEBUFFER);
-    }
-
-    private void waitForFramebuffer(final Minecraft minecraft, final Window window) {
-        if (isTargetFramebuffer(window) && this.survivalGuardApplied) {
-            int[] framebufferWidth = new int[1];
-            int[] framebufferHeight = new int[1];
-            GLFW.glfwGetFramebufferSize(window.handle(), framebufferWidth, framebufferHeight);
-            Metallum.LOGGER.info(
-                    "METALLUM_BENCHMARK EVENT=WINDOW_READY monitor={} video_mode={} framebuffer={}x{} window={}x{} screen={}x{}",
-                    GLFW.glfwGetMonitorName(this.targetMonitor),
-                    this.targetVideoMode,
-                    framebufferWidth[0],
-                    framebufferHeight[0],
-                    window.getWidth(),
-                    window.getHeight(),
-                    window.getScreenWidth(),
-                    window.getScreenHeight()
-            );
-            transition(Stage.WAIT_ROUTE);
-            return;
-        }
-        if (this.stageFrames >= WINDOW_TRANSITION_TIMEOUT_FRAMES) {
-            fail(minecraft, framebufferTimeoutDetails(window));
-        }
-    }
-
     private void waitForRoute(final Minecraft minecraft) {
         if (this.route == null) {
             fail(minecraft, "deterministic route configuration is unavailable");
@@ -3285,6 +4201,26 @@ public final class MetalFxBenchmarkController {
             return;
         }
         restoreBenchmarkWindowFocus(minecraft);
+        boolean preparingDenseCave = !this.routeApplyRequested
+                && this.route.routeId().startsWith(DENSE_CAVE_STAGE0_ROUTE_PREFIX);
+        if (preparingDenseCave) {
+            boolean loading = minecraft.gui.screen() instanceof net.minecraft.client.gui.screens.LevelLoadingScreen;
+            boolean terrainReady = !loading && minecraft.levelRenderer.hasRenderedAllSections();
+            if (!denseCaveInitialTerrainReady(loading, terrainReady)) {
+                // Changing blocks during the initial Sodium builds can strand older voxel section revisions.
+                long now = System.nanoTime();
+                if (this.denseCaveTerrainWaitStartedNanos == 0L) {
+                    this.denseCaveTerrainWaitStartedNanos = now;
+                } else if (now - this.denseCaveTerrainWaitStartedNanos >= DENSE_CAVE_TERRAIN_TIMEOUT_NANOS) {
+                    fail(minecraft, "initial client terrain was not ready before dense cave preparation");
+                }
+                return;
+            }
+            if (this.denseCaveTerrainWaitStartedNanos != 0L) {
+                this.denseCaveTerrainWaitStartedNanos = 0L;
+                this.stageFrames = 1;
+            }
+        }
         String identityMismatch = clientIdentityMismatch(minecraft);
         if (identityMismatch != null) {
             fail(minecraft, identityMismatch);
@@ -3296,6 +4232,10 @@ public final class MetalFxBenchmarkController {
             this.routeClientStateApplied = true;
         }
         if (!this.routeApplyRequested) {
+            if (preparingDenseCave) {
+                Metallum.LOGGER.info("METALLUM_BENCHMARK EVENT=DENSE_CAVE_CLIENT_READY route={}",
+                        this.route.routeId());
+            }
             long token = submitRouteServerCheck(minecraft, true);
             if (token != 0L) {
                 this.routeApplyToken = token;
@@ -3410,6 +4350,13 @@ public final class MetalFxBenchmarkController {
                 fail(minecraft, lightingAdmissionFailure);
                 return;
             }
+            if (isPregeneratedNether()) {
+                Metallum.LOGGER.info(
+                        "METALLUM_NETHER_READY route={} client_full={} tracked={} loaded={} radius={} stable_frames={}",
+                        this.route.routeId(), this.netherLoadedColumns, this.netherExpectedColumns,
+                        minecraft.level.getChunkSource().getLoadedChunksCount(), this.expectedRenderDistance,
+                        this.routeStableFrames);
+            }
             Metallum.LOGGER.info(
                     "METALLUM_BENCHMARK EVENT=ROUTE_READY route={} stable_frames={} pose=[{},{},{};{},{}] max_fps={} resolved_gui_scale={} resource_packs={}",
                     this.route.routeId(),
@@ -3441,19 +4388,26 @@ public final class MetalFxBenchmarkController {
         }
     }
 
+    static boolean denseCaveInitialTerrainReady(final boolean loading, final boolean terrainReady) {
+        return !loading && terrainReady;
+    }
+
     /**
      * Makes the renderer's fail-closed behavior explicit to the benchmark.
      * Interactive fallback is safe; using it as a cheaper timing workload is not.
      */
     private String verifyLightingAdmission() {
+        this.advancedTelemetryRequalificationPending = false;
         BenchmarkLightingAdmission.Decision decision = BenchmarkLightingAdmission.evaluate(
                 this.expectedLightingModel,
                 RendererConfig.lastLoadStatus(),
                 AdvancedLightingRuntime.benchmarkStatus()
         );
         boolean passed = decision.valid();
-        if (!passed || !this.advancedAdmissionLogged) {
-            if (passed) {
+        long nowNanos = System.nanoTime();
+        if (passed) {
+            boolean requalified = this.advancedTelemetryRequalificationStartedNanos != 0L;
+            if (!this.advancedAdmissionLogged || requalified) {
                 Metallum.LOGGER.info(
                         "METALLUM_BENCHMARK EVENT=ADVANCED_ADMISSION expected={} schema={} defaults_used={} requested={} resolved={} l3={} l5={} l6={} status=PASS generation={} shader_epoch={} reason=none",
                         decision.required().name().toLowerCase(),
@@ -3467,54 +4421,192 @@ public final class MetalFxBenchmarkController {
                         decision.generationId(),
                         decision.shaderAdmissionEpoch()
                 );
-            } else {
-                Metallum.LOGGER.error(
-                        "METALLUM_BENCHMARK EVENT=ADVANCED_ADMISSION expected={} schema={} defaults_used={} requested={} resolved={} l3={} l5={} l6={} status=FAIL generation={} shader_epoch={} reason={}",
-                        decision.required().name().toLowerCase(),
-                        decision.parsedSchema(),
-                        decision.defaultsUsed(),
-                        decision.requested(),
-                        decision.resolved(),
-                        decision.l3Active(),
-                        decision.l5Active(),
-                        decision.l6Active(),
-                        decision.generationId(),
-                        decision.shaderAdmissionEpoch(),
-                        decision.reason()
-                );
             }
+            if (requalified) {
+                this.advancedTelemetryRequalificationCompleted = true;
+                Metallum.LOGGER.info(
+                        "METALLUM_BENCHMARK EVENT=ADVANCED_REQUALIFICATION status=PASS "
+                                + "frames_waited={} elapsed_ms={} generation={} shader_epoch={}",
+                        this.advancedTelemetryRequalificationSourceFrames,
+                        (nowNanos - this.advancedTelemetryRequalificationStartedNanos) / 1_000_000L,
+                        decision.generationId(),
+                        decision.shaderAdmissionEpoch()
+                );
+                this.advancedTelemetryRequalificationStartedNanos = 0L;
+                this.advancedTelemetryRequalificationSourceFrames = 0;
+                this.advancedTelemetryRequalificationWaitLogged = false;
+            }
+            this.advancedAdmissionLogged = true;
+            return null;
         }
-        this.advancedAdmissionLogged |= passed;
-        return passed ? null : "benchmark lighting admission failed: " + decision.reason();
+
+        if (BenchmarkLightingAdmission.isAdvancedFrameHealthRequalificationPending(
+                decision,
+                this.advancedAdmissionLogged
+        )) {
+            if (this.advancedTelemetryRequalificationStartedNanos == 0L) {
+                if (++this.advancedTelemetryRequalificationCycles > 3) {
+                    return "Advanced frame-health telemetry exceeded three requalification gaps";
+                }
+                this.advancedTelemetryRequalificationStartedNanos = nowNanos;
+                this.advancedTelemetryRequalificationSourceFrames = 0;
+            }
+            if (!this.advancedTelemetryRequalificationWaitLogged) {
+                Metallum.LOGGER.warn(
+                        "METALLUM_BENCHMARK EVENT=ADVANCED_REQUALIFICATION status=WAIT "
+                                + "expected_generation=new frame_health=missing bound_frames=120 bound_ms=2000"
+                );
+                this.advancedTelemetryRequalificationWaitLogged = true;
+            }
+            if (nowNanos - this.advancedTelemetryRequalificationStartedNanos >= 2_000_000_000L
+                    || this.advancedTelemetryRequalificationSourceFrames >= 120) {
+                return "Advanced telemetry did not requalify within the bounded warmup window";
+            }
+            this.advancedTelemetryRequalificationPending = true;
+            return null;
+        }
+
+        Metallum.LOGGER.error(
+                "METALLUM_BENCHMARK EVENT=ADVANCED_ADMISSION expected={} schema={} defaults_used={} requested={} resolved={} l3={} l5={} l6={} status=FAIL generation={} shader_epoch={} reason={}",
+                decision.required().name().toLowerCase(),
+                decision.parsedSchema(),
+                decision.defaultsUsed(),
+                decision.requested(),
+                decision.resolved(),
+                decision.l3Active(),
+                decision.l5Active(),
+                decision.l6Active(),
+                decision.generationId(),
+                decision.shaderAdmissionEpoch(),
+                decision.reason()
+        );
+        return "benchmark lighting admission failed: " + decision.reason();
     }
 
     private void beginBoundaryCheck(
             final Minecraft minecraft,
             final RouteCheckEvent event
     ) {
+        // The hook runs AFTER Surface.present and encoder submission. The Nth admitted
+        // source already captured MEASURE at registration; later submissions must not.
+        if (event == RouteCheckEvent.MEASURE_END) {
+            if (!shouldCloseBenchmarkTiming(true, this.measuredFrames, this.measureFrames)) {
+                fail(minecraft, "measurement boundary has an incorrect admitted source census");
+                return;
+            }
+            if (this.measurementTimingBoundary.closeAtMeasurementEnd()
+                    && MetalGpuTiming.isReportEnabled()) {
+                MetalGpuTiming.completeBenchmark(
+                        this.segmentIndex, this.sequence.get(this.segmentIndex).name()
+                );
+                Metallum.LOGGER.info(
+                        "METALLUM_BENCHMARK EVENT=GPU_TIMING_MEASURE_CLOSE index={} "
+                                + "measured_frame={} reason=validated_measure_end",
+                        this.segmentIndex + 1, this.measuredFrames
+                );
+            }
+        }
         restoreL6DynamicShadowMotion(minecraft);
         this.boundaryCheckEvent = event;
         this.boundaryCheckFrames = 0;
         this.boundaryCheckToken = submitRouteServerCheck(minecraft, false);
         this.segmentPhase = event == RouteCheckEvent.MEASURE_START
                 ? SegmentPhase.WAIT_MEASURE_START_CHECK
-                : SegmentPhase.WAIT_MEASURE_END_CHECK;
+                : SegmentPhase.WAIT_REPORTS;
+        if (event == RouteCheckEvent.MEASURE_END && this.fiValidationRequired
+                && !MetalGpuTiming.isReportEnabled()) {
+            Metallum.LOGGER.info(
+                    "METALLUM_BENCHMARK EVENT=REPORTS_NOT_REQUESTED scope=FI_FUNCTIONAL_TIMING_DISABLED");
+            this.segmentPhase = SegmentPhase.WAIT_MEASURE_END_CHECK;
+        } else if (event == RouteCheckEvent.MEASURE_END) {
+            this.reportWaitFrames = 0;
+            this.reportWaitStartedNanos = System.nanoTime();
+        }
+    }
+
+    private void pollBenchmarkReports(final Minecraft minecraft) {
+        this.reportWaitFrames++;
+        final int status;
+        try {
+            status = MetalGpuTiming.closedMeasurementStatus(this.segmentIndex, this.measureFrames);
+        } catch (RuntimeException | LinkageError unavailable) {
+            fail(minecraft, "closed measurement report census is unavailable");
+            return;
+        }
+        BenchmarkReportWait.Decision decision = BenchmarkReportWait.evaluate(status,
+                System.nanoTime() - this.reportWaitStartedNanos,
+                this.reportWaitFrames, this.route.timeoutFrames());
+        switch (decision) {
+            case READY -> {
+                Metallum.LOGGER.info("METALLUM_BENCHMARK EVENT=REPORTS_READY index={} admitted={} windows={} partial=0 pending=0 status=PASS",
+                        this.segmentIndex + 1, this.measureFrames, this.measureFrames / 300);
+                this.segmentPhase = SegmentPhase.WAIT_MEASURE_END_CHECK;
+                pollBoundaryCheck(minecraft);
+            }
+            case FAILED -> fail(minecraft, "closed measurement report census rejected: status=" + status);
+            case TIMED_OUT -> fail(minecraft, "closed measurement reports did not drain before timeout");
+            case PENDING -> { }
+        }
     }
 
     private void pollBoundaryCheck(final Minecraft minecraft) {
-        // The controller counts the current client tick before its render command buffer is
-        // registered. Keep native telemetry in MEASURE through that submission, then close it
-        // on the following tick so an N-frame benchmark produces exactly N measured frames.
-        if (shouldCloseBenchmarkTiming(
-                this.boundaryCheckEvent == RouteCheckEvent.MEASURE_END,
-                this.boundaryCheckFrames
-        )) {
-            MetalGpuTiming.completeBenchmark(
-                    this.segmentIndex,
-                    this.sequence.get(this.segmentIndex).name()
-            );
-        }
         this.boundaryCheckFrames++;
+        if (this.boundaryCheckEvent == RouteCheckEvent.MEASURE_END
+                && GiVisualImageProbe.enabled() && !this.visualImageProbeArtifactsValidated) {
+            if (this.visualImageProbe == null || this.visualImageProbe.failure() != null) {
+                fail(minecraft, "GI raw image probe did not complete cleanly before route exit: "
+                        + (this.visualImageProbe == null ? "not allocated" : this.visualImageProbe.failure()));
+                return;
+            }
+            if (this.visualImageProbe.pending()) {
+                if (this.boundaryCheckFrames >= this.route.timeoutFrames()) {
+                    fail(minecraft, "timed out waiting for the final asynchronous GI raw image capture");
+                }
+                return;
+            }
+            String videoFailure = validateVisualProbeVideoArtifacts();
+            if (videoFailure != null) {
+                fail(minecraft, videoFailure);
+                return;
+            }
+            if (this.visualImageProbeCaptureCount != this.visualImageProbeLabels.length) {
+                fail(minecraft, "GI raw image probe produced " + this.visualImageProbeCaptureCount
+                        + " of " + this.visualImageProbeLabels.length + " scheduled captures");
+                return;
+            }
+            for (String label : this.visualImageProbeLabels) {
+                if (label == null
+                        || !Files.isRegularFile(this.visualImageProbeDirectory.resolve(label + ".rgba16f.bin"))
+                        || !Files.isRegularFile(this.visualImageProbeDirectory.resolve(label + ".linear-rgba32f.bin"))
+                        || !Files.isRegularFile(this.visualImageProbeDirectory.resolve(label + ".image.json"))) {
+                    fail(minecraft, "GI raw image probe artifact set is incomplete for " + label);
+                    return;
+                }
+            }
+            Metallum.LOGGER.info(
+                    "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_GPU_IMAGE status=COMPLETE captures={} directory={} component={}",
+                    this.visualImageProbeCaptureCount, this.visualImageProbeDirectory,
+                    GiLiveReceiverShaderPatcher.visualProbeComponent() == null ? "none"
+                            : GiLiveReceiverShaderPatcher.visualProbeComponent()
+            );
+            if (this.visualProbeVideoEnabled) {
+                Metallum.LOGGER.info(
+                        "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_VIDEO_COMPLETE route={} captured={} skipped_pending={} skipped_fixed_capture={} scheduled={} start_frame={} end_frame={} step_frames={} min_captured={} frames={} status=PASS",
+                        this.route.routeId(), this.visualProbeVideoCaptureCount,
+                        this.visualProbeVideoSkippedPending,
+                        this.visualProbeVideoSkippedFixedCapture,
+                        VISUAL_PROBE_VIDEO_MAX_SCHEDULED_FRAMES,
+                        VISUAL_PROBE_VIDEO_START_FRAME,
+                        VISUAL_PROBE_VIDEO_END_FRAME - 1,
+                        VISUAL_PROBE_VIDEO_STEP_FRAMES,
+                        VISUAL_PROBE_VIDEO_MIN_CAPTURED_FRAMES,
+                        visualProbeVideoFramesSummary()
+                );
+            }
+            this.visualImageProbe.close();
+            this.visualImageProbe = null;
+            this.visualImageProbeArtifactsValidated = true;
+        }
         if (this.boundaryCheckToken == 0L && !this.routeServerTaskPending.get()) {
             this.boundaryCheckToken = submitRouteServerCheck(minecraft, false);
         }
@@ -3556,13 +4648,16 @@ public final class MetalFxBenchmarkController {
                 fail(minecraft, reflectionAdmissionFailure);
                 return;
             }
-            if (this.fiValidationRequired
-                    && !this.fiGeneratedMeasurementStarted
-                    && !beginFiGeneratedValidation(minecraft)) {
-                return;
+            if (this.fiValidationRequired && !this.fiMeasurement.started()) {
+                String failure = this.fiMeasurement.begin();
+                if (failure != null) {
+                    fail(minecraft, failure);
+                    return;
+                }
             }
             GiTransportRuntime.beginBenchmarkMeasurement();
             GiLiveRuntime.beginBenchmarkMeasurement();
+            this.measurementTimingBoundary.begin();
             if (this.route.g6Matrix() != null) {
                 this.g6MatrixMeasurementAccountedBytes =
                         GiLiveRuntime.finalSnapshot().accountedBytes();
@@ -3572,7 +4667,7 @@ public final class MetalFxBenchmarkController {
                     this.sequence.get(this.segmentIndex).name()
             );
             if (this.route.l6DynamicShadow() != null) {
-                L6DynamicShadowBenchmarkTelemetry.begin();
+                L6DynamicShadowBenchmarkTelemetry.begin(this.measureFrames);
             }
             com.metallum.client.lighting.AdvancedLightRegistry.global().resetBenchmarkTelemetry();
             if (this.captureScreenshots
@@ -3587,11 +4682,36 @@ public final class MetalFxBenchmarkController {
                 );
             }
             this.measuredFrames = 0;
+            java.util.Arrays.fill(this.measurementSourceDispositions, 0L);
+            java.util.Arrays.fill(this.measurementSourcePreparationStatuses, 0L);
+            this.consecutiveRejectedSourceFrames = 0;
             this.segmentPhase = SegmentPhase.MEASURE;
+            if (!this.sourceCapSequence.isEmpty()) {
+                this.sourceCapSequenceIndex = 0;
+                if (!beginSpatialSourceCapPhase(minecraft)) {
+                    return;
+                }
+            }
+            TerrainBatchVolume.begin();
             logSegmentEvent("MEASURE_START");
+            if (this.nightStability != null) {
+                if (this.route.visualProbe() != null || this.route.g6Matrix() != null
+                        || (this.route.l6DynamicShadow() != null
+                        && !this.nightStability.isLightProfile()
+                        && !this.nightStability.isStaticProfile())
+                        || this.sequence.size() != 1) {
+                    fail(minecraft, "Live stability diagnostic requires one STATIC, TORCH_TOGGLE, or light L6 route");
+                    return;
+                }
+                this.nightStability.start(minecraft, this.route.x(), this.route.y(), this.route.z(), this.route.yaw(), this.route.pitch(), this.route.l6DynamicShadow() != null);
+            }
             return;
         }
 
+        if (this.nightStability != null && this.nightStability.finalFailure() != null) {
+            fail(minecraft, this.nightStability.finalFailure());
+            return;
+        }
         this.segmentIndex++;
         if (this.segmentIndex >= this.sequence.size()) {
             String g6FinalFailure = null;
@@ -3600,6 +4720,34 @@ public final class MetalFxBenchmarkController {
             if (GiLiveRuntime.isRequested()) {
                 GiLiveRuntime.FinalSnapshot snapshot = GiLiveRuntime.finalSnapshot();
                 long currentDeviceGeneration = GiLiveRuntime.deviceGeneration();
+                boolean staticQualityRoute = giQualityStaticRoute();
+                boolean blockSlaValid = staticQualityRoute && snapshot.blockSamples() == 0L
+                        ? snapshot.blockP95Submits() == -1 && snapshot.blockP99Submits() == -1
+                        && !snapshot.blockSla()
+                        : snapshot.blockSamples() > 0L && snapshot.blockP95Submits() <= 8
+                        && snapshot.blockP99Submits() <= 16 && snapshot.blockSla();
+                boolean g7Stable = true;
+                if (staticQualityRoute) {
+                    long zeroBefore = snapshot.measurementStartTerrainZeroBindings();
+                    long zeroNow = snapshot.terrainZeroBindings();
+                    long fieldBefore = snapshot.measurementStartTerrainFieldBindings();
+                    long fieldNow = snapshot.terrainFieldBindings();
+                    boolean stableStaticReceipt = visualProbeCurrentAllCascadeReceipt(
+                            snapshot, currentDeviceGeneration
+                    ) && zeroBefore >= 0L && zeroNow == zeroBefore
+                            && fieldBefore >= 0L && fieldNow > fieldBefore;
+                    g7Stable = stableStaticReceipt;
+                    if (!stableStaticReceipt) {
+                        g6FinalFailure = "G7 static route failed stable full-field/zero-binding receipt: zero="
+                                + zeroBefore + "->" + zeroNow + " field=" + fieldBefore + "->" + fieldNow;
+                    } else {
+                        Metallum.LOGGER.info(
+                                "METALLUM_BENCHMARK EVENT=GI_G7_STABLE route={} zero_before={} zero_now={} zero_delta=0 field_before={} field_now={} field_delta={} status=PASS contract=7",
+                                this.route.routeId(), zeroBefore, zeroNow, fieldBefore, fieldNow,
+                                fieldNow - fieldBefore
+                        );
+                    }
+                }
                 if (this.route.g6Matrix() != null) {
                     if (!this.g6MatrixFinalValidated) {
                         g6FinalFailure = "G6 matrix final receipt was not validated";
@@ -3624,10 +4772,8 @@ public final class MetalFxBenchmarkController {
                         || snapshot.accountedBytes() > 25_165_824L
                         || snapshot.fieldGeneration() <= 0L
                         || snapshot.sourceTick() < 0L
-                        || snapshot.blockSamples() <= 0L
-                        || snapshot.blockP95Submits() > 8
-                        || snapshot.blockP99Submits() > 16
-                        || !snapshot.blockSla()
+                        || !g7Stable
+                        || !blockSlaValid
                         || snapshot.schedulerPending() != 0
                         || snapshot.schedulerInFlight() != 0
                         || !snapshot.schedulerAlgebraExact()
@@ -3657,7 +4803,7 @@ public final class MetalFxBenchmarkController {
                                     + "latest_field_generation={} latest_source_tick={} "
                                     + "combined_accounted_bytes={} cap_bytes=25165824 "
                                     + "block_samples={} block_p95_submits={} "
-                                    + "block_p99_submits={} block_sla=true "
+                                    + "block_p99_submits={} block_sla={} "
                                     + "static_samples={} static_p95_submits={} "
                                     + "static_p99_submits={} static_sla={} "
                                     + "scroll_samples={} scroll_p95_submits={} "
@@ -3687,6 +4833,7 @@ public final class MetalFxBenchmarkController {
                             snapshot.blockSamples(),
                             snapshot.blockP95Submits(),
                             snapshot.blockP99Submits(),
+                            snapshot.blockSla(),
                             snapshot.staticSourceSamples(),
                             snapshot.staticSourceP95Submits(),
                             snapshot.staticSourceP99Submits(),
@@ -3710,7 +4857,7 @@ public final class MetalFxBenchmarkController {
                 CompactPositionCarrierSafety.beginCarrierAwareDraw();
                 try {
                     GiReceiverRuntime.FinalSnapshot snapshot = GiReceiverRuntime.admission()
-                            .finalSnapshot(SodiumHdrSemantic.g5CarrierWriteCount());
+                            .finalSnapshot(CompactPositionCarrierSafety.carrierWriteCount());
                     boolean carrierSafe = CompactPositionCarrierSafety.isSafe();
                     if (snapshot.state() != GiReceiverRuntime.AdmissionState.READY
                             || snapshot.carrierSkipCount() != 0L
@@ -3753,8 +4900,8 @@ public final class MetalFxBenchmarkController {
                                         + "framebuffer={}x{}",
                                 this.sequence.size(),
                                 this.sequence.size() * this.measureFrames,
-                                this.expectedFramebufferWidth,
-                                this.expectedFramebufferHeight
+                                this.targetWidth,
+                                this.targetHeight
                         );
                         completeLogged = true;
                     }
@@ -3776,14 +4923,57 @@ public final class MetalFxBenchmarkController {
                                 + "framebuffer={}x{}",
                         this.sequence.size(),
                         this.sequence.size() * this.measureFrames,
-                        this.expectedFramebufferWidth,
-                        this.expectedFramebufferHeight
+                        this.targetWidth,
+                        this.targetHeight
                 );
             }
             finish(minecraft);
             return;
         }
         startSegment();
+    }
+
+    private String validateVisualProbeVideoArtifacts() {
+        if (!this.visualProbeVideoEnabled) return null;
+        int scheduled = 0;
+        for (int frame = VISUAL_PROBE_VIDEO_START_FRAME;
+             frame < VISUAL_PROBE_VIDEO_END_FRAME;
+             frame += VISUAL_PROBE_VIDEO_STEP_FRAMES) scheduled++;
+        if (scheduled != VISUAL_PROBE_VIDEO_MAX_SCHEDULED_FRAMES
+                || this.visualProbeVideoCaptureCount < VISUAL_PROBE_VIDEO_MIN_CAPTURED_FRAMES
+                || this.visualProbeVideoCaptureCount + this.visualProbeVideoSkippedPending
+                + this.visualProbeVideoSkippedFixedCapture != scheduled) {
+            return "GI visual motion preview did not meet its bounded capture and skip contract";
+        }
+        int priorFrame = -1;
+        for (int index = 0; index < this.visualProbeVideoCaptureCount; index++) {
+            int frame = this.visualProbeVideoFrames[index];
+            String label = this.visualProbeVideoLabels[index];
+            if (frame <= priorFrame || !visualProbeVideoFrameIsScheduled(
+                    frame, VISUAL_PROBE_VIDEO_START_FRAME,
+                    VISUAL_PROBE_VIDEO_END_FRAME, VISUAL_PROBE_VIDEO_STEP_FRAMES
+            ) || this.route.visualProbe().captureIndex(frame) > 0 || label == null
+                    || !label.startsWith("motion-")
+                    || !Files.isRegularFile(this.visualImageProbeDirectory.resolve("motion")
+                    .resolve(label + ".rgba16f.bin"))
+                    || !Files.isRegularFile(this.visualImageProbeDirectory.resolve("motion")
+                    .resolve(label + ".linear-rgba32f.bin"))
+                    || !Files.isRegularFile(this.visualImageProbeDirectory.resolve("motion")
+                    .resolve(label + ".image.json"))) {
+                return "GI visual motion preview is missing a unique scheduled frame artifact";
+            }
+            priorFrame = frame;
+        }
+        return null;
+    }
+
+    private String visualProbeVideoFramesSummary() {
+        StringBuilder summary = new StringBuilder();
+        for (int index = 0; index < this.visualProbeVideoCaptureCount; index++) {
+            if (index > 0) summary.append(',');
+            summary.append(this.visualProbeVideoFrames[index]);
+        }
+        return summary.toString();
     }
 
     private long submitRouteServerCheck(final Minecraft minecraft, final boolean apply) {
@@ -3859,8 +5049,12 @@ public final class MetalFxBenchmarkController {
         int chunkZ = Mth.floor(this.route.z()) >> 4;
         if (apply) {
             level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, true);
+            String denseCaveFailure = installDenseCaveStage0(level, this.route);
+            if (denseCaveFailure != null) return denseCaveFailure;
             String visualProbeFailure = installVisualProbeRig(level, this.route.visualProbe());
             if (visualProbeFailure != null) return visualProbeFailure;
+            String sssProbeFailure = installSssDiagnosticRig(level);
+            if (sssProbeFailure != null) return sssProbeFailure;
             String netherPreparationFailure = prepareG6MatrixNetherChunk(server);
             if (netherPreparationFailure != null) return netherPreparationFailure;
             level.getGameRules().set(GameRules.ADVANCE_TIME, false, server);
@@ -3901,6 +5095,16 @@ public final class MetalFxBenchmarkController {
                 return "server rejected the benchmark teleport";
             }
             player.setDeltaMovement(0.0, 0.0, 0.0);
+            // Move the same-dimension player ticket before freezing simulation.
+            // The ocean camera lies outside the spawn ticket's ticking area.
+            if ("open-warm-ocean-v1".equals(this.route.routeId()) || isPregeneratedNether()) {
+                level.getChunkSource().move(player);
+            }
+            // Freeze after the server-side transfer, without waiting for the client
+            // to acknowledge its dimension. A live simulation tick can move fluids.
+            if (isPregeneratedNether()) {
+                server.tickRateManager().setFrozen(true);
+            }
         }
         if (player.level().dimension().equals(this.route.dimension()) && clientDimensionMatches) {
             if (!server.tickRateManager().isFrozen()) {
@@ -3962,7 +5166,7 @@ public final class MetalFxBenchmarkController {
         level.setBlock(config.torchEpoch().position().below(), Blocks.GRASS_BLOCK.defaultBlockState(), Block.UPDATE_ALL);
         for (int y = 75; y <= 80; y++) {
             for (int z = -114; z <= -106; z++) {
-                level.setBlock(new BlockPos(84, y, z), visualProbeRed().defaultBlockState(), Block.UPDATE_ALL);
+                level.setBlock(new BlockPos(84, y, z), visualProbeReflector(config).defaultBlockState(), Block.UPDATE_ALL);
             }
             level.setBlock(new BlockPos(82, y, -110), visualProbeWhite().defaultBlockState(), Block.UPDATE_ALL);
         }
@@ -3974,7 +5178,133 @@ public final class MetalFxBenchmarkController {
                 "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_RIG_APPLIED route={} rig={} clone_only=true direct_path=OCCLUDED bounce_path=OPEN status=PASS",
                 this.route.routeId(), config.rigId()
         );
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=GI_VISUAL_PROBE_VARIANT route={} rig={} reflector={} source={} source_state={} geometry=unchanged status=PASS",
+                this.route.routeId(), config.rigId(), config.reflector(),
+                config.sourceEnabled() ? "on" : "off", config.sourceEnabled() ? "torch-at-frame300" : "air-confirmed-at-frame300"
+        );
         return null;
+    }
+
+    /**
+     * Build the Stage 0 glow-berry cave only in the runner's disposable fixture clone. The
+     * source fixture stays immutable and the route ID is the explicit opt-in. The room uses
+     * 24 emitting cave-vine states arranged as eight three-block vines around one fixed camera.
+     */
+    private String installDenseCaveStage0(final ServerLevel level, final RouteConfig route) {
+        if (!route.routeId().startsWith(DENSE_CAVE_STAGE0_ROUTE_PREFIX)) return null;
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=DENSE_CAVE_STAGE0_PREP_BEGIN route={} fixture={} fixture_sha256={} dimension={} pose=[{},{},{}]",
+                route.routeId(), route.fixtureId(), route.fixtureSha256(), route.dimensionName(),
+                route.x(), route.y(), route.z()
+        );
+        if (!DENSE_CAVE_STAGE0_FIXTURE_ID.equals(route.fixtureId())
+                || !DENSE_CAVE_STAGE0_FIXTURE_SHA256.equals(route.fixtureSha256())
+                || !Level.OVERWORLD.equals(route.dimension())
+                || Double.compare(route.x(), 103.5D) != 0
+                || Double.compare(route.y(), 48.0D) != 0
+                || Double.compare(route.z(), -104.5D) != 0) {
+            return "Stage 0 dense-cave route differs from its fixed overworld camera pose";
+        }
+
+        final int minX = 100;
+        final int maxX = 106;
+        final int minY = 47;
+        final int maxY = 53;
+        final int minZ = -107;
+        final int maxZ = -101;
+        for (int chunkX = minX >> 4; chunkX <= maxX >> 4; chunkX++) {
+            for (int chunkZ = minZ >> 4; chunkZ <= maxZ >> 4; chunkZ++) {
+                level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, true);
+            }
+        }
+
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        int bulkUpdateFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
+        for (int x = 101; x <= 105; x++) {
+            for (int y = 48; y <= 52; y++) {
+                for (int z = -106; z <= -102; z++) {
+                    cursor.set(x, y, z);
+                    if (!setBenchmarkBlock(level, cursor, air, bulkUpdateFlags)) {
+                        return "Stage 0 dense-cave interior clearing was rejected";
+                    }
+                }
+            }
+        }
+        BlockState cobblestone = Blocks.COBBLESTONE.defaultBlockState();
+        BlockState deepslate = Blocks.DEEPSLATE.defaultBlockState();
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                if (!setBenchmarkBlock(level, new BlockPos(x, minY, z), cobblestone, bulkUpdateFlags)
+                        || !setBenchmarkBlock(level, new BlockPos(x, maxY, z), deepslate, bulkUpdateFlags)) {
+                    return "Stage 0 dense-cave floor or ceiling placement was rejected";
+                }
+            }
+        }
+        for (int y = 48; y <= 52; y++) {
+            for (int z = -106; z <= -102; z++) {
+                if (!setBenchmarkBlock(level, new BlockPos(minX, y, z), stone, bulkUpdateFlags)
+                        || !setBenchmarkBlock(level, new BlockPos(maxX, y, z), stone, bulkUpdateFlags)) {
+                    return "Stage 0 dense-cave side-wall placement was rejected";
+                }
+            }
+            for (int x = 101; x <= 105; x++) {
+                if (!setBenchmarkBlock(level, new BlockPos(x, y, minZ), stone, bulkUpdateFlags)
+                        || !setBenchmarkBlock(level, new BlockPos(x, y, maxZ), stone, bulkUpdateFlags)) {
+                    return "Stage 0 dense-cave end-wall placement was rejected";
+                }
+            }
+        }
+
+        int emittingVineStates = 0;
+        int[][] vineRoots = {
+                {101, -106}, {103, -106}, {105, -106},
+                {101, -104},                 {105, -104},
+                {101, -102}, {103, -102}, {105, -102},
+        };
+        BlockState vineHead = Blocks.CAVE_VINES.defaultBlockState()
+                .setValue(CaveVines.BERRIES, true);
+        BlockState vineBody = Blocks.CAVE_VINES_PLANT.defaultBlockState()
+                .setValue(CaveVines.BERRIES, true);
+        for (int[] root : vineRoots) {
+            BlockPos head = new BlockPos(root[0], 52, root[1]);
+            if (!level.getBlockState(head).isAir() || !vineHead.canSurvive(level, head)
+                    || !setBenchmarkBlock(level, head, vineHead, Block.UPDATE_ALL)) {
+                return "Stage 0 glow-berry vine head did not survive at " + head;
+            }
+            emittingVineStates++;
+            for (int y = 51; y >= 50; y--) {
+                BlockPos body = new BlockPos(root[0], y, root[1]);
+                if (!level.getBlockState(body).isAir() || !vineBody.canSurvive(level, body)
+                        || !setBenchmarkBlock(level, body, vineBody, Block.UPDATE_ALL)) {
+                    return "Stage 0 glow-berry vine body did not survive at " + body;
+                }
+                emittingVineStates++;
+            }
+        }
+        if (emittingVineStates != 24
+                || !level.getBlockState(new BlockPos(103, 48, -105)).isAir()
+                || !level.getBlockState(new BlockPos(103, 49, -105)).isAir()) {
+            return "Stage 0 dense-cave postcondition failed";
+        }
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=DENSE_CAVE_STAGE0_PREPARED route={} fixture={} bounds={},{},{}..{},{},{} cavity=101,48,-106..105,52,-102 berry_vines=8 emitting_states={} clone_only=true status=PASS",
+                route.routeId(), route.fixtureId(), minX, minY, minZ, maxX, maxY, maxZ,
+                emittingVineStates
+        );
+        return null;
+    }
+
+    private static boolean setBenchmarkBlock(
+            final ServerLevel level,
+            final BlockPos position,
+            final BlockState state,
+            final int updateFlags
+    ) {
+        return level.getBlockState(position).equals(state)
+                || level.setBlock(position, state, updateFlags);
     }
 
     private static boolean visualProbeRigMatches(final Level level, final VisualProbeConfig config) {
@@ -3984,12 +5314,84 @@ public final class MetalFxBenchmarkController {
         }
         for (int y = 75; y <= 80; y++) {
             for (int z = -114; z <= -106; z++) {
-                if (!level.getBlockState(new BlockPos(84, y, z)).is(visualProbeRed())) return false;
+                if (!level.getBlockState(new BlockPos(84, y, z)).is(visualProbeReflector(config))) return false;
             }
             if (!level.getBlockState(new BlockPos(82, y, -110)).is(visualProbeWhite())) return false;
         }
         if (!level.getBlockState(new BlockPos(81, 76, -111)).is(visualProbeBlack())) return false;
         return visualProbeOneBouncePathIsSeparated();
+    }
+
+    /** Builds a small foliage/shadow rig only inside the runner's disposable CoW route clone. */
+    private String installSssDiagnosticRig(final ServerLevel level) {
+        if (!SSS_DIAGNOSTIC_ROUTE_ID.equals(this.route.routeId())) return null;
+        if (!"hdrtest-static-v1".equals(this.route.fixtureId())
+                || Double.compare(this.route.x(), 86.1241372798128D) != 0
+                || Double.compare(this.route.y(), 74.0D) != 0
+                || Double.compare(this.route.z(), -95.57730763953901D) != 0
+                || Float.compare(this.route.yaw(), 90.0F) != 0
+                || Float.compare(this.route.pitch(), 2.0F) != 0
+                || this.route.clockTicks() != 10000L) {
+            return "SSS diagnostic route differs from its fixed isolated backlight contract";
+        }
+        for (int chunkX = SSS_PROBE_MIN_X >> 4; chunkX <= SSS_PROBE_MAX_X >> 4; chunkX++) {
+            for (int chunkZ = SSS_PROBE_MIN_Z >> 4; chunkZ <= SSS_PROBE_MAX_Z >> 4; chunkZ++) {
+                level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, true);
+            }
+        }
+
+        Block leaves = registeredBenchmarkBlock("oak_leaves");
+        Block shortGrass = registeredBenchmarkBlock("short_grass");
+        Block grassBlock = registeredBenchmarkBlock("grass_block");
+        Block opaqueControl = registeredBenchmarkBlock("quartz_block");
+        Block opaqueBlocker = registeredBenchmarkBlock("stone");
+        for (BlockPos pos : BlockPos.betweenClosed(
+                SSS_PROBE_MIN_X, SSS_PROBE_MIN_Y, SSS_PROBE_MIN_Z,
+                SSS_PROBE_MAX_X, SSS_PROBE_MAX_Y, SSS_PROBE_MAX_Z
+        )) {
+            level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+        }
+        // A small grass-block plinth gives each sample a stable opaque background.
+        for (int x = 77; x <= 79; x++) {
+            for (int z = -100; z <= -90; z++) {
+                level.setBlock(new BlockPos(x, 73, z), grassBlock.defaultBlockState(), Block.UPDATE_ALL);
+            }
+        }
+        // Open and blocked isolated leaves. Light travels from -X. The elevated baffle
+        // stays above the camera's sightline while shading its matching sample from above.
+        for (int z : new int[] {-99, -97, -95}) {
+            level.setBlock(new BlockPos(78, 74, z), grassBlock.defaultBlockState(), Block.UPDATE_ALL);
+        }
+        level.setBlock(new BlockPos(78, 75, -99), leaves.defaultBlockState(), Block.UPDATE_ALL);
+        level.setBlock(new BlockPos(78, 75, -97), leaves.defaultBlockState(), Block.UPDATE_ALL);
+        level.setBlock(new BlockPos(78, 75, -95), opaqueControl.defaultBlockState(), Block.UPDATE_ALL);
+        for (int z : new int[] {-97, -91}) {
+            level.setBlock(new BlockPos(76, 77, z), opaqueBlocker.defaultBlockState(), Block.UPDATE_ALL);
+        }
+        // Open and blocked short-grass clumps, each on a vanilla grass block.
+        level.setBlock(new BlockPos(78, 73, -93), grassBlock.defaultBlockState(), Block.UPDATE_ALL);
+        level.setBlock(new BlockPos(78, 74, -93), shortGrass.defaultBlockState(), Block.UPDATE_ALL);
+        level.setBlock(new BlockPos(78, 73, -91), grassBlock.defaultBlockState(), Block.UPDATE_ALL);
+        level.setBlock(new BlockPos(78, 74, -91), shortGrass.defaultBlockState(), Block.UPDATE_ALL);
+
+        if (!level.getBlockState(new BlockPos(78, 75, -99)).is(leaves)
+                || !level.getBlockState(new BlockPos(78, 75, -97)).is(leaves)
+                || !level.getBlockState(new BlockPos(78, 75, -95)).is(opaqueControl)
+                || !level.getBlockState(new BlockPos(78, 74, -93)).is(shortGrass)
+                || !level.getBlockState(new BlockPos(78, 74, -91)).is(shortGrass)
+                || !level.getBlockState(new BlockPos(76, 77, -97)).is(opaqueBlocker)
+                || !level.getBlockState(new BlockPos(76, 77, -91)).is(opaqueBlocker)) {
+            return "SSS diagnostic foliage/grass rig failed block-state verification in the disposable clone";
+        }
+        Metallum.LOGGER.info(
+                "METALLUM_BENCHMARK EVENT=SSS_DIAGNOSTIC_RIG_APPLIED route={} clone_only=true "
+                        + "sun_direction=world_-X open_leaf=78,75,-99 blocked_leaf=78,75,-97 "
+                        + "opaque_control=78,75,-95 open_short_grass=78,74,-93 "
+                        + "blocked_short_grass=78,74,-91 blockers=minecraft:stone@x76y77 "
+                        + "status=PASS",
+                this.route.routeId()
+        );
+        return null;
     }
 
     private String prepareG6MatrixNetherChunk(final IntegratedServer server) {
@@ -4095,6 +5497,30 @@ public final class MetalFxBenchmarkController {
         return null;
     }
 
+    private boolean isPregeneratedNether() {
+        return "nether-lava-pregenerated-v1".equals(this.route.routeId());
+    }
+
+    // Check network completeness before starting the 120-frame stability window.
+    // Sodium's terrain-ready signal alone only checks its current mesh build queue.
+    private boolean netherColumnsReady(final Minecraft minecraft, final int cx, final int cz) {
+        int radius = this.expectedRenderDistance;
+        var source = minecraft.level.getChunkSource();
+        int expected = 0;
+        int loaded = 0;
+        for (int z = cz - radius - 1; z <= cz + radius + 1; z++) {
+            for (int x = cx - radius - 1; x <= cx + radius + 1; x++) {
+                if (!net.minecraft.server.level.ChunkTrackingView.isWithinDistance(
+                        cx, cz, radius, x, z, true)) continue;
+                expected++;
+                if (source.getChunk(x, z, ChunkStatus.FULL, false) != null) loaded++;
+            }
+        }
+        this.netherLoadedColumns = loaded;
+        this.netherExpectedColumns = expected;
+        return loaded == expected && expected > 0;
+    }
+
     private String clientRouteMismatch(
             final Minecraft minecraft,
             final boolean requireTerrainReady
@@ -4152,6 +5578,10 @@ public final class MetalFxBenchmarkController {
                     false
             ) == null) {
                 return "client route chunk is not full";
+            }
+            if (isPregeneratedNether() && !netherColumnsReady(minecraft, chunkX, chunkZ)) {
+                return "Nether client tracking footprint is incomplete " + this.netherLoadedColumns
+                        + "/" + this.netherExpectedColumns;
             }
             if (!minecraft.levelRenderer.hasRenderedAllSections()) {
                 return "client terrain is not fully rendered";
@@ -5693,7 +7123,14 @@ public final class MetalFxBenchmarkController {
                 || !minecraft.options.cloudStatus().get().getSerializedName().equals(
                         this.expectedCloudsMode
                 )) {
-            return "live Minecraft rendering options differ from the tracked settings";
+            return "live Minecraft rendering options differ from the tracked settings: "
+                    + "maxFps=" + minecraft.options.framerateLimit().get()
+                    + ", render/sim=" + minecraft.options.renderDistance().get() + "/" + minecraft.options.simulationDistance().get()
+                    + ", particles/mips/blend=" + minecraft.options.particles().get().ordinal() + "/" + minecraft.options.mipmapLevels().get() + "/" + minecraft.options.biomeBlendRadius().get()
+                    + ", cloudRange/gui=" + minecraft.options.cloudRange().get() + "/" + minecraft.options.guiScale().get()
+                    + ", vsync/AO=" + minecraft.options.enableVsync().get() + "/" + minecraft.options.ambientOcclusion().get()
+                    + ", entityScale=" + minecraft.options.entityDistanceScaling().get()
+                    + ", preset/clouds=" + minecraft.options.graphicsPreset().get().getSerializedName() + "/" + minecraft.options.cloudStatus().get().getSerializedName();
         }
         if (window.getGuiScale() <= 0) {
             return "resolved GUI scale is invalid";
@@ -5717,8 +7154,8 @@ public final class MetalFxBenchmarkController {
         if (window.isIconified()) {
             return "benchmark window is iconified";
         }
-        if (!window.isFullscreen()) {
-            return "benchmark window is not fullscreen";
+        if (!this.display.isExclusiveTarget(window)) {
+            return "benchmark lost exclusive fullscreen on the target display";
         }
         if (!"NONE".equals(minecraft.getFramerateLimitTracker().getThrottleReason().name())) {
             return "benchmark framerate is throttled by "
@@ -5759,9 +7196,10 @@ public final class MetalFxBenchmarkController {
 
     static boolean shouldCloseBenchmarkTiming(
             final boolean measureEndBoundary,
-            final int boundaryCheckFrames
+            final int admittedFrames,
+            final int requiredFrames
     ) {
-        return measureEndBoundary && boundaryCheckFrames == 0;
+        return measureEndBoundary && requiredFrames > 0 && admittedFrames == requiredFrames;
     }
 
     private String clientIdentityMismatch(final Minecraft minecraft) {
@@ -5796,71 +7234,6 @@ public final class MetalFxBenchmarkController {
                 + ";" + entity.getYRot() + "," + entity.getXRot();
     }
 
-    private boolean isTargetFramebuffer(final Window window) {
-        if (!this.useCurrentWindow) {
-            // A matching GLFW monitor attachment is the runtime exclusive-fullscreen
-            // contract. Window.isFullscreen() is a cached Minecraft option and can
-            // remain false while macOS has already entered the target mode.
-            if (GLFW.glfwGetWindowMonitor(window.handle()) != this.targetMonitor) {
-                return false;
-            }
-        }
-        GLFW.glfwGetFramebufferSize(
-                window.handle(),
-                this.framebufferWidthScratch,
-                this.framebufferHeightScratch
-        );
-        return hasExactTargetFramebuffer(
-                this.framebufferWidthScratch[0],
-                this.framebufferHeightScratch[0],
-                this.expectedFramebufferWidth,
-                this.expectedFramebufferHeight,
-                window.getWidth(),
-                window.getHeight()
-        );
-    }
-
-    static boolean hasExactTargetFramebuffer(
-            final int framebufferWidth,
-            final int framebufferHeight,
-            final int expectedFramebufferWidth,
-            final int expectedFramebufferHeight,
-            final int logicalWindowWidth,
-            final int logicalWindowHeight
-    ) {
-        return framebufferWidth == expectedFramebufferWidth
-                && framebufferHeight == expectedFramebufferHeight
-                // macOS Retina reports a logical Window size that is smaller
-                // than the Metal/GLFW backing framebuffer. It still has to be
-                // a live window, but it must not be compared to backing pixels.
-                && logicalWindowWidth > 0
-                && logicalWindowHeight > 0;
-    }
-
-    private String framebufferTimeoutDetails(final Window window) {
-        GLFW.glfwGetFramebufferSize(
-                window.handle(),
-                this.framebufferWidthScratch,
-                this.framebufferHeightScratch
-        );
-        long actualMonitor = GLFW.glfwGetWindowMonitor(window.handle());
-        Monitor bestMonitor = window.findBestMonitor();
-        long bestMonitorHandle = bestMonitor == null ? 0L : bestMonitor.monitor();
-        return "timed out waiting for exact target framebuffer"
-                + " actual_monitor=" + actualMonitor + "/" + monitorName(actualMonitor)
-                + " target_monitor=" + this.targetMonitor + "/" + monitorName(this.targetMonitor)
-                + " best_monitor=" + bestMonitorHandle + "/" + monitorName(bestMonitorHandle)
-                + " framebuffer=" + this.framebufferWidthScratch[0] + "x" + this.framebufferHeightScratch[0]
-                + " logical_window=" + window.getWidth() + "x" + window.getHeight()
-                + " screen=" + window.getScreenWidth() + "x" + window.getScreenHeight()
-                + " fullscreen=" + window.isFullscreen()
-                + " expected_framebuffer=" + this.expectedFramebufferWidth + "x" + this.expectedFramebufferHeight;
-    }
-
-    private static String monitorName(final long monitor) {
-        return monitor == 0L ? "<none>" : String.valueOf(GLFW.glfwGetMonitorName(monitor));
-    }
-
     private void startSegment() {
         BenchmarkScalingMode mode = this.sequence.get(this.segmentIndex);
         TorchEpochTelemetry.abort();
@@ -5880,6 +7253,7 @@ public final class MetalFxBenchmarkController {
         this.torchEpochAppliedMeasuredFrame = -1;
         this.torchEpochRemovedMeasuredFrame = -1;
         this.visualProbeReadyMeasuredFrame = -1;
+        this.visualProbeCpuCoverageWaitStartedMeasuredFrame = -1;
         this.visualProbeGpuFieldProbeRequestedMeasuredFrame = -1;
         this.visualProbeGpuFieldProbeCompleted = false;
         this.visualProbePreTorchFieldGeneration = -1L;
@@ -5929,6 +7303,10 @@ public final class MetalFxBenchmarkController {
         MetalGpuTiming.beginBenchmarkWarmup(this.segmentIndex, mode.name());
         this.segmentFrame = 0;
         this.measuredFrames = 0;
+        this.consecutiveRejectedSourceFrames = 0;
+        this.reportWaitFrames = 0;
+        this.reportWaitStartedNanos = 0L;
+        java.util.Arrays.fill(this.measurementSourceDispositions, 0L);
         this.segmentPhase = SegmentPhase.WARMUP;
         this.boundaryCheckEvent = null;
         this.boundaryCheckFrames = 0;
@@ -6008,6 +7386,11 @@ public final class MetalFxBenchmarkController {
             return "G6 warmup ended without a current admission receipt; "
                     + giG6CensusSummary(snapshot, currentDeviceGeneration)
                     + "; " + giG6RuntimeSummary();
+        }
+        if (giQualityStaticRoute()
+                && !visualProbeCurrentAllCascadeReceipt(snapshot, currentDeviceGeneration)) {
+            return "G7 static quality route did not begin measurement with an exact current all-cascade binding; "
+                    + giG6CensusSummary(snapshot, currentDeviceGeneration);
         }
         return null;
     }
@@ -6111,694 +7494,6 @@ public final class MetalFxBenchmarkController {
         return null;
     }
 
-    private boolean beginFiGeneratedValidation(final Minecraft minecraft) {
-        try {
-            for (int selector = 0; selector < FI_TRANSPORT_COUNTER_COUNT; selector++) {
-                this.fiTransportMeasurementStart[selector] =
-                        MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(selector);
-            }
-            this.fiGeneratedMeasurementStart =
-                    this.fiTransportMeasurementStart[FI_TRANSPORT_GENERATED_PRESENTATIONS];
-            MetalDevice device = MetalDevice.getInstance();
-            this.fiRuntimeMeasurementStart = device == null
-                    ? null : device.frameInterpolationRuntimeStatus();
-            if (this.fiRuntimeMeasurementStart == null) {
-                Metallum.LOGGER.info(
-                        "METALLUM_BENCHMARK EVENT=FI_RUNTIME_START state=MISSING reason=DEVICE_UNAVAILABLE"
-                );
-            } else {
-                Metallum.LOGGER.info(
-                        "METALLUM_BENCHMARK EVENT=FI_RUNTIME_START state={} reason={} session={} session_generated_presented={}",
-                        this.fiRuntimeMeasurementStart.state(),
-                        this.fiRuntimeMeasurementStart.reason(),
-                        this.fiRuntimeMeasurementStart.sessionId(),
-                        this.fiRuntimeMeasurementStart.presentedGeneratedCount()
-                );
-            }
-            this.fiGeneratedMeasurementStarted = true;
-            return true;
-        } catch (RuntimeException | LinkageError unavailable) {
-            Metallum.LOGGER.error(
-                    "METALLUM_BENCHMARK EVENT=FI_GENERATED_FAIL reason=counter_unavailable"
-            );
-            fail(minecraft, "FI generated presentation counter is unavailable");
-            return false;
-        }
-    }
-
-    private boolean completeFiGeneratedValidation(final Minecraft minecraft) {
-        if (!this.fiGeneratedMeasurementStarted) {
-            Metallum.LOGGER.error(
-                    "METALLUM_BENCHMARK EVENT=FI_GENERATED_FAIL reason=counter_start_missing"
-            );
-            fail(minecraft, "FI generated presentation counter was not sampled at MEASURE_START");
-            return false;
-        }
-        final long acceptedPairsEnd;
-        final long generatedEnd;
-        final long realPresentationsEnd;
-        final long droppedGeneratedLateEnd;
-        final long backpressureDropsEnd;
-        final long sourceAttemptsEnd;
-        final long schedulerAcceptedEnd;
-        final long schedulerWarmingEnd;
-        final long schedulerTooSlowEnd;
-        final long schedulerTooFastEnd;
-        final long coordinatorRealOnlyEnd;
-        final long interpolationFailuresEnd;
-        final long rawCadenceTooSlowEnd;
-        final long sourceDeltaNanosEnd;
-        final long sourceDeltaSamplesEnd;
-        final long outOfOrderPresentationsEnd;
-        final long targetMissesEnd;
-        final long[] cadenceDiagnosticsEnd = new long[FI_TRANSPORT_COUNTER_COUNT];
-        try {
-            acceptedPairsEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_ACCEPTED_PAIRS
-            );
-            generatedEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_GENERATED_PRESENTATIONS
-            );
-            realPresentationsEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_REAL_PRESENTATIONS
-            );
-            droppedGeneratedLateEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_DROPPED_GENERATED_LATE
-            );
-            backpressureDropsEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_BACKPRESSURE_DROPS
-            );
-            sourceAttemptsEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_SOURCE_ATTEMPTS
-            );
-            schedulerAcceptedEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_SCHEDULER_ACCEPTED
-            );
-            schedulerWarmingEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_SCHEDULER_WARMING
-            );
-            schedulerTooSlowEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_SCHEDULER_TOO_SLOW
-            );
-            schedulerTooFastEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_SCHEDULER_TOO_FAST
-            );
-            coordinatorRealOnlyEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_COORDINATOR_REAL_ONLY
-            );
-            interpolationFailuresEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_INTERPOLATION_FAILURES
-            );
-            rawCadenceTooSlowEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_RAW_CADENCE_TOO_SLOW
-            );
-            sourceDeltaNanosEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_SOURCE_DELTA_NANOS
-            );
-            sourceDeltaSamplesEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_SOURCE_DELTA_SAMPLES
-            );
-            outOfOrderPresentationsEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_OUT_OF_ORDER_PRESENTATIONS
-            );
-            targetMissesEnd = MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(
-                    FI_TRANSPORT_TARGET_MISSES
-            );
-            for (int selector = FI_TRANSPORT_TIMED_INTERVALS;
-                    selector < FI_TRANSPORT_COUNTER_COUNT;
-                    selector++) {
-                cadenceDiagnosticsEnd[selector] =
-                        MetalNativeBridge.metallum_frame_interpolation_telemetry_counter_v1(selector);
-            }
-        } catch (RuntimeException | LinkageError unavailable) {
-            Metallum.LOGGER.error(
-                    "METALLUM_BENCHMARK EVENT=FI_GENERATED_FAIL reason=counter_unavailable"
-            );
-            fail(minecraft, "FI generated presentation counter is unavailable");
-            return false;
-        }
-        long acceptedPairsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_ACCEPTED_PAIRS], acceptedPairsEnd
-        );
-        long generatedDelta = frameInterpolationTransportCounterDelta(
-                this.fiGeneratedMeasurementStart, generatedEnd
-        );
-        long realPresentationsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_REAL_PRESENTATIONS], realPresentationsEnd
-        );
-        long droppedGeneratedLateDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_DROPPED_GENERATED_LATE], droppedGeneratedLateEnd
-        );
-        long backpressureDropsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_BACKPRESSURE_DROPS], backpressureDropsEnd
-        );
-        long sourceAttemptsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SOURCE_ATTEMPTS], sourceAttemptsEnd
-        );
-        long schedulerAcceptedDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SCHEDULER_ACCEPTED], schedulerAcceptedEnd
-        );
-        long schedulerWarmingDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SCHEDULER_WARMING], schedulerWarmingEnd
-        );
-        long schedulerTooSlowDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SCHEDULER_TOO_SLOW], schedulerTooSlowEnd
-        );
-        long schedulerTooFastDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SCHEDULER_TOO_FAST], schedulerTooFastEnd
-        );
-        long coordinatorRealOnlyDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_COORDINATOR_REAL_ONLY], coordinatorRealOnlyEnd
-        );
-        long interpolationFailuresDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_INTERPOLATION_FAILURES], interpolationFailuresEnd
-        );
-        long rawCadenceTooSlowDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_RAW_CADENCE_TOO_SLOW], rawCadenceTooSlowEnd
-        );
-        long sourceDeltaNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SOURCE_DELTA_NANOS], sourceDeltaNanosEnd
-        );
-        long sourceDeltaSamplesDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SOURCE_DELTA_SAMPLES], sourceDeltaSamplesEnd
-        );
-        long outOfOrderPresentationsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_OUT_OF_ORDER_PRESENTATIONS],
-                outOfOrderPresentationsEnd
-        );
-        long targetMissesDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_TARGET_MISSES], targetMissesEnd
-        );
-        double sourceDeltaMeanMilliseconds = sourceDeltaSamplesDelta > 0L && sourceDeltaNanosDelta >= 0L
-                ? (double) sourceDeltaNanosDelta / (double) sourceDeltaSamplesDelta / 1_000_000.0
-                : -1.0;
-        long timedIntervalsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_TIMED_INTERVALS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_TIMED_INTERVALS]
-        );
-        long timedIntervalNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_TIMED_INTERVAL_NANOS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_TIMED_INTERVAL_NANOS]
-        );
-        long generatedToRealIntervalsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_GENERATED_TO_REAL_INTERVALS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_GENERATED_TO_REAL_INTERVALS]
-        );
-        long generatedToRealNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_GENERATED_TO_REAL_NANOS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_GENERATED_TO_REAL_NANOS]
-        );
-        long generatedToRealMissesDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_GENERATED_TO_REAL_MISSES],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_GENERATED_TO_REAL_MISSES]
-        );
-        long realToGeneratedIntervalsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_REAL_TO_GENERATED_INTERVALS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_REAL_TO_GENERATED_INTERVALS]
-        );
-        long realToGeneratedNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_REAL_TO_GENERATED_NANOS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_REAL_TO_GENERATED_NANOS]
-        );
-        long realToGeneratedMissesDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_REAL_TO_GENERATED_MISSES],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_REAL_TO_GENERATED_MISSES]
-        );
-        long target120IntervalsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_TARGET_120_INTERVALS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_TARGET_120_INTERVALS]
-        );
-        long target80IntervalsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_TARGET_80_INTERVALS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_TARGET_80_INTERVALS]
-        );
-        long target60IntervalsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_TARGET_60_INTERVALS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_TARGET_60_INTERVALS]
-        );
-        long intervalsOver22MillisecondsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_INTERVALS_OVER_22_MS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_INTERVALS_OVER_22_MS]
-        );
-        long timedTargetNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_TIMED_TARGET_NANOS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_TIMED_TARGET_NANOS]
-        );
-        long timedMeanSlackNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_TIMED_MEAN_SLACK_NANOS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_TIMED_MEAN_SLACK_NANOS]
-        );
-        long severeLateIntervalsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SEVERE_LATE_INTERVALS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_SEVERE_LATE_INTERVALS]
-        );
-        long retargetBoundariesDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_RETARGET_BOUNDARIES],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_RETARGET_BOUNDARIES]
-        );
-        long admissionWaitsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_ADMISSION_WAITS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_ADMISSION_WAITS]
-        );
-        long admissionWaitNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_ADMISSION_WAIT_NANOS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_ADMISSION_WAIT_NANOS]
-        );
-        long severeGeneratedToRealDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SEVERE_GENERATED_TO_REAL],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_SEVERE_GENERATED_TO_REAL]
-        );
-        long severeRealToGeneratedDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_SEVERE_REAL_TO_GENERATED],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_SEVERE_REAL_TO_GENERATED]
-        );
-        long severeOtherDelta = Math.max(
-                severeLateIntervalsDelta - severeGeneratedToRealDelta - severeRealToGeneratedDelta,
-                0L
-        );
-        long gateReleasesDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_GATE_RELEASES],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_GATE_RELEASES]
-        );
-        long gateLatenessNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_GATE_LATENESS_NANOS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_GATE_LATENESS_NANOS]
-        );
-        long gateLatenessMaximumNanos = cadenceDiagnosticsEnd[FI_TRANSPORT_GATE_LATENESS_MAX_NANOS];
-        long generatedDrawableWaitSamplesDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_GENERATED_DRAWABLE_WAIT_SAMPLES],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_GENERATED_DRAWABLE_WAIT_SAMPLES]
-        );
-        long generatedDrawableWaitNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_GENERATED_DRAWABLE_WAIT_NANOS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_GENERATED_DRAWABLE_WAIT_NANOS]
-        );
-        long generatedDrawableWaitMaximumNanos =
-                cadenceDiagnosticsEnd[FI_TRANSPORT_GENERATED_DRAWABLE_WAIT_MAX_NANOS];
-        long realDrawableWaitSamplesDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_REAL_DRAWABLE_WAIT_SAMPLES],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_REAL_DRAWABLE_WAIT_SAMPLES]
-        );
-        long realDrawableWaitNanosDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_REAL_DRAWABLE_WAIT_NANOS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_REAL_DRAWABLE_WAIT_NANOS]
-        );
-        long realDrawableWaitMaximumNanos =
-                cadenceDiagnosticsEnd[FI_TRANSPORT_REAL_DRAWABLE_WAIT_MAX_NANOS];
-        long realOnlyPresentationsDelta = frameInterpolationTransportCounterDelta(
-                this.fiTransportMeasurementStart[FI_TRANSPORT_REAL_ONLY_PRESENTATIONS],
-                cadenceDiagnosticsEnd[FI_TRANSPORT_REAL_ONLY_PRESENTATIONS]
-        );
-        double timedIntervalMeanMilliseconds = timedIntervalsDelta > 0L
-                ? (double) timedIntervalNanosDelta / (double) timedIntervalsDelta / 1_000_000.0
-                : -1.0;
-        double timedTargetMeanMilliseconds = timedIntervalsDelta > 0L
-                ? (double) timedTargetNanosDelta / (double) timedIntervalsDelta / 1_000_000.0
-                : -1.0;
-        double timedMeanSlackMilliseconds = timedIntervalsDelta > 0L
-                ? (double) timedMeanSlackNanosDelta / (double) timedIntervalsDelta / 1_000_000.0
-                : -1.0;
-        double generatedToRealMeanMilliseconds = generatedToRealIntervalsDelta > 0L
-                ? (double) generatedToRealNanosDelta
-                        / (double) generatedToRealIntervalsDelta / 1_000_000.0
-                : -1.0;
-        double realToGeneratedMeanMilliseconds = realToGeneratedIntervalsDelta > 0L
-                ? (double) realToGeneratedNanosDelta
-                        / (double) realToGeneratedIntervalsDelta / 1_000_000.0
-                : -1.0;
-        double admissionWaitMeanMilliseconds = admissionWaitsDelta > 0L
-                && admissionWaitNanosDelta >= 0L
-                ? (double) admissionWaitNanosDelta / (double) admissionWaitsDelta / 1_000_000.0
-                : 0.0;
-        double gateLatenessMeanMilliseconds = gateReleasesDelta > 0L
-                ? (double) gateLatenessNanosDelta / (double) gateReleasesDelta / 1_000_000.0
-                : 0.0;
-        double generatedDrawableWaitMeanMilliseconds = generatedDrawableWaitSamplesDelta > 0L
-                ? (double) generatedDrawableWaitNanosDelta
-                        / (double) generatedDrawableWaitSamplesDelta / 1_000_000.0
-                : 0.0;
-        double realDrawableWaitMeanMilliseconds = realDrawableWaitSamplesDelta > 0L
-                ? (double) realDrawableWaitNanosDelta
-                        / (double) realDrawableWaitSamplesDelta / 1_000_000.0
-                : 0.0;
-        Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=FI_TRANSPORT_TELEMETRY accepted_pairs_delta={} generated_presentations_delta={} real_presentations_delta={} real_only_presentations_delta={} dropped_generated_late_delta={} backpressure_drops_delta={} out_of_order_presentations_delta={} target_misses_delta={}",
-                acceptedPairsDelta,
-                generatedDelta,
-                realPresentationsDelta,
-                realOnlyPresentationsDelta,
-                droppedGeneratedLateDelta,
-                backpressureDropsDelta,
-                outOfOrderPresentationsDelta,
-                targetMissesDelta
-        );
-        Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=FI_ADMISSION_TELEMETRY source_attempts_delta={} source_delta_samples_delta={} scheduler_accepted_delta={} scheduler_warming_delta={} scheduler_too_slow_delta={} scheduler_too_fast_delta={} coordinator_real_only_delta={} interpolation_failures_delta={} raw_cadence_too_slow_delta={} source_delta_mean_ms={} admission_waits_delta={} admission_wait_mean_ms={}",
-                sourceAttemptsDelta,
-                sourceDeltaSamplesDelta,
-                schedulerAcceptedDelta,
-                schedulerWarmingDelta,
-                schedulerTooSlowDelta,
-                schedulerTooFastDelta,
-                coordinatorRealOnlyDelta,
-                interpolationFailuresDelta,
-                rawCadenceTooSlowDelta,
-                sourceDeltaMeanMilliseconds,
-                admissionWaitsDelta,
-                admissionWaitMeanMilliseconds
-        );
-        Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=FI_ON_GLASS_CADENCE timed_intervals_delta={} timed_mean_ms={} target_mean_ms={} mean_slack_ms={} generated_to_real_intervals_delta={} generated_to_real_mean_ms={} generated_to_real_misses_delta={} real_to_generated_intervals_delta={} real_to_generated_mean_ms={} real_to_generated_misses_delta={} target_120_delta={} target_80_delta={} target_60_delta={} intervals_over_22_ms_delta={} severe_late_delta={} retarget_boundaries_delta={}",
-                timedIntervalsDelta,
-                timedIntervalMeanMilliseconds,
-                timedTargetMeanMilliseconds,
-                timedMeanSlackMilliseconds,
-                generatedToRealIntervalsDelta,
-                generatedToRealMeanMilliseconds,
-                generatedToRealMissesDelta,
-                realToGeneratedIntervalsDelta,
-                realToGeneratedMeanMilliseconds,
-                realToGeneratedMissesDelta,
-                target120IntervalsDelta,
-                target80IntervalsDelta,
-                target60IntervalsDelta,
-                intervalsOver22MillisecondsDelta,
-                severeLateIntervalsDelta,
-                retargetBoundariesDelta
-        );
-        Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=FI_PHASE_DIAGNOSTICS severe_generated_to_real_delta={} severe_real_to_generated_delta={} severe_other_delta={} gate_releases_delta={} gate_lateness_mean_ms={} gate_lateness_process_max_ms={} generated_drawable_wait_samples_delta={} generated_drawable_wait_mean_ms={} generated_drawable_wait_process_max_ms={} real_drawable_wait_samples_delta={} real_drawable_wait_mean_ms={} real_drawable_wait_process_max_ms={}",
-                severeGeneratedToRealDelta,
-                severeRealToGeneratedDelta,
-                severeOtherDelta,
-                gateReleasesDelta,
-                gateLatenessMeanMilliseconds,
-                gateLatenessMaximumNanos / 1_000_000.0,
-                generatedDrawableWaitSamplesDelta,
-                generatedDrawableWaitMeanMilliseconds,
-                generatedDrawableWaitMaximumNanos / 1_000_000.0,
-                realDrawableWaitSamplesDelta,
-                realDrawableWaitMeanMilliseconds,
-                realDrawableWaitMaximumNanos / 1_000_000.0
-        );
-        Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=FI_TELEMETRY generated_delta={}",
-                generatedDelta
-        );
-        MetalDevice device = MetalDevice.getInstance();
-        FrameInterpolationRuntimeStatus runtime = device == null
-                ? null : device.frameInterpolationRuntimeStatus();
-        if (runtime != null) {
-            Metallum.LOGGER.info(
-                    "METALLUM_BENCHMARK EVENT=FI_RUNTIME_STATUS state={} reason={} session={} session_generated_presented={}",
-                    runtime.state(),
-                    runtime.reason(),
-                    runtime.sessionId(),
-                    runtime.presentedGeneratedCount()
-            );
-        }
-        if (this.fiRuntimeMeasurementStart != null
-                && this.fiRuntimeMeasurementStart.state()
-                == FrameInterpolationRuntimeStatus.State.UNAVAILABLE
-                && isFrameInterpolationRuntimeFallbackReason(
-                        this.fiRuntimeMeasurementStart.reason()
-                )) {
-            boolean safeFallback = generatedDelta == 0L
-                    && realOnlyPresentationsDelta
-                    >= Math.max(0L, this.measureFrames - FI_TRANSPORT_SNAPSHOT_TOLERANCE);
-            Metallum.LOGGER.info(
-                    "METALLUM_BENCHMARK EVENT={} generated_tail_delta={} real_only_tail_delta={} measured_frames={} boundary_skew={} reason={}",
-                    safeFallback ? "FI_FALLBACK_COMPLETE" : "FI_FALLBACK_FAIL",
-                    generatedDelta,
-                    realOnlyPresentationsDelta,
-                    this.measureFrames,
-                    FI_TRANSPORT_SNAPSHOT_TOLERANCE,
-                    this.fiRuntimeMeasurementStart.reason()
-            );
-            if (!safeFallback) {
-                fail(
-                        minecraft,
-                        "FI unavailable fallback did not preserve an uninterrupted real-only stream"
-                );
-                return false;
-            }
-        }
-        // Safe fallback is a renderer-readiness proof, not an FI success.
-        // The strict --fi-validation contract below still requires ACTIVE.
-        if (runtime == null
-                || runtime.state() != FrameInterpolationRuntimeStatus.State.ACTIVE) {
-            String state = runtime == null ? "MISSING" : runtime.state().name();
-            String reason = runtime == null ? "DEVICE_UNAVAILABLE" : runtime.reason().name();
-            Metallum.LOGGER.error(
-                    "METALLUM_BENCHMARK EVENT=FI_RUNTIME_FAIL state={} reason={} real_only_presentations_delta={}",
-                    state,
-                    reason,
-                    realOnlyPresentationsDelta
-            );
-            fail(
-                    minecraft,
-                    "FI did not reach and retain an on-glass Active state (state="
-                            + state + ", reason=" + reason + ")"
-            );
-            return false;
-        }
-        if (!hasMinimumGeneratedPresentations(
-                this.fiGeneratedMeasurementStart,
-                generatedEnd,
-                this.fiMinimumGenerated
-        )) {
-            Metallum.LOGGER.error(
-                    "METALLUM_BENCHMARK EVENT=FI_GENERATED_FAIL generated_delta={} minimum={}",
-                    generatedDelta,
-                    this.fiMinimumGenerated
-            );
-            fail(
-                    minecraft,
-                    "FI generated presentations below required minimum (generated_delta="
-                            + generatedDelta + ", minimum=" + this.fiMinimumGenerated + ")"
-            );
-            return false;
-        }
-        if (!hasHealthyFrameInterpolationTransport(
-                acceptedPairsDelta,
-                generatedDelta,
-                realPresentationsDelta,
-                droppedGeneratedLateDelta,
-                backpressureDropsDelta,
-                outOfOrderPresentationsDelta,
-                this.fiMinimumGenerated,
-                this.measureFrames,
-                FI_TRANSPORT_SNAPSHOT_TOLERANCE
-        )) {
-            Metallum.LOGGER.error(
-                    "METALLUM_BENCHMARK EVENT=FI_TRANSPORT_FAIL accepted_pairs_delta={} generated_presentations_delta={} real_presentations_delta={} backpressure_drops_delta={} out_of_order_presentations_delta={} target_misses_delta={} minimum_generated={} measured_frames={} boundary_skew={}",
-                    acceptedPairsDelta,
-                    generatedDelta,
-                    realPresentationsDelta,
-                    backpressureDropsDelta,
-                    outOfOrderPresentationsDelta,
-                    targetMissesDelta,
-                    this.fiMinimumGenerated,
-                    this.measureFrames,
-                    FI_TRANSPORT_SNAPSHOT_TOLERANCE
-            );
-            fail(
-                    minecraft,
-                    "FI transport did not preserve generated/mandatory-real presentation "
-                            + "without backpressure"
-            );
-            return false;
-        }
-        if (!hasHealthyFrameInterpolationCadence(
-                generatedDelta,
-                timedIntervalsDelta,
-                timedIntervalNanosDelta,
-                timedTargetNanosDelta,
-                timedMeanSlackNanosDelta,
-                generatedToRealIntervalsDelta,
-                targetMissesDelta,
-                severeLateIntervalsDelta,
-                this.fiMinimumGenerated,
-                FI_TRANSPORT_SNAPSHOT_TOLERANCE
-        )) {
-            Metallum.LOGGER.error(
-                    "METALLUM_BENCHMARK EVENT=FI_CADENCE_FAIL generated_presentations_delta={} timed_intervals_delta={} timed_mean_ms={} target_mean_ms={} mean_slack_ms={} generated_to_real_intervals_delta={} stable_target_misses_delta={} severe_late_delta={} retarget_boundaries_delta={} minimum_generated={} boundary_skew={}",
-                    generatedDelta,
-                    timedIntervalsDelta,
-                    timedIntervalMeanMilliseconds,
-                    timedTargetMeanMilliseconds,
-                    timedMeanSlackMilliseconds,
-                    generatedToRealIntervalsDelta,
-                    targetMissesDelta,
-                    severeLateIntervalsDelta,
-                    retargetBoundariesDelta,
-                    this.fiMinimumGenerated,
-                    FI_TRANSPORT_SNAPSHOT_TOLERANCE
-            );
-            fail(minecraft, "FI on-glass cadence did not meet the stable ProMotion contract");
-            return false;
-        }
-        if (!hasPreferredFrameInterpolationMinorLateTail(
-                timedIntervalsDelta,
-                targetMissesDelta,
-                FI_TRANSPORT_SNAPSHOT_TOLERANCE
-        )) {
-            Metallum.LOGGER.warn(
-                    "METALLUM_BENCHMARK EVENT=FI_CADENCE_WARNING reason=minor_late_tail stable_target_misses_delta={} timed_intervals_delta={} preferred_maximum={}",
-                    targetMissesDelta,
-                    timedIntervalsDelta,
-                    saturatedAdd(ceilDivide(timedIntervalsDelta, 20L),
-                            FI_TRANSPORT_SNAPSHOT_TOLERANCE)
-            );
-        }
-        Metallum.LOGGER.info(
-                "METALLUM_BENCHMARK EVENT=FI_GENERATED_COMPLETE generated_delta={} minimum={}",
-                generatedDelta,
-                this.fiMinimumGenerated
-        );
-        return true;
-    }
-
-    static boolean isFrameInterpolationRuntimeFallbackReason(
-            final FrameInterpolationRuntimeStatus.Reason reason
-    ) {
-        return reason == FrameInterpolationRuntimeStatus.Reason.ON_GLASS_CADENCE
-                || reason == FrameInterpolationRuntimeStatus.Reason.ON_GLASS_TIMESTAMP
-                || reason == FrameInterpolationRuntimeStatus.Reason.WARMUP_TIMEOUT;
-    }
-
-    /** A process-lifetime native counter must not regress inside one benchmark segment. */
-    static long frameInterpolationTransportCounterDelta(final long start, final long end) {
-        return end >= start ? end - start : -1L;
-    }
-
-    /**
-     * Requires both useful generated output and the mandatory real stream to
-     * reach glass. The tolerance accounts for a small callback tail around
-     * process-counter snapshots; it is not used as a resource-lifetime proof.
-     */
-    static boolean hasHealthyFrameInterpolationTransport(
-            final long acceptedPairs,
-            final long generatedPresentations,
-            final long realPresentations,
-            final long droppedGeneratedLate,
-            final long backpressureDrops,
-            final long outOfOrderPresentations,
-            final long minimumGenerated,
-            final long measuredFrames,
-            final long boundarySkew
-    ) {
-        if (acceptedPairs < 0L || generatedPresentations < 0L || realPresentations < 0L
-                || droppedGeneratedLate < 0L || backpressureDrops < 0L
-                || outOfOrderPresentations < 0L
-                || minimumGenerated < 0L || measuredFrames < 0L
-                || boundarySkew < 0L) {
-            return false;
-        }
-        long minimumReal = Math.max(measuredFrames - boundarySkew, 0L);
-        long minimumRealForGenerated = Math.max(generatedPresentations - boundarySkew, 0L);
-        long acceptedGeneratedDifference = acceptedPairs >= generatedPresentations
-                ? acceptedPairs - generatedPresentations
-                : generatedPresentations - acceptedPairs;
-        long maximumAcceptedGeneratedDifference = boundarySkew > Long.MAX_VALUE / 2L
-                ? Long.MAX_VALUE : boundarySkew * 2L;
-        return acceptedPairs >= minimumGenerated
-                && generatedPresentations >= minimumGenerated
-                && realPresentations >= minimumReal
-                && realPresentations >= minimumRealForGenerated
-                && acceptedGeneratedDifference <= maximumAcceptedGeneratedDifference
-                && droppedGeneratedLate == 0L
-                && backpressureDrops == 0L
-                && outOfOrderPresentations == 0L;
-    }
-
-    /**
-     * Validates only stable-target CAMetalDrawable callback intervals. Legal
-     * ProMotion step alternation is judged by its aggregate mean, while the
-     * severe p99 tail remains independently bounded. The preferred p95 minor
-     * tail is reported separately as a quality warning. Target changes are
-     * excluded natively instead of being mispriced against the newer target.
-     */
-    static boolean hasHealthyFrameInterpolationCadence(
-            final long generatedPresentations,
-            final long timedIntervals,
-            final long observedNanoseconds,
-            final long targetNanoseconds,
-            final long meanSlackNanoseconds,
-            final long generatedToRealIntervals,
-            final long stableTargetMisses,
-            final long severeLateIntervals,
-            final long minimumGenerated,
-            final long boundarySkew
-    ) {
-        if (generatedPresentations < 0L || timedIntervals < 0L
-                || observedNanoseconds < 0L || targetNanoseconds <= 0L
-                || meanSlackNanoseconds < 0L || generatedToRealIntervals < 0L
-                || stableTargetMisses < 0L || severeLateIntervals < 0L
-                || minimumGenerated < 0L || boundarySkew < 0L) {
-            return false;
-        }
-        long minimumTimedIntervals = minimumGenerated > Long.MAX_VALUE / 2L
-                ? Long.MAX_VALUE : minimumGenerated * 2L;
-        long minimumGeneratedToReal = Math.max(minimumGenerated - boundarySkew, 0L);
-        long snapshotAllowance = saturatedMultiply(
-                boundarySkew,
-                FI_CADENCE_SNAPSHOT_INTERVAL_NANOS
-        );
-        long aggregateBudget = saturatedAdd(
-                saturatedAdd(targetNanoseconds, meanSlackNanoseconds),
-                snapshotAllowance
-        );
-        long maximumSevereLate = saturatedAdd(ceilDivide(timedIntervals, 100L), boundarySkew);
-        return generatedPresentations >= minimumGenerated
-                && timedIntervals >= minimumTimedIntervals
-                && generatedToRealIntervals >= minimumGeneratedToReal
-                && observedNanoseconds <= aggregateBudget
-                && severeLateIntervals <= maximumSevereLate;
-    }
-
-    /** Preferred p95 QoS target; reported as a warning, not FI delivery failure. */
-    static boolean hasPreferredFrameInterpolationMinorLateTail(
-            final long timedIntervals,
-            final long stableTargetMisses,
-            final long boundarySkew
-    ) {
-        if (timedIntervals <= 0L || stableTargetMisses < 0L || boundarySkew < 0L) {
-            return false;
-        }
-        return stableTargetMisses <= saturatedAdd(
-                ceilDivide(timedIntervals, 20L),
-                boundarySkew
-        );
-    }
-
-    private static long ceilDivide(final long value, final long divisor) {
-        return value / divisor + (value % divisor == 0L ? 0L : 1L);
-    }
-
-    private static long saturatedAdd(final long left, final long right) {
-        return left > Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
-    }
-
-    private static long saturatedMultiply(final long left, final long right) {
-        return left != 0L && right > Long.MAX_VALUE / left ? Long.MAX_VALUE : left * right;
-    }
-
-    /**
-     * The native counter advances only from CAMetalDrawable presented handlers
-     * for generated frames. It deliberately excludes the source and real
-     * frames that keep interpolation fail-open.
-     */
-    static boolean hasMinimumGeneratedPresentations(
-            final long generatedStart,
-            final long generatedEnd,
-            final long minimum
-    ) {
-        return minimum >= 0L
-                && Long.compareUnsigned(generatedEnd, generatedStart) >= 0
-                && Long.compareUnsigned(generatedEnd - generatedStart, minimum) >= 0;
-    }
-
     private void fail(final Minecraft minecraft, final String reason) {
         Metallum.LOGGER.error("METALLUM_BENCHMARK EVENT=FAIL reason={}", reason);
         finish(minecraft);
@@ -6809,12 +7504,17 @@ public final class MetalFxBenchmarkController {
             return;
         }
         this.stage = Stage.STOPPING;
+        if (this.visualImageProbe != null) {
+            this.visualImageProbe.close();
+            this.visualImageProbe = null;
+        }
         if (TorchEpochTelemetry.snapshot().active()) {
             TorchEpochTelemetry.abort();
         }
         L6DynamicShadowBenchmarkTelemetry.abort();
         SodiumRelightOracle.abortObservation();
         SodiumRelightFastPath.abortObservation();
+        if (this.nightStability != null) this.nightStability.restore(minecraft);
         restoreSurvivalGuard(minecraft);
         restoreG6MatrixNetherPreparation(minecraft);
         clearL6DynamicShadowRoute(minecraft);
@@ -6949,158 +7649,5 @@ public final class MetalFxBenchmarkController {
         if (next == Stage.WAIT_ROUTE) {
             this.g4SourceReceiptFrames = 0;
         }
-    }
-
-    private static int positiveInt(final String name, final int defaultValue) {
-        String raw = System.getenv(name);
-        if (raw == null || raw.isBlank()) {
-            return defaultValue;
-        }
-        try {
-            int parsed = Integer.parseInt(raw);
-            return parsed > 0 ? parsed : defaultValue;
-        } catch (NumberFormatException ignored) {
-            return defaultValue;
-        }
-    }
-
-    private static String requiredEnv(final String name) {
-        String value = System.getenv(name);
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException(name + " is required");
-        }
-        return value;
-    }
-
-    private static String requiredMatching(final String name, final Pattern pattern) {
-        String value = requiredEnv(name);
-        if (!pattern.matcher(value).matches()) {
-            throw new IllegalArgumentException(name + " has an invalid value");
-        }
-        return value;
-    }
-
-    private static double finiteDouble(final String name) {
-        try {
-            double value = Double.parseDouble(requiredEnv(name));
-            if (!Double.isFinite(value)) {
-                throw new IllegalArgumentException(name + " must be finite");
-            }
-            return value;
-        } catch (NumberFormatException exception) {
-            throw new IllegalArgumentException(name + " must be a number", exception);
-        }
-    }
-
-    private static float finiteFloat(final String name) {
-        try {
-            float value = Float.parseFloat(requiredEnv(name));
-            if (!Float.isFinite(value)) {
-                throw new IllegalArgumentException(name + " must be finite");
-            }
-            return value;
-        } catch (NumberFormatException exception) {
-            throw new IllegalArgumentException(name + " must be a number", exception);
-        }
-    }
-
-    private static double positiveFiniteDouble(final String name) {
-        double value = finiteDouble(name);
-        if (value <= 0.0) {
-            throw new IllegalArgumentException(name + " must be > 0");
-        }
-        return value;
-    }
-
-    private static float positiveFiniteFloat(final String name) {
-        float value = finiteFloat(name);
-        if (value <= 0.0f) {
-            throw new IllegalArgumentException(name + " must be > 0");
-        }
-        return value;
-    }
-
-    private static long nonNegativeLong(final String name) {
-        try {
-            long value = Long.parseLong(requiredEnv(name));
-            if (value < 0L) {
-                throw new IllegalArgumentException(name + " must be >= 0");
-            }
-            return value;
-        } catch (NumberFormatException exception) {
-            throw new IllegalArgumentException(name + " must be an integer", exception);
-        }
-    }
-
-    private static int positiveIntStrict(final String name) {
-        try {
-            int value = Integer.parseInt(requiredEnv(name));
-            if (value <= 0) {
-                throw new IllegalArgumentException(name + " must be > 0");
-            }
-            return value;
-        } catch (NumberFormatException exception) {
-            throw new IllegalArgumentException(name + " must be an integer", exception);
-        }
-    }
-
-    private static int integer(final String name) {
-        try {
-            return Integer.parseInt(requiredEnv(name));
-        } catch (NumberFormatException exception) {
-            throw new IllegalArgumentException(name + " must be an integer", exception);
-        }
-    }
-
-    private static int nonNegativeIntStrict(final String name) {
-        try {
-            int value = Integer.parseInt(requiredEnv(name));
-            if (value < 0) {
-                throw new IllegalArgumentException(name + " must be >= 0");
-            }
-            return value;
-        } catch (NumberFormatException exception) {
-            throw new IllegalArgumentException(name + " must be an integer", exception);
-        }
-    }
-
-    private static boolean requiredBoolean(final String name) {
-        String value = requiredEnv(name);
-        if ("true".equals(value)) {
-            return true;
-        }
-        if ("false".equals(value)) {
-            return false;
-        }
-        throw new IllegalArgumentException(name + " must be true or false");
-    }
-
-    private static boolean optionalBoolean(final String name, final boolean defaultValue) {
-        String value = System.getenv(name);
-        if (value == null || value.isBlank()) {
-            return defaultValue;
-        }
-        if ("true".equals(value)) {
-            return true;
-        }
-        if ("false".equals(value)) {
-            return false;
-        }
-        throw new IllegalArgumentException(name + " must be true or false");
-    }
-
-    private static List<String> requiredCsv(final String name) {
-        String value = requiredEnv(name);
-        List<String> result = List.of(value.split(",", -1));
-        if (result.stream().anyMatch(String::isBlank)
-                || Set.copyOf(result).size() != result.size()) {
-            throw new IllegalArgumentException(name + " must contain unique non-empty values");
-        }
-        return result;
-    }
-
-    private static String env(final String name, final String defaultValue) {
-        String value = System.getenv(name);
-        return value == null || value.isBlank() ? defaultValue : value;
     }
 }

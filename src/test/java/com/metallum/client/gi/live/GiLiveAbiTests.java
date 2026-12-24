@@ -40,9 +40,9 @@ public final class GiLiveAbiTests {
     private static void testJavaLayouts() {
         GiLiveLayout.validateJavaLayouts();
         require(GiLiveLayout.HEADER_LAYOUT.byteSize() == 192L, "header size drifted");
-        require(GiLiveLayout.STATS_LAYOUT.byteSize() == 216L, "stats size drifted");
+        require(GiLiveLayout.STATS_LAYOUT.byteSize() == 232L, "stats size drifted");
         require(GiLiveLayout.CELLS_BYTES == 524_288L, "cascade packet size drifted");
-        require(GiLiveLayout.JAVA_PACKET_BYTES == 1_573_656L,
+        require(GiLiveLayout.JAVA_PACKET_BYTES == 1_573_672L,
                 "preallocated Java packet accounting drifted");
     }
 
@@ -156,6 +156,12 @@ public final class GiLiveAbiTests {
                     "bind-time visible mask decoded incorrectly");
             require(stats.receiverVisibleMask() == GiLiveLayout.READY_MASK_ALL,
                     "current receiver visible mask decoded incorrectly");
+            require(stats.lastFailureDomainKind()
+                            == GiLiveLayout.ERROR_DOMAIN_METAL_COMMAND_BUFFER
+                            && stats.lastFailureCode() == 8
+                            && stats.lastFailureRecoveryKind()
+                            == GiLiveLayout.ERROR_RECOVERY_OUT_OF_MEMORY,
+                    "native G6 completion error classification decoded incorrectly");
 
             packet.set(LE_INT, GiLiveLayout.STATS_RECEIVER_MASK_STATE_OFFSET, 8);
             expectIllegalArgument(() -> GiLiveGpuResources.decodeStats(packet),
@@ -186,7 +192,9 @@ public final class GiLiveAbiTests {
             );
             require(header.get(LE_INT, GiLiveLayout.HEADER_FLAGS_OFFSET) == handoffFlags
                             && GiLiveLayout.FLAG_RETAIN_CAPTURED_BASIS == 16
-                            && GiLiveLayout.KNOWN_FLAGS == 31,
+                            && GiLiveLayout.FLAG_RETAIN_PREPARED_CASCADE == 32
+                            && GiLiveLayout.FLAG_RESET_CASCADE_HISTORY == 64
+                            && GiLiveLayout.KNOWN_FLAGS == 127,
                     "Java retained-basis flag differs from the native header contract");
             expectIllegalArgument(() -> GiLiveGpuResources.writeHeader(
                             header, epoch, 1, 0, 0, stamp, 1_001L,
@@ -224,18 +232,26 @@ public final class GiLiveAbiTests {
 
     private static void testNativeRetainedHandoffSourceGuard() {
         final String source;
+        final String frozen;
         final String transport;
         try {
-            source = Files.readString(Path.of("src/main/native/MetallumNative.swift"));
+            source = Files.readString(Path.of("src/main/native/gi/GiLive.swift"));
+            frozen = Files.readString(Path.of("src/main/native/gi/GiTransport.swift"));
             transport = Files.readString(Path.of("src/main/metal/MetallumGiTransport.metal"));
         } catch (java.io.IOException failure) {
             throw new AssertionError("could not read native G6 handoff source", failure);
         }
         int liveKernel = transport.indexOf("kernel void metallum_gi_live_jacobi_sh_v1");
         int liveCoverageWrite = transport.indexOf(
-                "1.0h, 0.0h, 0.0h), atlasPosition);", liveKernel
+                "confidence.write(float4(clamp(knownWeight, 0.0f, 1.0f),", liveKernel
+        );
+        int liveFaceSupportWrite = transport.indexOf(
+                "float(supportMask) * (1.0f / 255.0f)", liveKernel
         );
         require(source.contains("metallumGiLiveFlagRetainCapturedBasisV1: UInt32 = 1 << 4")
+                        && source.contains("metallumGiLiveFlagRetainPreparedCascadeV1: UInt32 = 1 << 5")
+                        && source.contains("metallumGiLiveFlagResetCascadeHistoryV1: UInt32 = 1 << 6")
+                        && source.contains("metallumGiLiveKnownFlagsV1: UInt32 = (1 << 7) - 1")
                         && source.contains("header.reserved32 <= 16")
                         && source.contains("if !retainCapturedBasis {")
                         && source.indexOf("if inFlightMask != 0 {")
@@ -256,16 +272,17 @@ public final class GiLiveAbiTests {
                         && source.contains(
                         "receiverBrickMasks[cascade] = preserving ? retainedReceiver : 0")
                         && source.contains(
-                        "let sampleable = carrierSafe ? receiverBrickMasks[cascade] : 0")
+                        "carrierSafe ? receiverBrickMasks[cascade] & ~suppressed[cascade] : 0")
                         && source.contains(
                         "let confidence = makeTexture(.rg8Unorm, depth: metallumGiLiveAtlasDepthV1")
                         && source.contains(
                         "let scratchConfidence = makeTexture(.rg8Unorm, depth: Self.edge")
-                        && source.contains(
+                        && frozen.contains(
                         "let confidence = makeTexture(.r8Unorm, \"Metallum G4 frozen path confidence\")")
                         && liveKernel >= 0 && liveCoverageWrite > liveKernel
+                        && liveFaceSupportWrite > liveCoverageWrite
                         && !source.contains("exactBrickMasks.contains(where:"),
-                "native G6 handoff/coverage contract is not an explicit retained snapshot");
+                "native G6 retained snapshot or confidence/face-support write is incomplete");
     }
 
     private static void testPublicationOrdering() {
@@ -297,7 +314,7 @@ public final class GiLiveAbiTests {
             );
             expectIllegalArgument(
                     () -> MetalNativeBridge.metallum_gi_live_get_stats_v1(
-                            MemorySegment.NULL, tiny, 216L
+                            MemorySegment.NULL, tiny, GiLiveLayout.STATS_BYTES
                     ),
                     "stats bridge accepted a byte count larger than its segment"
             );
@@ -338,6 +355,12 @@ public final class GiLiveAbiTests {
         packet.set(LE_INT, GiLiveLayout.STATS_RESET_SOURCE_OFFSET, 1);
         packet.set(LE_INT, GiLiveLayout.STATS_RESET_EXPLICIT_OFFSET, 1);
         packet.set(LE_INT, GiLiveLayout.STATS_RESET_DEVICE_OFFSET, 1);
+        packet.set(LE_INT, GiLiveLayout.STATS_LAST_FAILURE_STATUS_OFFSET, 5);
+        packet.set(LE_INT, GiLiveLayout.STATS_LAST_FAILURE_DOMAIN_KIND_OFFSET,
+                GiLiveLayout.ERROR_DOMAIN_METAL_COMMAND_BUFFER);
+        packet.set(LE_INT, GiLiveLayout.STATS_LAST_FAILURE_CODE_OFFSET, 8);
+        packet.set(LE_INT, GiLiveLayout.STATS_LAST_FAILURE_RECOVERY_KIND_OFFSET,
+                GiLiveLayout.ERROR_RECOVERY_OUT_OF_MEMORY);
         return packet;
     }
 

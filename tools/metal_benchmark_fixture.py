@@ -647,10 +647,10 @@ def _renderer_properties(
             "benchmark settings renderer_properties.improvedLighting "
             "must be true or false"
         )
-    if lighting_preset not in {"performance", "balanced", "ultra"}:
+    if lighting_preset not in {"performance", "balanced", "high", "ultra"}:
         raise FixtureError(
             "benchmark settings renderer_properties.lightingPreset "
-            "must be performance, balanced, or ultra"
+            "must be performance, balanced, high, or ultra"
         )
     result = {
         "improvedLighting": improved_lighting,
@@ -682,15 +682,17 @@ def settings_values(
     spec_raw, payload = _load_strict_json(spec_path, "benchmark settings")
     spec = _object(payload, "benchmark settings root")
     schema_version = _integer(spec.get("schema_version"), "settings.schema_version", 1)
-    if schema_version not in (1, 2, 3):
+    if schema_version not in (1, 2, 3, 4):
         raise FixtureError("unsupported benchmark settings schema_version")
     expected_root_keys = {
         "schema_version", "id", "options", "hdr_properties",
         "metalfx_properties", "sodium_options", "sodium_mixin_properties",
         "fabric_default_resource_packs", "runtime",
     }
-    if schema_version == 2:
+    if schema_version in (2, 4):
         expected_root_keys.update({"frame_interpolation", "renderer_properties"})
+    if schema_version == 4:
+        expected_root_keys.add("temporal_properties")
     elif schema_version == 3:
         expected_root_keys.add("renderer_properties")
     _settings_exact_keys(spec, "root", expected_root_keys)
@@ -700,6 +702,18 @@ def settings_values(
     expected_metalfx = _object(
         spec.get("metalfx_properties"), "settings.metalfx_properties"
     )
+    expected_temporal_properties = None
+    if schema_version == 4:
+        expected_temporal_properties = _object(
+            spec.get("temporal_properties"), "settings.temporal_properties"
+        )
+        _settings_exact_keys(
+            expected_temporal_properties,
+            "temporal_properties",
+            {"mode"},
+        )
+        if expected_temporal_properties.get("mode") != "off":
+            raise FixtureError("schema-v4 Spatial FI requires Temporal mode off during the diagnostic")
     expected_sodium = _object(spec.get("sodium_options"), "settings.sodium_options")
     expected_sodium_mixins = _object(
         spec.get("sodium_mixin_properties"), "settings.sodium_mixin_properties"
@@ -741,6 +755,8 @@ def settings_values(
         "settings.runtime.sodium_chunk_builder_threads",
         1,
     )
+    frame_interpolation_method = "off"
+    frame_interpolation_target_hz = 0
     if schema_version in (1, 3):
         frame_interpolation_enabled = False
         temporal_mode = "unchanged"
@@ -754,22 +770,41 @@ def settings_values(
         expected_frame_interpolation = _object(
             spec.get("frame_interpolation"), "settings.frame_interpolation"
         )
-        _settings_exact_keys(
-            expected_frame_interpolation,
-            "frame_interpolation",
-            {"enabled", "temporal_mode", "overlay", "minimum_generated_percent"},
-        )
+        if schema_version == 2:
+            _settings_exact_keys(
+                expected_frame_interpolation,
+                "frame_interpolation",
+                {"enabled", "temporal_mode", "overlay", "minimum_generated_percent"},
+            )
+            frame_interpolation_method = "temporal"
+            temporal_mode = expected_frame_interpolation.get("temporal_mode")
+            if temporal_mode not in {"quality", "performance", "ultra_performance"}:
+                raise FixtureError(
+                    "benchmark settings frame_interpolation.temporal_mode must be a fixed Temporal preset"
+                )
+        else:
+            _settings_exact_keys(
+                expected_frame_interpolation,
+                "frame_interpolation",
+                {"enabled", "mode", "target_hz", "overlay", "minimum_generated_percent"},
+            )
+            frame_interpolation_method = expected_frame_interpolation.get("mode")
+            if frame_interpolation_method != "spatial":
+                raise FixtureError("schema-v4 frame interpolation mode must be spatial")
+            frame_interpolation_target_hz = _integer(
+                expected_frame_interpolation.get("target_hz"),
+                "settings.frame_interpolation.target_hz",
+                60,
+            )
+            if frame_interpolation_target_hz not in (60, 120):
+                raise FixtureError("Spatial FI target_hz must be 60 or 120")
+            temporal_mode = expected_temporal_properties["mode"]
         frame_interpolation_enabled = expected_frame_interpolation.get("enabled")
         frame_interpolation_overlay = expected_frame_interpolation.get("overlay")
         if not isinstance(frame_interpolation_enabled, bool):
             raise FixtureError("benchmark settings frame_interpolation.enabled must be a boolean")
         if not isinstance(frame_interpolation_overlay, bool):
             raise FixtureError("benchmark settings frame_interpolation.overlay must be a boolean")
-        temporal_mode = expected_frame_interpolation.get("temporal_mode")
-        if temporal_mode not in {"quality", "performance", "ultra_performance"}:
-            raise FixtureError(
-                "benchmark settings frame_interpolation.temporal_mode must be a fixed Temporal preset"
-            )
         minimum_generated_percent = _integer(
             expected_frame_interpolation.get("minimum_generated_percent"),
             "settings.frame_interpolation.minimum_generated_percent",
@@ -822,7 +857,7 @@ def settings_values(
         "off", "temporal", "quality", "performance", "ultra_performance",
     }:
         raise FixtureError("MetalFX Temporal property mode must be a supported mode")
-    if schema_version == 2 and actual_temporal_mode != temporal_mode:
+    if schema_version in (2, 4) and actual_temporal_mode != temporal_mode:
         raise FixtureError(
             "MetalFX Temporal property mode differs from "
             f"{settings_id}: expected {temporal_mode}, found {actual_temporal_mode}"
@@ -932,13 +967,25 @@ def settings_values(
         "runtime": expected_runtime,
         "resource_packs_sha256": resource_packs_sha256,
     }
-    if schema_version in (2, 3):
+    if schema_version == 4:
+        canonical_settings["temporal_properties"] = {
+            "mode": actual_temporal_mode,
+        }
+    if schema_version in (2, 3, 4):
         canonical_settings["schema_version"] = schema_version
         canonical_settings["renderer_properties"] = actual_renderer_properties
     if schema_version == 2:
         canonical_settings["frame_interpolation"] = {
             "enabled": frame_interpolation_enabled,
             "temporal_mode": temporal_mode,
+            "overlay": frame_interpolation_overlay,
+            "minimum_generated_percent": minimum_generated_percent,
+        }
+    elif schema_version == 4:
+        canonical_settings["frame_interpolation"] = {
+            "enabled": frame_interpolation_enabled,
+            "mode": frame_interpolation_method,
+            "target_hz": frame_interpolation_target_hz,
             "overlay": frame_interpolation_overlay,
             "minimum_generated_percent": minimum_generated_percent,
         }
@@ -974,7 +1021,7 @@ def settings_values(
             "frame_interpolation.minimum_generated_percent",
         ),
     ]
-    if schema_version in (2, 3):
+    if schema_version in (2, 3, 4):
         result.extend([
             _setting_output(
                 actual_renderer_properties["improvedLighting"],
@@ -990,6 +1037,11 @@ def settings_values(
             actual_renderer_properties["globalIllumination"],
             "renderer.globalIllumination",
         ))
+    if schema_version == 4:
+        result.extend([
+            _setting_output(frame_interpolation_method, "frame_interpolation.mode"),
+            _setting_output(frame_interpolation_target_hz, "frame_interpolation.target_hz"),
+        ])
     return result
 
 
@@ -1059,21 +1111,23 @@ def apply_runtime_settings(
     renderer_path: Path,
     temporal_path: Path,
 ) -> None:
-    """Apply a tracked schema-v2 FI or schema-v3 GI_OFF runtime profile."""
+    """Apply a tracked FI or GI_OFF profile to temporary runtime settings."""
     _raw, payload = _load_strict_json(spec_path, "benchmark settings")
     spec = _object(payload, "benchmark settings root")
     schema_version = _integer(spec.get("schema_version"), "settings.schema_version", 1)
-    if schema_version not in (2, 3):
+    if schema_version not in (2, 3, 4):
         raise FixtureError(
-            "runtime settings application requires benchmark settings schema_version 2 or 3"
+            "runtime settings application requires benchmark settings schema_version 2, 3, or 4"
         )
     expected_root_keys = {
         "schema_version", "id", "options", "hdr_properties",
         "metalfx_properties", "sodium_options", "sodium_mixin_properties",
         "fabric_default_resource_packs", "runtime", "renderer_properties",
     }
-    if schema_version == 2:
+    if schema_version in (2, 4):
         expected_root_keys.add("frame_interpolation")
+    if schema_version == 4:
+        expected_root_keys.add("temporal_properties")
     _settings_exact_keys(
         spec, "root", expected_root_keys,
     )
@@ -1082,28 +1136,52 @@ def apply_runtime_settings(
     expected_metalfx = _object(
         spec.get("metalfx_properties"), "settings.metalfx_properties"
     )
+    expected_temporal_properties = None
+    if schema_version == 4:
+        expected_temporal_properties = _object(
+            spec.get("temporal_properties"), "settings.temporal_properties"
+        )
+        _settings_exact_keys(
+            expected_temporal_properties,
+            "temporal_properties",
+            {"mode"},
+        )
+        if expected_temporal_properties.get("mode") != "off":
+            raise FixtureError("schema-v4 Spatial FI requires temporary Temporal mode off")
     expected_renderer_properties = _renderer_properties(spec, schema_version)
-    if schema_version == 2:
+    if schema_version in (2, 4):
         expected_frame_interpolation = _object(
             spec.get("frame_interpolation"), "settings.frame_interpolation"
         )
-        _settings_exact_keys(
-            expected_frame_interpolation,
-            "frame_interpolation",
-            {"enabled", "temporal_mode", "overlay", "minimum_generated_percent"},
-        )
+        if schema_version == 2:
+            _settings_exact_keys(
+                expected_frame_interpolation,
+                "frame_interpolation",
+                {"enabled", "temporal_mode", "overlay", "minimum_generated_percent"},
+            )
+            temporal_mode = expected_frame_interpolation.get("temporal_mode")
+            if temporal_mode not in {"quality", "performance", "ultra_performance"}:
+                raise FixtureError("invalid schema-v2 Temporal FI runtime settings")
+        else:
+            _settings_exact_keys(
+                expected_frame_interpolation,
+                "frame_interpolation",
+                {"enabled", "mode", "target_hz", "overlay", "minimum_generated_percent"},
+            )
+            if expected_frame_interpolation.get("mode") != "spatial" \
+                    or expected_frame_interpolation.get("target_hz") not in (60, 120):
+                raise FixtureError("invalid schema-v4 Spatial FI runtime settings")
+            temporal_mode = expected_temporal_properties["mode"]
         enabled = expected_frame_interpolation.get("enabled")
-        temporal_mode = expected_frame_interpolation.get("temporal_mode")
-        if not isinstance(enabled, bool) or temporal_mode not in {
-            "quality", "performance", "ultra_performance",
-        }:
-            raise FixtureError("invalid schema-v2 frame interpolation runtime settings")
+        if not isinstance(enabled, bool):
+            raise FixtureError("invalid frame_interpolation.enabled runtime setting")
     else:
         enabled = False
         temporal_mode = None
     for description, values in (
         ("HDR properties", expected_hdr),
         ("MetalFX properties", expected_metalfx),
+        ("MetalFX Temporal properties", expected_temporal_properties or {}),
     ):
         for key, value in values.items():
             if not isinstance(value, str) or not value or "\n" in value or "\r" in value:
@@ -1113,6 +1191,9 @@ def apply_runtime_settings(
         _replace_property(hdr_path, "HDR properties", key, value)
     for key, value in expected_metalfx.items():
         _replace_property(metalfx_path, "MetalFX properties", key, value)
+    if expected_temporal_properties is not None:
+        for key, value in expected_temporal_properties.items():
+            _replace_property(temporal_path, "MetalFX Temporal properties", key, value)
     _replace_property(
         renderer_path,
         "renderer properties",

@@ -474,6 +474,12 @@ public final class GodRayVisibilityDiagnostic {
         return DEFAULT_INTENSITY;
     }
 
+    /** The applied style slider, without diagnostic property or environment overrides. */
+    public static float appliedIntensity() {
+        Float value = intensityOverride;
+        return value == null || !Float.isFinite(value) ? DEFAULT_INTENSITY : value;
+    }
+
     public static void setIntensity(final float intensity) {
         intensityOverride = Math.clamp(intensity, 0.0f, 1.0f);
     }

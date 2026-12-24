@@ -47,15 +47,18 @@ public final class MTLBlitCommandEncoder extends MTLCommandEncoder {
             final MemorySegment sourceTexture,
             final MemorySegment destinationTexture,
             final long mipLevel,
+            final long sourceSlice,
             final long sourceX,
             final long sourceY,
+            final long destinationSlice,
             final long destX,
             final long destY,
             final long width,
             final long height
     ) {
         MetalNativeBridge.MTLBlitCommandEncoder_copyFromTextureToTexture(
-                handle(), sourceTexture, destinationTexture, mipLevel, sourceX, sourceY, destX, destY, width, height
+                handle(), sourceTexture, destinationTexture, mipLevel, sourceSlice, sourceX, sourceY,
+                destinationSlice, destX, destY, width, height
         );
     }
 

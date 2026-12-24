@@ -1,0 +1,9 @@
+MacLuma is a community fork of the original Metallum renderer by Kokodio.
+Upstream source: https://github.com/kokodio/metallum
+Fork source: https://github.com/SergeyWithNormalName/metallum
+
+The MIT notice is included in LICENSE_metallum.
+Acknowledgements for work adapted from other forks are in META-INF/THANKS.md.
+
+Unofficial community mod for Minecraft. Independently developed and unaffiliated
+with Mojang or Microsoft.

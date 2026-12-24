@@ -3,7 +3,7 @@ import json
 import glob
 from pathlib import Path
 
-LOG_DIR = Path("/Users/sergejgenerozov/Documents/Эксперимент с модом/metallum/run/logs/metallum-benchmarks")
+LOG_DIR = Path(__file__).resolve().parents[1] / "run/logs/metallum-benchmarks"
 
 def analyze_stages(pattern, label):
     files = sorted(glob.glob(str(LOG_DIR / f"*{pattern}*.raw.jsonl")))

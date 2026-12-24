@@ -58,7 +58,12 @@ public final class SodiumHdrShaderPatcher {
                 patched,
                 "    fragColor = _linearFog(color, v_FragDistance, u_FogColor, u_EnvironmentFog, u_RenderFog, fadeFactor);",
                 "    fragColor = _linearFog(color, v_FragDistance, u_FogColor, u_EnvironmentFog, u_RenderFog, fadeFactor);\n"
-                        + "    uint metallumHdrSourceEmission = (" + MATERIAL_VARYING + " >> 3u) & 15u;\n"
+                        + "    bool metallumHdrGlassMaterial = ((" + MATERIAL_VARYING + " & 7u) == 6u)\n"
+                        + "            && (((" + MATERIAL_VARYING + " >> 7u) & 1u) != 0u);\n"
+                        + "    uint metallumHdrSourceEmission = metallumHdrGlassMaterial ? 0u\n"
+                        + "            : ((" + MATERIAL_VARYING + " >> 3u) & 15u);\n"
+                        + "    if (metallumHdrMaterial == 0x3fu) metallumHdrSourceEmission = 15u;\n"
+                        + "    if (metallumHdrMaterial == 0x37u) metallumHdrSourceEmission = 10u;\n"
                         + "    float metallumHdrCoverage = clamp(fragColor.a, 0.0, 1.0)\n"
                         + "            * (float(metallumHdrSourceEmission) / 15.0);\n"
                         + "    uint metallumHdrStrength = uint(round(clamp(metallumHdrCoverage, 0.0, 1.0) * 127.0));\n"

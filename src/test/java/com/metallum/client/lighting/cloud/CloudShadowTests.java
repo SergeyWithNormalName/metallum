@@ -2,6 +2,7 @@ package com.metallum.client.lighting.cloud;
 
 import com.metallum.client.lighting.EnvironmentDescriptor;
 import net.minecraft.client.CloudStatus;
+import net.minecraft.client.renderer.CloudRenderer;
 import org.joml.Vector3f;
 
 import java.nio.ByteBuffer;
@@ -28,7 +29,61 @@ public final class CloudShadowTests {
         testAnimationMovementOffset();
         testResourceGenerationAndFailOpen();
         testCloudReflectionStateSurvivesDusk();
+        testSteppedCloudMesh();
         System.out.println("All CloudShadowTests passed successfully.");
+    }
+
+    private static void testSteppedCloudMesh() {
+        int width = 11;
+        int height = 7;
+        long[] cells = new long[width * height];
+        for (int z = -1; z <= 1; z++) {
+            for (int x = 2; x <= 4; x++) {
+                cells[Math.floorMod(z, height) * width + x] = 1L;
+            }
+        }
+        CloudSlabMesh mesh = new CloudSlabMesh(new CloudRenderer.TextureData(cells, width, height));
+        ByteBuffer faces = ByteBuffer.allocate(CloudSlabMesh.bufferSize(6));
+        mesh.build(faces, 0, 0, 6, true, -1, 2);
+        faces.flip();
+        int coreBottoms = 0;
+        int risers = 0;
+        int exteriorWalls = 0;
+        while (faces.hasRemaining()) {
+            int highX = faces.get();
+            int highZ = faces.get();
+            int flags = Byte.toUnsignedInt(faces.get());
+            int metadata = Byte.toUnsignedInt(faces.get());
+            int x = highX * 2 + ((flags >>> 7) & 1);
+            int z = highZ * 2 + ((flags >>> 6) & 1);
+            require(x >= 2 && x <= 4 && Math.abs(z) <= 1, "Cloud face coordinates lost signed packing");
+            if (x == 3 && z == 0 && (flags & 7) == 0) {
+                require(metadata == 32, "A fully enclosed bottom must be deep and have no rim");
+                coreBottoms++;
+            }
+            if ((flags & 8) != 0) {
+                require(x == 3 && z == 0 && (flags & 7) == 4 && metadata == 32,
+                        "A visible riser must connect the deep slab to its shallower neighbor");
+                risers++;
+            } else if ((flags & 7) >= 2) {
+                require((metadata & (1 << ((flags & 7) - 2))) != 0,
+                        "Exterior walls must have an exposed edge in their own direction");
+                exteriorWalls++;
+            }
+        }
+        require(coreBottoms == 1 && risers == 1 && exteriorWalls > 0,
+                "Dense core, internal step and exterior walls must all be present");
+
+        faces.clear();
+        mesh.build(faces, 0, 0, 6, false, -1, 1);
+        require(faces.position() == 9 * CloudSlabMesh.FACE_BYTES, "Fast clouds must emit one quad per occupied cell");
+        faces.flip();
+        while (faces.hasRemaining()) {
+            faces.get();
+            faces.get();
+            require((faces.get() & 63) == 32 && (faces.get() & 32) == 0,
+                    "Fast clouds must retain a flat shape and clamp the depth class");
+        }
     }
 
     private static void testModeResolution() {
@@ -182,12 +237,12 @@ public final class CloudShadowTests {
         }
 
         // Bounded attenuation at full opacity:
-        // Flat min transmittance = 1.0 - 0.90 = 0.10
-        require(approxEqual(CloudShadowPolicy.flatTransmittance(1.0f, 1.0f), 0.10f),
-                "Flat min transmittance at 100% opacity must be 0.10");
-        // Volumetric min transmittance = 1.0 - 0.95 = 0.05
-        require(approxEqual(CloudShadowPolicy.volumetricTransmittance(1.0f, 1.0f), 0.05f),
-                "Volumetric min transmittance at 100% opacity must be 0.05");
+        // Flat min transmittance = 1.0 - 0.78 = 0.22
+        require(approxEqual(CloudShadowPolicy.flatTransmittance(1.0f, 1.0f), 0.22f),
+                "Flat min transmittance at 100% opacity must be 0.22");
+        // Volumetric min transmittance = 1.0 - 0.83 = 0.17
+        require(approxEqual(CloudShadowPolicy.volumetricTransmittance(1.0f, 1.0f), 0.17f),
+                "Volumetric min transmittance at 100% opacity must be 0.17");
     }
 
     private static void testEmptyAndOccupiedCellTransmittance() {
@@ -220,8 +275,8 @@ public final class CloudShadowTests {
         buffer.flip();
         int solidVal = Byte.toUnsignedInt(buffer.get());
         int solidCoverage = Byte.toUnsignedInt(buffer.get());
-        // 0.10 * 255 = 26
-        require(solidVal == 26, "Solid flat cloud byte value mismatch: expected 26, got " + solidVal);
+        // The selected cloud policy retains 0.22 transmittance: round(0.22 * 255) = 56.
+        require(solidVal == 56, "Solid flat cloud byte value mismatch: expected 56, got " + solidVal);
         require(solidCoverage == 255,
                 "Solid cloud cell must preserve full arbitrary-direction reflection coverage");
 
@@ -326,18 +381,24 @@ public final class CloudShadowTests {
                 23500L,
                 0.0f,
                 dusk,
-                source
+                source,
+                (float) (0.5 * Math.PI),
+                0.75f,
+                0.50f
         );
         require(state.enabled() && state.mode() == CloudShadowMode.VOLUMETRIC,
-                "visible dusk clouds must remain available to water reflections without sun shadows");
+                "visible dusk clouds remain available without direct sun shadows");
         require(!state.directShadowEnabled(),
                 "dusk reflection availability must not re-enable direct cloud shadows");
         require(state.skyReflectionEnabled() && approxEqual(state.cloudFogEnd(), 192.0f),
                 "water sky reflection must retain the exact sky contract and vanilla cloud range");
         require(state.cloudRed() > state.cloudGreen() && state.cloudGreen() > state.cloudBlue(),
-                "water reflection state must preserve the actual linearized Minecraft cloud tint");
+                "frame state must preserve the actual linearized Minecraft cloud tint");
         require(state.horizonStrength() > 0.49f && state.horizonStrength() < 0.51f,
                 "water reflection state must preserve the sunrise/sunset overlay alpha");
+        require(approxEqual(state.starSin(), 1.0f) && approxEqual(state.starCos(), 0.0f)
+                        && state.starRadiance() > 0.18f && state.starRadiance() < 0.20f,
+                "reflected stars use the extracted sky angle and weather-attenuated linear radiance");
     }
 
     private static boolean approxEqual(final float a, final float b) {

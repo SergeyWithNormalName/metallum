@@ -6,6 +6,7 @@ import java.util.Locale;
 public enum MetalFxUpscalingMode {
     OFF("metallum.options.metalfx_upscaling.off"),
     SPATIAL("metallum.options.metalfx_upscaling.spatial"),
+    SPATIAL_FI("metallum.options.metalfx_upscaling.spatial_fi"),
     TEMPORAL("metallum.options.metalfx_upscaling.temporal"),
     TEMPORAL_FI("metallum.options.metalfx_upscaling.temporal_fi");
 
@@ -19,12 +20,20 @@ public enum MetalFxUpscalingMode {
         return this.translationKey;
     }
 
+    public MetalFxUpscalingMode upscalerOnly() {
+        return switch (this) {
+            case SPATIAL_FI -> SPATIAL;
+            case TEMPORAL_FI -> TEMPORAL;
+            default -> this;
+        };
+    }
+
     public boolean isEnabled() {
         return this != OFF;
     }
 
     public boolean isFrameInterpolationEnabled() {
-        return this == TEMPORAL_FI;
+        return this == SPATIAL_FI || this == TEMPORAL_FI;
     }
 
     public static MetalFxUpscalingMode parse(final String value) {

@@ -9,7 +9,8 @@ public final class GiFieldLayout {
     public static final int FIELD_CHANNELS = 4;
     public static final int FIELD_BYTES_PER_CELL = FIELD_CHANNELS * Short.BYTES;
     public static final int COVERAGE_BYTES_PER_CELL = Byte.BYTES;
-    public static final long DIFFUSE_GI_BUDGET_BYTES = 24L * 1024L * 1024L;
+    /** Approved overall GI peak allowance; live resident admission has a separate 32 MiB cap. */
+    public static final long DIFFUSE_GI_BUDGET_BYTES = 48L * 1024L * 1024L;
 
     // Minecraft's smallest opaque/light-emitting unit is one block. C0 therefore uses one block
     // per cell so a floor and the air above it cannot collapse into one binary CONTENT cell.

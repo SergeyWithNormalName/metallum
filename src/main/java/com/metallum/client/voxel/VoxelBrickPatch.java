@@ -12,6 +12,8 @@ public final class VoxelBrickPatch {
     public static final int OCCUPANCY_WORDS = LOGICAL_EDGE * LOGICAL_EDGE;
     public static final int OCCUPANCY_BYTES = OCCUPANCY_WORDS * Integer.BYTES;
 
+    private static final short[] IMPLICIT_EMPTY_SHAPES = new short[0];
+
     private final int level;
     private final int destinationBrickX;
     private final int destinationBrickY;
@@ -46,7 +48,7 @@ public final class VoxelBrickPatch {
                 logicalBrickX, logicalBrickY, logicalBrickZ, contentStamp,
                 worldGeneration, clipmapGeneration, occupancyWords, optical,
                 VoxelChromaticFilter.neutralPackedValues(optical == null ? 0 : optical.length),
-                new short[optical == null ? 0 : optical.length]
+                IMPLICIT_EMPTY_SHAPES
         );
     }
 
@@ -70,7 +72,7 @@ public final class VoxelBrickPatch {
                 logicalBrickX, logicalBrickY, logicalBrickZ, contentStamp,
                 worldGeneration, clipmapGeneration, occupancyWords, optical,
                 chromatic,
-                new short[optical == null ? 0 : optical.length]
+                IMPLICIT_EMPTY_SHAPES
         );
     }
 
@@ -109,7 +111,8 @@ public final class VoxelBrickPatch {
                 || chromatic.length != VoxelChromaticFilter.packedBytesFor(optical.length)) {
             throw new IllegalArgumentException("Voxel brick chromatic payload does not match optics");
         }
-        if (shapeProxyIds == null || shapeProxyIds.length != optical.length) {
+        if (shapeProxyIds != IMPLICIT_EMPTY_SHAPES
+                && (shapeProxyIds == null || shapeProxyIds.length != optical.length)) {
             throw new IllegalArgumentException("Voxel brick shape proxy payload does not match optics");
         }
         this.level = level;
@@ -125,7 +128,7 @@ public final class VoxelBrickPatch {
         this.packedPayload = pack(occupancyWords, optical, chromatic);
         this.opticalLength = optical.length;
         this.chromaticLength = chromatic.length;
-        this.shapeProxyIds = shapeProxyIds.clone();
+        this.shapeProxyIds = copyNonEmptyShapes(shapeProxyIds);
     }
 
     private VoxelBrickPatch(
@@ -149,7 +152,7 @@ public final class VoxelBrickPatch {
                 || ownedPackedPayload == null || opticalLength <= 0 || chromaticLength <= 0
                 || chromaticLength != VoxelChromaticFilter.packedBytesFor(opticalLength)
                 || ownedPackedPayload.length != OCCUPANCY_BYTES + opticalLength + chromaticLength
-                || ownedShapeProxyIds == null || ownedShapeProxyIds.length != opticalLength) {
+                || (ownedShapeProxyIds != null && ownedShapeProxyIds.length != opticalLength)) {
             throw new IllegalArgumentException("Invalid worker-owned voxel patch");
         }
         this.level = level;
@@ -268,15 +271,29 @@ public final class VoxelBrickPatch {
     }
 
     public int shapeLength() {
-        return this.shapeProxyIds.length * Short.BYTES;
+        return this.opticalLength * Short.BYTES;
     }
 
     public short[] shapeProxyIds() {
-        return this.shapeProxyIds.clone();
+        return this.shapeProxyIds == null ? new short[this.opticalLength] : this.shapeProxyIds.clone();
+    }
+
+    private static short[] copyNonEmptyShapes(final short[] shapeProxyIds) {
+        for (short id : shapeProxyIds) {
+            if (id != 0) {
+                return shapeProxyIds.clone();
+            }
+        }
+        return null;
+    }
+
+    /** The accepted-cache mirror retains this immutable payload inside the voxel package. */
+    short[] sharedShapeProxyIds() {
+        return this.shapeProxyIds;
     }
 
     public short shapeProxyId(final int blockIndex) {
-        if (blockIndex < 0 || blockIndex >= this.shapeProxyIds.length) {
+        if (this.shapeProxyIds == null || blockIndex < 0 || blockIndex >= this.shapeProxyIds.length) {
             return 0;
         }
         return this.shapeProxyIds[blockIndex];
