@@ -32,8 +32,9 @@ with Mojang or Microsoft.
 
 - **Reflections** may lose detail near screen edges. The world-space component
   remains experimental.
-- **Global illumination (GI)** is experimental. Indirect light can take time to
-  catch up during fast flight or after a teleport. High and Ultra enable it.
+- **Global illumination (GI)** is experimental. Indirect light can take a moment
+  to update when you place or remove a light source, fly quickly or teleport.
+  High and Ultra enable it.
   To keep your other quality settings, disable GI separately and restart.
 - **Temporal scaling** currently uses camera/static-depth motion. Live per-object
   entity velocity is not connected to the draw path yet.
@@ -57,7 +58,7 @@ The native library targets macOS 14.0 or later.
 MetalFX features have additional OS/device capability checks. An EDR-capable display is needed for HDR
 highlights; SDR output is available on other displays.
 
-[Distant Horizons 3.4.1](docs/DISTANT_HORIZONS.md) is optional on 26.4.
+[Distant Horizons](docs/DISTANT_HORIZONS.md) is optional on 26.4. The Metal integration supports DH 3.4.1 and 3.5.0.
 Install its matching JAR separately. Start with 8 full-detail chunks and
 96 chunks of distant terrain, with the DH rendering engine set to AUTO.
 
@@ -84,6 +85,8 @@ are available on 26.2.
    can be toggled without restarting.
    On first launch, Dynamic Temporal prepares MetalFX on the loading screen.
    Shader compilation and MetalFX setup can each take tens of seconds.
+   Changing resource packs can also pause the game while Metal compiles
+   shaders for new materials.
 5. HDR defaults to `auto`, with EDR scene output on a compatible display and SDR otherwise.
    See [HDR configuration](docs/HDR.md) for modes, bloom and diagnostics.
 
@@ -109,8 +112,10 @@ an Xcode 27 build.
 
 The default build produces `macluma-mc26.4-<mod version>.jar` in
 `build/libs/` and installs it in the existing ElyPrismLauncher profile
-`26.4 Metal/minecraft/mods/`. The installer archives the previous JAR in the
-profile's `.metallum-backups/` and verifies that the installed JAR matches the build.
+`26.4 Metal/minecraft/mods/`. The 26.2 and 26.4 installers identify existing copies
+by Fabric mod ID, including renamed JARs. They archive previous builds in the
+profile's `.metallum-backups/` and verify that exactly one active MacLuma JAR remains
+and matches the build.
 All JARs are written to `build/libs/`. Add `--offline` after the target
 when the Gradle and game dependencies are cached.
 

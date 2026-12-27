@@ -16,8 +16,10 @@ environments are mutually exclusive.
 ## Live epoch and update contract
 
 The live owner is world/dimension scoped. It consumes immutable G2/G3 semantic
-snapshots and a camera-independent dynamic source snapshot. Held/entity sources
-have stable IDs, bounded world-space membership and explicit expiry. A camera
+snapshots and a camera-independent dynamic source snapshot. By default GI
+uses placed local emitters. Held and entity lights remain direct lights. Their
+diagnostic GI path (`metallum.gi.dynamic_emitters=true`) uses stable IDs,
+bounded world-space membership and explicit expiry. A camera
 turn cannot change their epoch or contribution while the source and coverage
 are unchanged.
 
@@ -32,9 +34,35 @@ changes, clipmap movement, dynamic source movement/expiry and full reset produce
 a new field epoch. Block edits keep the last sampleable irradiance on the
 compatible grid until rebuilt bricks overwrite it. When a placed light is
 removed or reduced, the receiver drops the old lighting in the affected bricks
-and their transport halo until fresh results are available. Geometry edits still queue
-full replay of each affected cascade when occluders can influence distant rays.
-A newer edit keeps that replay pending even if an older GPU batch completes.
+and their transport halo until fresh results are available. Geometry edits keep
+the entire affected cascade dirty for transport. Direct lighting replays every
+injection that could have sampled earlier geometry. A newer edit keeps that
+work pending even if an older GPU batch completes.
+
+C0 records conservative geometry read bounds from the same packet as its
+successful injection. A point source includes all bricks in the box between
+the receiving brick and the endpoint, with an extra cell at endpoint ties.
+Sun bounds follow the signs of the direction, and sky reads follow +Y.
+A changed blocker invalidates every intersecting bound before the completed
+batch contributes new lighting. A grid move discards placement-dependent
+proofs. The frozen validation path retains the complete second pass.
+
+Each G3 cascade has independent textures. An outer-only write may overlap a
+read of an already complete C0 on the same grid and source epoch. Up to three
+primary C0 batches may occupy separate staging slots on successive submits.
+The 16-brick limit per submit still applies. Batches must have disjoint writes
+and share the field, source identity, queue and fence. No pending group can
+publish a projected result across command buffers. A group closes only after
+its completion counters agree. The scheduler rechecks geometry dependencies
+in both directions and retries the group on an attributable write failure.
+
+Once a G6 C0 transport packet is prepared, up to three disjoint 16-brick
+updates can await completion in the existing slots. Each submit still encodes
+at most one G6 batch. Preparation, remap and input rotation wait for the
+previous writes.
+A group retires after the final callback and an exact dispatch count. Failure
+of one ordinary write retries the whole idempotent group.
+
 An incompatible prior field is masked to zero in the first submit. A cascade's
 full-ready bit is published only from the successful command-buffer completion
 handler after all 64 of its bricks are exact. During a bounded transition the
@@ -49,9 +77,11 @@ The fixed release SLA is:
 - teleport/full reset: incompatible coverage is zero immediately, new near
   coverage p95 at most 32, p99 at most 64.
 
-Time-of-day and weather rotate the global environment input used by every
-direct-field brick, so all 64 bricks are rebuilt and retain the full-reset latency
-class. Inside the same world/resource/palette/origin root, however, the last proven
+Time and weather affect direct and ambient lighting. The default local-only GI
+source digest stays constant across these transitions. With sky injection
+enabled, time and weather rotate the global environment input used by every
+direct-field brick, so all 64 bricks are rebuilt under the full-reset latency
+class. Inside the same world/resource/palette/origin root, the last proven
 receiver field remains spatially compatible and visible until its replacement is
 ready. World, resource, material, palette, teleport and device resets remain
 structurally fail-closed. Bounded registry, held, entity and block-emitter deltas
@@ -81,10 +111,14 @@ An overlapping cascade can publish fresh bounce as soon as its own direct
 field is ready, including while a finer cascade is still catching up.
 
 There are no steady-state CPU allocations, CPU texture readbacks, queue waits or
-frame-count-driven rebuilds in the G6 path. The shared G2+G3+G6 accounting must
-remain at or below `25,165,824` bytes. With the current G3 B16 packet/staging
-capacity it is `24,917,280` bytes, leaving `248,544` bytes of hard-cap
-headroom. Resource reuse is counted once.
+frame-count-driven rebuilds in the G6 path. The shared G2+G3+G6 resident budget is
+32 MiB (`33,554,432` bytes), including the coarse occupancy proofs, staging,
+CPU packets and fixed scheduler storage. This includes 4 KiB for the extra
+completion records and dependency masks. The admission receipt reserves a
+second generation of G3/G6 native resources for device retirement. The sum of
+the resident census and that reserve must fit 48 MiB (`50,331,648` bytes).
+This is a conservative overlap estimate. The resident count must remain
+unchanged through the final receipt.
 
 ## Receiver contract
 
@@ -100,6 +134,12 @@ even below the fallback in every individual channel, while G6 cannot make any
 channel darker than GI-off merely because coverage, occlusion or a cascade
 changes. The Sodium four-bit position sideband and its fail-closed carrier
 rules remain the G5 contract.
+
+When resource reload temporarily deactivates the Advanced world pass, the
+base METALLUM terrain shader samples no GI. It ignores the position sideband,
+so that draw leaves the live carrier state intact for the next Advanced
+generation. A wrong shader in an active Advanced pass, frozen G5 validation
+or an actual position layout conflict still invalidates the receiver.
 
 Diffuse bounce uses the rendered block sprite and its applied tint, including
 materials supplied by mods or resource packs on the supported terrain path.
@@ -133,21 +173,38 @@ and combined accounted memory within the fixed cap. Any `GiLiveRuntime.INVALID`,
 command-buffer failure, missing route marker or receipt ordering error makes the
 run fail.
 
-The deterministic functional matrix is:
+Run the deterministic functional matrix with the gameplay source policy.
 
 ```bash
 scripts/run_metal_benchmark.sh --gi-live \
   --route benchmark/routes/hdrtest-gi-g6-matrix-v1.json \
-  --label gi-g6-matrix-final-v18
+  --label gi-g6-matrix-local
 ```
 
 It uses the same quality profile for 1800 warm-up plus 3600 measured frames and
-executes 22 ordered events with 20 matching recovery receipts: camera orbit,
+executes 22 ordered events with 20 matching recovery receipts covering camera orbit,
 lava placement/removal, F3+A, resource reload, day/night, rain/clear, eight
 clipmap-scroll steps, far teleport and Nether round-trip. It requires all four
 latency classes to meet their fixed SLA, the terminal scheduler algebra to
 close with zero pending/in-flight work, unchanged accounted memory, no readback,
 and exact `ready_mask=7` before `COMPLETE`.
+
+The matrix records the actual emitter policy. In local-only mode, each clock
+and weather transition requires an unchanged full-reset count and a newer
+same-device terrain draw after the client observed the change. The draw must
+use the current source and field with exact coverage. To test sky injection,
+run the same command with `--gi-matrix-sky` and a distinct label. This changes
+only the test JVM. Each of these four transitions then requires a field advance
+and exactly one new full-reset sample. Both runs retain the same deadlines
+and latency limits.
+
+The functional matrix can present the loading overlay between successful
+shader preflight and activation of the reloaded Advanced generation. In that
+single transition it records `GI_G6_RELOAD_ADVANCED status=WAIT`. The next
+presentation must report a newer, healthy Advanced generation before the
+reload event can close. A frame failure, shader rejection, lost lighting
+level or visible gameplay fallback still fails the run. This exception is
+limited to the matrix's explicit resource reload. Timing runs never use it.
 
 For one automated static image while the fixture torch is on:
 
@@ -208,8 +265,9 @@ reset 20/20 submits. The later flicker repair keeps that latency attribution but
 retains compatible visible history during same-root environment rebuilds; fresh
 runtime evidence is required for that successor contract. Combined accounted
 memory was 24,637,728 bytes against the 25,165,824-byte cap. That value belongs
-to the immutable B8 artifact; the current B16 successor must report
-`24,917,280` bytes in fresh runtime evidence.
+to the immutable B8 artifact. The later B16 estimate of `24,917,280` bytes
+also predates the fine occupancy proofs. The historical evidence validator
+continues to apply the original 24 MiB cap to that artifact.
 
 The separately captured 3024x1964 torch-on PNG passed a direct static
 gross-artifact review: no black/zero atlas, NaN bands, cascade seams, broken

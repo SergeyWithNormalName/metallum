@@ -1111,9 +1111,9 @@ final class MetalCompiledRenderPipeline implements CompiledRenderPipeline, AutoC
 
     /**
      * G5 installs a version-locked compact-position carrier before pipeline selection. The main
-     * material terrain draw must select an Advanced receiver flavor; SUN_SHADOW ignores the spare
-     * bits safely. Live Geometry mirrors may use the same standard position decode in the
-     * base scene-linear flavor. All other reflected and fallback receiver draws are rejected.
+     * material terrain draw needs an Advanced flavor to sample GI. SUN_SHADOW and the
+     * base scene-linear flavor ignore the spare bits. Live Geometry mirrors and a
+     * temporarily inactive Advanced world pass can use the base position decode.
      */
     private void validateG5TerrainDraw(
             final HdrShaderFlavor flavor,
@@ -1141,9 +1141,18 @@ final class MetalCompiledRenderPipeline implements CompiledRenderPipeline, AutoC
         boolean mainMaterialTerrain = materialSceneAttachment
                 && this.device.isMaterialWorldPassActive();
         if (mainMaterialTerrain && !isG5CompatibleFlavor(flavor)) {
+            // A resource reload can temporarily turn off the Advanced world pass.
+            // The base draw binds no GI. Invalidating the shared carrier here would
+            // also disable every later Advanced draw, even after a successful reload.
+            if (isInactiveLiveGiPass(flavor, GiLiveRuntime.isRequested(),
+                    this.device.isAdvancedLightingWorldPassActive())) return;
             admission.reportInvalid("G5 terrain selected an incompatible shader flavor " + flavor);
             return;
         }
+    }
+
+    static boolean isInactiveLiveGiPass(HdrShaderFlavor flavor, boolean live, boolean advancedWorldPass) {
+        return live && !advancedWorldPass && flavor == HdrShaderFlavor.METALLUM;
     }
 
     static boolean isG5CompatibleFlavor(final HdrShaderFlavor flavor) {

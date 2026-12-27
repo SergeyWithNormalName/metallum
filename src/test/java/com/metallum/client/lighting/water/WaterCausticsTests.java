@@ -198,20 +198,22 @@ public final class WaterCausticsTests {
     }
 
     private static void testDepthAttenuationMonotonicity() {
-        float d1 = WaterCausticsPolicy.evaluateDepthAttenuation(1.0f);
-        float d5 = WaterCausticsPolicy.evaluateDepthAttenuation(5.0f);
-        float d10 = WaterCausticsPolicy.evaluateDepthAttenuation(10.0f);
-        float d20 = WaterCausticsPolicy.evaluateDepthAttenuation(20.0f);
-        float d40 = WaterCausticsPolicy.evaluateDepthAttenuation(40.0f);
-
-        require(d1 > d5, "Depth 1 must attenuate less than depth 5");
-        require(d5 > d10, "Depth 5 must attenuate less than depth 10");
-        require(d10 > d20, "Depth 10 must attenuate less than depth 20");
-        require(d20 > d40, "Depth 20 must attenuate less than depth 40");
-        require(d1 >= 0.88f && d1 <= 0.95f, "Depth 1 should be ~0.92");
-        require(d5 >= 0.60f && d5 <= 0.72f, "Depth 5 should be ~0.67");
-        require(d20 <= 0.25f, "Depth 20 should be <= 0.25");
-        require(d40 < 0.05f, "Depth 40 should be effectively negligible (< 0.05)");
+        require(WaterCausticsPolicy.evaluateDepthAttenuation(12.0f) == 1.0f,
+                "No second absorption term before the shaft fade");
+        require(WaterCausticsPolicy.evaluateDepthAttenuation(21.0f) == 0.5f,
+                "Half strength at the midpoint of the shaft fade");
+        require(WaterCausticsPolicy.evaluateDepthAttenuation(30.0f) == 0.0f,
+                "No focused light beyond the shaft cutoff");
+        float previous = 1.0f;
+        for (int i = 1; i <= 252; i++) {
+            float depth = i * 0.25f;
+            float weight = WaterCausticsPolicy.evaluateDepthAttenuation(depth);
+            require(weight <= previous && weight >= 0.0f && previous - weight < 0.022f,
+                    "Depth fade must be bounded, monotone and gradual at " + depth);
+            previous = weight;
+        }
+        require(WaterCausticsPolicy.evaluateDepthAttenuation(Float.NaN) == 0.0f,
+                "Invalid depth cannot transmit focused light");
     }
 
     private static void testZeroAndAboveWaterDepth() {

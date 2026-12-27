@@ -1,5 +1,6 @@
 package com.metallum.client.compat.sodium.settings;
 
+import com.metallum.client.testutil.IsolatedLoaderConfig;
 import com.metallum.client.gui.*;
 
 import com.metallum.client.lighting.reflection.ReflectionDistance;
@@ -61,13 +62,19 @@ public final class MetallumSodiumConfigTests {
     }
 
     public static void main(final String[] args) throws Exception {
+        try (var fixture = new IsolatedLoaderConfig()) {
+            runTests();
+        }
+    }
+
+    private static void runTests() throws Exception {
         ConfigBuilderImpl builder = new ConfigBuilderImpl(
                 ignored -> new ConfigManager.ModMetadata("Metallum", "test"),
                 "metallum"
         );
         // Check the withdrawn beta file before the first lazy scaler load.
         try (IsolatedLoaderConfig fixture = new IsolatedLoaderConfig()) {
-            var settings = fixture.temporary.resolve("config/metallum-metalfx-temporal.properties");
+            var settings = fixture.config().resolve("metallum-metalfx-temporal.properties");
             Files.writeString(settings, "mode=temporal\nframeGeneration=true\n");
             require(MetalFxUpscaling.savedRequestedMode() == MetalFxUpscalingMode.TEMPORAL
                             && !MetalFxUpscaling.savedFrameInterpolation(),
@@ -897,35 +904,6 @@ public final class MetallumSodiumConfigTests {
                     "Refreshing the quick page must preserve Manual pacing on disk and in the UI");
         } finally {
             WaterReflectionConfig.resetForTesting();
-        }
-    }
-
-    /** Standalone JVM has no loader paths: provide real isolated storage, then restore it. */
-    private static final class IsolatedLoaderConfig implements AutoCloseable {
-        private final Object loader = net.fabricmc.loader.api.FabricLoader.getInstance();
-        private final Field configDir = loader.getClass().getDeclaredField("configDir");
-        private final Field gameDir = loader.getClass().getDeclaredField("gameDir");
-        private final Object originalConfigDir;
-        private final Object originalGameDir;
-        private final java.nio.file.Path temporary;
-
-        IsolatedLoaderConfig() throws Exception {
-            configDir.setAccessible(true); gameDir.setAccessible(true);
-            originalConfigDir = configDir.get(loader); originalGameDir = gameDir.get(loader);
-            temporary = java.nio.file.Files.createTempDirectory("metallum-quick-options-");
-            java.nio.file.Path config = java.nio.file.Files.createDirectory(temporary.resolve("config"));
-            configDir.set(loader, config); gameDir.set(loader, temporary);
-        }
-        @Override public void close() throws Exception {
-            try {
-                configDir.set(loader, originalConfigDir); gameDir.set(loader, originalGameDir);
-            } finally {
-                // Only files below this fixture's freshly created directory are removed.
-                try (var paths = java.nio.file.Files.walk(temporary)) {
-                    for (java.nio.file.Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList())
-                        java.nio.file.Files.delete(path);
-                }
-            }
         }
     }
 

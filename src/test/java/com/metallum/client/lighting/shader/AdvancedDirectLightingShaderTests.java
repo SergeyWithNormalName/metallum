@@ -88,13 +88,13 @@ public final class AdvancedDirectLightingShaderTests {
 
     private static final Map<String, String> EXPECTED_SOURCE_GOLDENS = Map.of(
             "sodium-solid-vsh", "f7d9059f853e52360d4ba34b54e0032261f6158936fb3e328728e51a0856f063",
-            "sodium-solid-fsh", "6f937b8fa780806ba9a39dbd997e09bdb48174b7a22887c58191345cb7754097",
+            "sodium-solid-fsh", "342cdae21c588762c85541d741389af34033a115c31b5deeb74aec6ec4b7efa5",
             "sodium-cutout-vsh", "6d269773f58c447a039872e8e6d87f9778a293ef0644978870d418c5005fed16",
-            "sodium-cutout-fsh", "64715d3fa9ca8dd741423e107e2b77e7d992981861c9be27d68aee50cabf86ec",
+            "sodium-cutout-fsh", "536a5e8b4dc5cb0182de921f957ad8a77f58b119580103d57d9c558cb61e560d",
             "minecraft-entity-vsh", "67a4503bb1ca91f3b366dbe2315d1f3f6b815753fd65fac0217450d9b96c005a",
-            "minecraft-entity-fsh", "ff8750d12b3e2fd2a8cd59462b0b4494527b65ffefb4d4523f2d82e9ce96c8d1",
+            "minecraft-entity-fsh", "4dbd54adbb240758dd8cb9d9bceb6a5e768dcd2a2c46367d39ec26387bbb48a6",
             "minecraft-end-portal-vsh", "2f029354d062b9ec1049397802ee7230ae2123a7706f50c25c8757abfea18428",
-            "minecraft-end-portal-fsh", "c2daa249bcde53a7258e24f2953d8588becc21f927707dfa21cdde9150ddedea"
+            "minecraft-end-portal-fsh", "7c1b74b5cb926bda6ca9fab797abbc95bb911e57bc02f987a80a3329c2c447ff"
     );
 
     public static void main(final String[] args) throws IOException {
@@ -102,6 +102,7 @@ public final class AdvancedDirectLightingShaderTests {
     }
 
     public static void runAll() throws IOException {
+        ShaderLocaleTests.run();
         testVersionedBindingAbi();
         testDepthSliceBoundaries();
         testPowerOfTwoAddressingMatchesFloorArithmetic();

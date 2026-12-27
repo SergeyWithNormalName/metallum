@@ -23,16 +23,21 @@ public final class HalfDiffuseRenderer {
     public static final boolean ENABLED = AdaptiveLocalLighting.shadowsRequested();
     public static final String CAPTURE = "METALLUM_HALF_DIFFUSE_CAPTURE_V1";
     private static final String CONSUMER = "METALLUM_HALF_DIFFUSE_CONSUMER_V1";
+    private static final String TILE_DIRECT = "METALLUM_TILE_DIRECT_V1";
     private static final int SLOT = 24;
     private static final Vector4f ZERO = new Vector4f();
     private static final GpuFormat COLOR = GpuFormat.RGBA32_FLOAT;
     private static final IdentityHashMap<RenderPipeline, Pipelines> PIPES = new IdentityHashMap<>();
 
-    private record Pipelines(RenderPipeline capture, RenderPipeline consumer, RenderPipeline sparseMiss) {}
+    private enum Receiver { FIELD, SPARSE, TILE_DIRECT }
+
+    private record Pipelines(RenderPipeline capture, RenderPipeline consumer,
+                             RenderPipeline sparseMiss, RenderPipeline tileDirect) {}
 
     // All mutable capture state belongs to the render thread.
     private static MetalDevice owner;
     private static long captureSubmit;
+    private static long tileDirectSubmit = Long.MIN_VALUE;
     private static long dynamicListSubmit = Long.MIN_VALUE;
     private static int dynamicNear;
     private static long densitySubmit = Long.MIN_VALUE;
@@ -68,20 +73,26 @@ public final class HalfDiffuseRenderer {
             Pipelines variants = PIPES.get(pipeline);
             if (variants == null) {
                 var capture = createCapturePipeline(pipeline);
-                var consumer = createConsumerPipeline(pipeline, false);
+                var consumer = createConsumerPipeline(pipeline, Receiver.FIELD);
                 device.warmSodiumTerrainPipeline(capture, shaders::getShader);
                 device.warmSodiumTerrainPipeline(consumer, shaders::getShader);
                 RenderPipeline sparse = null;
+                RenderPipeline tileDirect = null;
                 if (SparseSolidMissCapture.prewarmEvaluator(device)) {
                     try {
-                        sparse = createConsumerPipeline(pipeline, true);
+                        sparse = createConsumerPipeline(pipeline, Receiver.SPARSE);
                         device.warmSodiumTerrainPipeline(sparse, shaders::getShader);
+                        if (SparseSolidMissCapture.TILED) {
+                            tileDirect = createConsumerPipeline(pipeline, Receiver.TILE_DIRECT);
+                            device.warmSodiumTerrainPipeline(tileDirect, shaders::getShader);
+                        }
                     } catch (RuntimeException failure) {
                         SparseSolidMissCapture.failPreflight(failure);
                         sparse = null;
+                        tileDirect = null;
                     }
                 }
-                PIPES.put(pipeline, new Pipelines(capture, consumer, sparse));
+                PIPES.put(pipeline, new Pipelines(capture, consumer, sparse, tileDirect));
             }
         } catch (RuntimeException failure) {
             fail(failure);
@@ -94,6 +105,7 @@ public final class HalfDiffuseRenderer {
         }
         capturing = false;
         ready = false;
+        tileDirectSubmit = Long.MIN_VALUE;
         MetalDevice device = MetalDevice.getInstance();
         if (device == null || owner == device) {
             return;
@@ -105,6 +117,7 @@ public final class HalfDiffuseRenderer {
     }
 
     public static boolean begin(RenderTarget scene) {
+        tileDirectSubmit = Long.MIN_VALUE;
         if (!ENABLED || disabled || capturing || scene == null || owner == null
                 || !owner.isAdvancedLightingWorldPassActive() || PlanarReflectionRenderer.isRendering()
                 || WaterReducedReflectionRenderer.activeTarget() != null
@@ -117,9 +130,15 @@ public final class HalfDiffuseRenderer {
             return false;
         }
         var frame = owner.frameStateTracker().previous();
-        if (frame == null || frame.advancedLightingWork().lightCount() < 64
-                || densitySubmit != owner.currentSubmitIndex() || staticNearby < 12
-                || dynamicListSubmit != owner.currentSubmitIndex() || dynamicNear > 16) {
+        if (frame == null || densitySubmit != owner.currentSubmitIndex() || staticNearby < 12) return false;
+        int lightCount = frame.advancedLightingWork().lightCount();
+        if (lightCount < 64) {
+            // No half-resolution capture at this density. Keep full-resolution
+            // lighting, evaluating only the receivers left after CUTOUT.
+            if (SparseSolidMissCapture.TILED && lightCount > 0) tileDirectSubmit = owner.currentSubmitIndex();
+            return false;
+        }
+        if (dynamicListSubmit != owner.currentSubmitIndex() || dynamicNear > 16) {
             return false;
         }
         captureSubmit = owner.currentSubmitIndex();
@@ -179,11 +198,13 @@ public final class HalfDiffuseRenderer {
         if (!ENABLED || !isSolid(ordinary) || isCapture(ordinary) || isConsumer(ordinary)) {
             return ordinary;
         }
-        if (!capturing && !isFieldReady()) {
+        boolean direct = SparseSolidMissCapture.active() && tileDirectReady();
+        if (!capturing && !direct && !isFieldReady()) {
             return ordinary;
         }
         Pipelines variants = PIPES.get(ordinary);
         if (variants != null) {
+            if (direct) return variants.tileDirect() != null ? variants.tileDirect() : ordinary;
             if (!capturing && SparseSolidMissCapture.active() && variants.sparseMiss() != null) return variants.sparseMiss();
             return capturing ? variants.capture() : variants.consumer();
         }
@@ -201,18 +222,32 @@ public final class HalfDiffuseRenderer {
         return pipeline.getShaderDefines().flags().contains(CONSUMER);
     }
 
+    static boolean isTileDirect(RenderPipeline pipeline) {
+        return pipeline.getShaderDefines().flags().contains(TILE_DIRECT);
+    }
+
     static boolean isSolid(RenderPipeline pipeline) {
         return "pipeline/solid_terrain".equals(pipeline.getLocation().getPath());
     }
 
-    private static boolean isFieldReady() {
-        return ready && !capturing && !PlanarReflectionRenderer.isRendering()
+    private static boolean canConsume(long submit) {
+        return owner != null && !disabled && !capturing && !PlanarReflectionRenderer.isRendering()
                 && WaterReducedReflectionRenderer.activeTarget() == null
                 && SunShadowRenderer.activeCascadeToken() == 0L
-                && captureSubmit == owner.currentSubmitIndex();
+                && submit == owner.currentSubmitIndex();
     }
 
-    static boolean sparseMissFieldReady() { return isFieldReady(); }
+    private static boolean isFieldReady() {
+        return ready && canConsume(captureSubmit);
+    }
+
+    private static boolean tileDirectReady() {
+        return SparseSolidMissCapture.TILED && canConsume(tileDirectSubmit);
+    }
+
+    static boolean canDeferLighting() {
+        return isFieldReady() || tileDirectReady();
+    }
 
     static void captureBound(RenderPipeline pipeline) {
         if (capturing && isCapture(pipeline)) {
@@ -221,7 +256,7 @@ public final class HalfDiffuseRenderer {
     }
 
     static void bind(final MTLRenderCommandEncoder encoder, final RenderPipeline pipeline) {
-        if (pipeline == null || !isConsumer(pipeline)) {
+        if (pipeline == null || !isConsumer(pipeline) || isTileDirect(pipeline)) {
             return;
         }
         var texture = (MetalGpuTexture) target.getColorTexture();
@@ -231,6 +266,7 @@ public final class HalfDiffuseRenderer {
     static void clearPipelines() {
         PIPES.clear();
         ready = false;
+        tileDirectSubmit = Long.MIN_VALUE;
         disabled = false;
     }
 
@@ -245,6 +281,7 @@ public final class HalfDiffuseRenderer {
         owner = null;
         capturing = false;
         ready = false;
+        tileDirectSubmit = Long.MIN_VALUE;
         disabled = false;
         PIPES.clear();
         dynamicListSubmit = Long.MIN_VALUE;
@@ -259,7 +296,7 @@ public final class HalfDiffuseRenderer {
                 .build();
     }
 
-    private static RenderPipeline createConsumerPipeline(RenderPipeline original, boolean sparseMiss) {
+    private static RenderPipeline createConsumerPipeline(RenderPipeline original, Receiver receiver) {
         var builder = copyPipeline(original);
         if (original.getColorTargetState() != null) {
             builder.withColorTargetState(original.getColorTargetState());
@@ -267,7 +304,8 @@ public final class HalfDiffuseRenderer {
         if (original.getDepthStencilState() != null) {
             builder.withDepthStencilState(original.getDepthStencilState());
         }
-        if (sparseMiss) builder.withShaderDefine(SparseSolidMissCapture.DEFINE);
+        if (receiver != Receiver.FIELD) builder.withShaderDefine(SparseSolidMissCapture.DEFINE);
+        if (receiver == Receiver.TILE_DIRECT) builder.withShaderDefine(TILE_DIRECT);
         return builder.withShaderDefine(CONSUMER).build();
     }
 

@@ -144,6 +144,18 @@ public final class BenchmarkWindowContractTests {
     }
 
     private static void classifiesOnlyPreviouslyQualifiedAdvancedTelemetryGapsAsPending() {
+        for (int mask = 0; mask < 256; mask++) {
+            var reload = new BenchmarkLightingAdmission.Decision(
+                    BenchmarkLightingAdmission.RequiredModel.ADVANCED,
+                    "6", (mask & 1) != 0, "advanced", "vanilla",
+                    (mask & 2) == 0, (mask & 4) == 0, (mask & 8) == 0,
+                    (mask & 16) == 0 ? 4L : -1L, 7L, (mask & 32) == 0, "pending generation");
+            require(MetalFxBenchmarkController.isG6ReloadHandoff(
+                            reload, (mask & 64) == 0, (mask & 128) == 0) == (mask == 0),
+                    "G6 reload must prove an admitted loading overlay and healthy previous frame");
+            require(!BenchmarkLightingAdmission.isAdvancedFrameHealthRequalificationPending(reload, true),
+                    "a reload transition must not qualify for normal timing");
+        }
         BenchmarkLightingAdmission.Decision gap = new BenchmarkLightingAdmission.Decision(
                 BenchmarkLightingAdmission.RequiredModel.ADVANCED,
                 "5", false, "advanced", "advanced",
@@ -327,6 +339,14 @@ public final class BenchmarkWindowContractTests {
                 "a generation advance without the expected latency sample must fail");
         require(!MetalFxBenchmarkController.g6MatrixMutationRecovered(41L, 43L, 7L, 9L),
                 "coalesced or unrelated extra samples must not qualify one matrix mutation");
+        require(MetalFxBenchmarkController.g6MatrixLocalEnvironmentStable(41, 41, 3, 3)
+                        && MetalFxBenchmarkController.g6MatrixLocalEnvironmentStable(41, 42, 3, 3),
+                "local sources must survive clock changes without rebuilding the field");
+        require(!MetalFxBenchmarkController.g6MatrixLocalEnvironmentStable(41, 40, 3, 3)
+                        && !MetalFxBenchmarkController.g6MatrixLocalEnvironmentStable(41, 42, 3, 4)
+                        && !MetalFxBenchmarkController.g6MatrixLocalEnvironmentStable(41, 41, -1, -1)
+                        && !MetalFxBenchmarkController.g6MatrixLocalEnvironmentStable(0, 41, 3, 3),
+                "stale fields, missing receipts and unrelated resets must fail the local matrix");
     }
 
     private static void requiresStableG6OrbitGenerationAndLatencyEvidence() {

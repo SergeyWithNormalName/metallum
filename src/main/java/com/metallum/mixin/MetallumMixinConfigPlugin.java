@@ -209,7 +209,10 @@ public final class MetallumMixinConfigPlugin implements IMixinConfigPlugin {
                 || mixinClassName.endsWith(".DistantCloudLayerMixin")
                 || mixinClassName.endsWith(".DistantColumnsMixin")) {
             return this.isDefaultGraphicsApi && FabricLoader.getInstance().getModContainer("distanthorizons")
-                    .map(mod -> "3.4.1".equals(mod.getMetadata().getVersion().getFriendlyString()))
+                    .map(mod -> switch (mod.getMetadata().getVersion().getFriendlyString()) {
+                        case "3.4.1", "3.5.0" -> true;
+                        default -> false;
+                    })
                     .orElse(false);
         }
         if (mixinClassName.endsWith(".DistantTerrainMixin") || mixinClassName.endsWith(".DistantFadeMixin")) {

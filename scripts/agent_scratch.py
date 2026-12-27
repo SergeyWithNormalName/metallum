@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a local probe with a disposable scratch directory and a disk-space reserve."""
 import argparse
+import contextlib
 import fcntl
 import os
 from pathlib import Path
@@ -51,6 +52,19 @@ def group_is_running(pid):
     return True
 
 
+@contextlib.contextmanager
+def compiler_temp_path(job):
+    # Swift 6.4's macOS driver can trap even on --version when TMPDIR contains
+    # non-ASCII characters. Keep all payloads on the checked volume.
+    if sys.platform != "darwin" or str(job).isascii():
+        yield job
+        return
+    with tempfile.TemporaryDirectory(prefix="macluma-", dir="/tmp") as alias:
+        link = Path(alias) / "tmp"
+        link.symlink_to(job.resolve(), target_is_directory=True)
+        yield link
+
+
 def run(scratch_root, expected_growth, command):
     scratch_root.mkdir(mode=0o700, exist_ok=True)
     fd = os.open(scratch_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -70,23 +84,24 @@ def run(scratch_root, expected_growth, command):
         print(f"Disposable output directory: {job}", flush=True)
         cache = job / "modules"
         cache.mkdir()
-        env = dict(os.environ, AGENT_SCRATCH=str(job), TMPDIR=str(job),
-                   CLANG_MODULE_CACHE_PATH=str(cache))
-        try:
-            child = subprocess.Popen(command, env=env, start_new_session=True)
-        except OSError:
-            print(f"Could not start the probe, retaining {job}", file=sys.stderr)
-            raise
-        try:
-            code = child.wait()
-        except KeyboardInterrupt:
+        with compiler_temp_path(job) as tmp:
+            env = dict(os.environ, AGENT_SCRATCH=str(job), TMPDIR=str(tmp),
+                       CLANG_MODULE_CACHE_PATH=str(cache))
             try:
-                os.killpg(child.pid, signal.SIGINT)
-                child.wait(timeout=5)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                pass
-            print(f"Interrupted, retaining {job}", file=sys.stderr)
-            return 130
+                child = subprocess.Popen(command, env=env, start_new_session=True)
+            except OSError:
+                print(f"Could not start the probe, retaining {job}", file=sys.stderr)
+                raise
+            try:
+                code = child.wait()
+            except KeyboardInterrupt:
+                try:
+                    os.killpg(child.pid, signal.SIGINT)
+                    child.wait(timeout=5)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    pass
+                print(f"Interrupted, retaining {job}", file=sys.stderr)
+                return 130
         if code or group_is_running(child.pid):
             print(f"Retaining {job} for inspection", file=sys.stderr)
             return (128 - code if code < 0 else code) or 75

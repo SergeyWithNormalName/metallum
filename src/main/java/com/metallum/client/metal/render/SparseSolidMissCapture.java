@@ -2,7 +2,11 @@ package com.metallum.client.metal.render;
 
 import com.metallum.Metallum;
 import com.metallum.client.benchmark.DiagnosticAblationMode;
+import com.metallum.client.benchmark.TerrainBatchVolume;
 import com.metallum.client.lighting.shader.AdvancedDirectLightingShaderPatcher;
+import com.metallum.client.lighting.shader.AdvancedLightingBindingAbi;
+import com.metallum.client.lighting.shader.EnvironmentShadowBindingAbi;
+import com.metallum.client.lighting.shader.VoxelShadowBindingAbi;
 import com.metallum.client.lighting.shader.SparseSolidEraseShaderPatcher;
 import com.metallum.client.metal.render.bridge.MetalNativeBridge;
 import com.metallum.client.metal.render.bridge.SignedMetalLabNative;
@@ -25,10 +29,15 @@ import static java.lang.foreign.ValueLayout.JAVA_FLOAT;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
-/** Terrain-only receiver gather and exact repair, confined to the render thread. */
+/** Terrain lighting after visibility, with separate compute and tile paths on the render thread. */
 public final class SparseSolidMissCapture {
     public static final String DEFINE = "METALLUM_SPARSE_SOLID_LIVE_V1";
-    static final boolean ENABLED = Boolean.getBoolean("metallum.sparseSolidLive");
+    private static final boolean COMPUTE = Boolean.getBoolean("metallum.sparseSolidLive");
+    static final boolean JOIN_TERRAIN = !COMPUTE
+            && Boolean.parseBoolean(System.getProperty("metallum.joinTerrainPasses", "true"));
+    static final boolean TILED = JOIN_TERRAIN
+            && Boolean.parseBoolean(System.getProperty("metallum.tileLocalLighting", "true"));
+    static final boolean ENABLED = COMPUTE || TILED;
     private static final String[] PLANE_NAMES = {"position", "normal", "albedo", "depth and fog transmittance"};
     private static final int BINDING_COUNT = 10;
     private static MemorySegment evaluator = MemorySegment.NULL;
@@ -53,6 +62,30 @@ public final class SparseSolidMissCapture {
     private MetalGpuTexture depth;
     private long submit;
     private boolean drawn;
+    private boolean joinedCutout;
+    private int tilePasses;
+
+    void noteJoinedCutout() {
+        joinedCutout = true;
+    }
+
+    void resolveTile(MTLRenderCommandEncoder encoder, long submit) {
+        if (this.submit != submit) throw new IllegalStateException("Tile lighting submit changed");
+        try {
+            // Restore the same L3/L4/L6 bindings in case the last draw used
+            // a specialized variant. All resources belong to this submit.
+            for (int index = 0; index < Tile.SLOTS.length; index++) {
+                long at = index * 16L;
+                encoder.setBuffer(pairs.get(ADDRESS, at), pairs.get(JAVA_LONG, at + 8),
+                        Tile.SLOTS[index], MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+            }
+            int status = (int) Tile.RESOLVE.invokeExact(context, encoder.handle());
+            if (status != 1) throw new IllegalStateException("Tile lighting resolve refused: " + status);
+            tilePasses++;
+        } catch (Throwable failure) {
+            throw nativeFailure("Failed to resolve tile lighting", failure);
+        }
+    }
 
     private SparseSolidMissCapture(MetalDevice device, MetalGpuTexture scene, MetalGpuTexture depth, int clusterCount) {
         this.device = device;
@@ -60,6 +93,16 @@ public final class SparseSolidMissCapture {
         this.height = scene.getHeight(0);
         this.colorFormat = scene.mtlPixelFormat();
         this.clusterCount = clusterCount;
+        if (TILED) {
+            try {
+                context = (MemorySegment) Tile.TARGETS.invokeExact(evaluator, scene.nativeHandle(), depth.nativeHandle());
+                if (context.address() == 0) throw new IllegalStateException("No tile lighting targets");
+                return;
+            } catch (Throwable failure) {
+                arena.close();
+                throw nativeFailure("Tile lighting targets unavailable", failure);
+            }
+        }
         int usage = GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING;
         MemorySegment prepared = MemorySegment.NULL;
         try {
@@ -81,7 +124,7 @@ public final class SparseSolidMissCapture {
 
     public static boolean begin(RenderTarget target) {
         if (!ENABLED || unavailable || active || erasePipeline == null || SignedMetalLabNative.requested()
-                || evaluator.address() == 0 || !HalfDiffuseRenderer.sparseMissFieldReady() || target == null
+                || evaluator.address() == 0 || !HalfDiffuseRenderer.canDeferLighting() || target == null
                 || DiagnosticAblationMode.getSystemCurrent() != DiagnosticAblationMode.FULL_ADVANCED
                 || Boolean.getBoolean("metallum.shadow.debug.visualize")) return false;
         var device = MetalDevice.getInstance();
@@ -89,6 +132,7 @@ public final class SparseSolidMissCapture {
                 || !(target.getDepthTexture() instanceof MetalGpuTexture depth)
                 || depth.getFormat() != GpuFormat.D32_FLOAT
                 || color.getFormat() != GpuFormat.RGBA16_FLOAT || device != evaluatorOwner) return false;
+        if (TILED && (device.terrainAuthoredLabPbr() || !device.acceptsTileLightingTargets(color, depth))) return false;
         int clusterCount = device.sparseMissClusterCount();
         if (clusterCount <= 0) return false;
         long submit = device.currentSubmitIndex();
@@ -103,6 +147,8 @@ public final class SparseSolidMissCapture {
             current.depth = depth;
             current.submit = submit;
             current.drawn = false;
+            current.joinedCutout = false;
+            current.tilePasses = 0;
             active = true;
             return true;
         } catch (RuntimeException | LinkageError failure) {
@@ -126,8 +172,13 @@ public final class SparseSolidMissCapture {
             renderer.device.createCommandEncoder().encodeSparseSolidMiss(renderer);
             if (!logged) {
                 logged = true;
-                Metallum.LOGGER.info("SPARSE_SOLID_LIVE_COMPOSITE submit={} width={} height={} clusters={}",
-                        renderer.submit, renderer.width, renderer.height, renderer.clusterCount);
+                if (TILED) {
+                    Metallum.LOGGER.info("TILE_LOCAL_LIGHTING submit={} extent={}x{} encoders={} joined_cutout={}",
+                            renderer.submit, renderer.width, renderer.height, renderer.tilePasses, renderer.joinedCutout);
+                } else {
+                    Metallum.LOGGER.info("SPARSE_SOLID_LIVE_COMPOSITE submit={} width={} height={} clusters={}",
+                            renderer.submit, renderer.width, renderer.height, renderer.clusterCount);
+                }
             }
         } finally {
             renderer.scene = null;
@@ -139,6 +190,13 @@ public final class SparseSolidMissCapture {
         if (!ENABLED || unavailable || SignedMetalLabNative.requested()) return false;
         if (evaluatorOwner == device && evaluator.address() != 0) return true;
         try (Arena temporary = Arena.ofConfined()) {
+            if (TILED) {
+                if (!NativeTerrainRaster.supportsCompleteRaster()) return false;
+                evaluator = (MemorySegment) Tile.PIPELINES.invokeExact(device.metalDeviceHandle());
+                if (evaluator.address() == 0) throw new IllegalStateException("Tile lighting PSOs unavailable");
+                evaluatorOwner = device;
+                return true;
+            }
             boolean nativeTerrain = NativeTerrainRaster.usesSparseEvaluator();
             MemorySegment source = MemorySegment.NULL;
             if (!nativeTerrain) {
@@ -215,7 +273,9 @@ public final class SparseSolidMissCapture {
     static void setFormats(MemorySegment descriptor, boolean erase) {
         if (!ENABLED || descriptor.address() == 0) throw new IllegalStateException("Missing sparse SOLID descriptor");
         try {
-            if ((int) Attachments.FORMATS.invokeExact(descriptor, erase ? 1 : 0) != 1)
+            int status = TILED ? (int) Tile.FORMATS.invokeExact(descriptor)
+                    : (int) Attachments.FORMATS.invokeExact(descriptor, erase ? 1 : 0);
+            if (status != 1)
                 throw new IllegalStateException("MRT format rejected");
         } catch (Throwable failure) {
             throw nativeFailure("Failed to set sparse SOLID formats", failure);
@@ -224,16 +284,20 @@ public final class SparseSolidMissCapture {
 
     MTLRenderCommandEncoder encoder(MemorySegment commands, MemorySegment color, MemorySegment auxiliary,
             MemorySegment depthHandle, int width, int height, int colorLoad, float red, float green, float blue, float alpha,
-            boolean clearAuxiliary, boolean clearDepth, double depthValue, boolean erase) {
+            boolean clearAuxiliary, boolean clearDepth, double depthValue, boolean erase, int timingStage) {
         try {
-            MemorySegment handle = (MemorySegment) Attachments.ENCODER.invokeExact(commands, color, auxiliary, depthHandle,
-                    textures[0].nativeHandle(), textures[1].nativeHandle(), textures[2].nativeHandle(),
-                    textures[3].nativeHandle(),
-                    (double) width, (double) height, colorLoad, red, green, blue, alpha,
-                    clearAuxiliary ? 1 : 0, clearDepth ? 1 : 0, depthValue, drawn ? 0 : 1, erase ? 1 : 0);
+            MemorySegment handle = TILED
+                    ? (MemorySegment) Tile.BEGIN.invokeExact(context, commands, color, auxiliary, depthHandle,
+                            colorLoad, red, green, blue, alpha, clearAuxiliary ? 1 : 0, clearDepth ? 1 : 0,
+                            depthValue, timingStage)
+                    : (MemorySegment) Attachments.ENCODER.invokeExact(commands, color, auxiliary, depthHandle,
+                            textures[0].nativeHandle(), textures[1].nativeHandle(), textures[2].nativeHandle(),
+                            textures[3].nativeHandle(),
+                            (double) width, (double) height, colorLoad, red, green, blue, alpha,
+                            clearAuxiliary ? 1 : 0, clearDepth ? 1 : 0, depthValue, drawn ? 0 : 1, erase ? 1 : 0);
             if (handle.address() == 0) throw new IllegalStateException("Sparse SOLID encoder rejected attachments");
             if (!erase) drawn = true;
-            if (erase && !loggedMask) {
+            if (!TILED && erase && !loggedMask) {
                 loggedMask = true;
                 Metallum.LOGGER.info("SPARSE_SOLID_LIVE_CUTOUT_MASK submit={}", this.submit);
             }
@@ -245,6 +309,11 @@ public final class SparseSolidMissCapture {
 
     void encode(MemorySegment commands, MemorySegment fence, long submit) {
         if (this.submit != submit) throw new IllegalStateException("Sparse SOLID submit changed");
+        if (TILED) {
+            if (tilePasses == 0) throw new IllegalStateException("Missing terrain tile resolve");
+            TerrainBatchVolume.recordTileLighting(tilePasses, joinedCutout);
+            return;
+        }
         try {
             int status = (int) Native.ENCODE.invokeExact(context, commands, fence, scene.nativeHandle(),
                     depth.nativeHandle(), textures[0].nativeHandle(), textures[1].nativeHandle(),
@@ -264,7 +333,10 @@ public final class SparseSolidMissCapture {
     private void close() {
         closeTextures();
         arena.close();
-        device.createCommandEncoder().queueForDestroy(() -> Native.destroy(context));
+        device.createCommandEncoder().queueForDestroy(() -> {
+            if (TILED) MetalNativeBridge.metallum_release_object(context);
+            else Native.destroy(context);
+        });
     }
 
     private void closeTextures() {
@@ -278,6 +350,24 @@ public final class SparseSolidMissCapture {
 
     private static MethodHandle bind(String symbol, FunctionDescriptor descriptor) {
         return MetalNativeBridge.bindSparseSolidSymbol("metallum_sparse_solid_" + symbol, descriptor);
+    }
+
+    private static final class Tile {
+        // In the order written by MetalDevice.fillSparseMissInputs.
+        static final int[] SLOTS = {
+                AdvancedLightingBindingAbi.WORLD_LIGHTS_SLOT, VoxelShadowBindingAbi.SHADOW_REF_BUFFER_SLOT,
+                VoxelShadowBindingAbi.VISIBILITY_CACHE_BUFFER_SLOT, VoxelShadowBindingAbi.PROXY_BUFFER_SLOT,
+                VoxelShadowBindingAbi.PARAMS_BUFFER_SLOT, EnvironmentShadowBindingAbi.PARAMS_SLOT,
+                AdvancedLightingBindingAbi.PARAMS_SLOT, AdvancedLightingBindingAbi.LIGHTS_SLOT,
+                AdvancedLightingBindingAbi.CLUSTER_HEADERS_SLOT, AdvancedLightingBindingAbi.CLUSTER_INDICES_SLOT
+        };
+        static final MethodHandle PIPELINES = bind("tile_pipelines", FunctionDescriptor.of(ADDRESS, ADDRESS));
+        static final MethodHandle TARGETS = bind("tile_targets", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS));
+        static final MethodHandle FORMATS = bind("tile_formats", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        static final MethodHandle BEGIN = bind("tile_begin", FunctionDescriptor.of(ADDRESS,
+                ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_FLOAT, JAVA_FLOAT,
+                JAVA_FLOAT, JAVA_FLOAT, JAVA_INT, JAVA_INT, JAVA_DOUBLE, JAVA_INT));
+        static final MethodHandle RESOLVE = bind("tile_resolve", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
     }
 
     private static final class Attachments {

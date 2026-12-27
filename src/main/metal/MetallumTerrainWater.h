@@ -188,7 +188,7 @@ inline float underwaterCausticGain(
     if (nDotRefracted <= 0.001f) return 1.0f;
 
     float orientation = saturate(nDotRefracted * 1.25f);
-    float depthWeight = exp(-0.08f * depth);
+    float depthWeight = metallumWaterLightRangeV1(depth);
     float2 surfacePointXZ = worldPosition.xz + refractedToLight.xz * (depth / refractedToLight.y);
     MetallumWaterWaveStateV1 wave = evaluateWaterWaves(style, surfacePointXZ, time);
     float strength = depthWeight * orientation * 1.25f;

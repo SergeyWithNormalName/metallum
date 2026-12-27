@@ -77,6 +77,14 @@ PY
 
 for token in \
     '--gi-live)' \
+    '--gi-matrix-sky)' \
+    '--gi-matrix-sky requires --gi-live and the tracked G6 matrix route' \
+    '-Dmetallum.gi.local_emitters_only=false' \
+    'G6 matrix source policy differs from the requested route' \
+    'matrix_environment_class=LOCAL_ENVIRONMENT' \
+    'matrix_environment_class=FULL_RESET' \
+    '[ "$matrix_sample_after" -eq "$matrix_sample_before" ]' \
+    '[ "$matrix_recovery_frame" -gt "$matrix_action_frame" ]' \
     'GI_LIVE_ROUTE_SPEC="benchmark/routes/hdrtest-torch-toggle-v1.json"' \
     'GI_LIVE_SETTINGS_SPEC="benchmark/settings/native-hdr-fancy-gi-live-v1.json"' \
     'require_value "$RENDERER_GI_MODE" "dynamic" "G6 renderer globalIllumination"' \
@@ -113,6 +121,9 @@ for token in \
     'device_generation=[1-9][0-9]* presented_frame=[0-9]+' \
     'ready_mask=[1-7]' \
     'stale=0 rejected=0 status=PASS' \
+    'cap_bytes=33554432 retirement_reserve_bytes=[1-9][0-9]* peak_cap_bytes=50331648' \
+    'G6 native retirement reserve exceeds the overlap cap' \
+    'g6_final_accounted_bytes" -eq "$g6_accounted_bytes' \
     'G6 admission memory census exceeds the diffuse-GI cap' \
     'g6_final=' \
     'state=READY device_generation=[1-9][0-9]* admission_emitted=true admission_device_generation=[1-9][0-9]*' \
@@ -283,7 +294,7 @@ for token in \
     'snapshot.buildInFlight()' \
     'snapshot.staleRejects() != 0L' \
     'snapshot.rejectedCount() != 0L' \
-    'snapshot.accountedBytes() > 25_165_824L' \
+    'snapshot.accountedBytes() > GiLiveCoordinator.RESIDENT_BUDGET_BYTES' \
     'staticQualityRoute && snapshot.blockSamples() == 0L' \
     'snapshot.blockSamples() > 0L' \
     'snapshot.blockP95Submits() <= 8' \
@@ -336,8 +347,18 @@ for token in \
     'baseline_generation={}' \
     'latency_class={} sample_before={}' \
     'captureG6MatrixTerrainRecoveryBaseline(snapshot);' \
+    'frame >= config.resourceReloadFrame() && !this.g6MatrixResourceReloadRequested' \
+    'int requestedFrame = config.resourceReloadFrame();' \
+    '"RESOURCE_RELOAD", requestedFrame, snapshot, G6_MATRIX_LATENCY_FULL_RESET,' \
+    'G6 matrix action RESOURCE_RELOAD exceeded its bounded pre-action wait' \
+    'isG6ReloadHandoff(decision, minecraft.gui.overlay() instanceof LoadingOverlay,' \
+    'decision.generationId() <= this.g6ReloadAwaitingGeneration' \
     'case LAVA_APPLY, LAVA_REMOVE -> G6_MATRIX_LATENCY_STATIC_SOURCE;' \
-    'case DAY, NIGHT, RAIN, CLEAR -> G6_MATRIX_LATENCY_FULL_RESET;' \
+    'case DAY, NIGHT, RAIN, CLEAR -> GiEnvironmentSource.localEmittersOnlyRequested()' \
+    '? G6_MATRIX_LOCAL_ENVIRONMENT : G6_MATRIX_LATENCY_FULL_RESET;' \
+    'captureG6MatrixTerrainBinding(GiLiveRuntime.finalSnapshot());' \
+    'G6_MATRIX_LATENCY_FULL_RESET, G6_MATRIX_LOCAL_ENVIRONMENT -> snapshot.fullResetSamples();' \
+    'resetBefore >= 0L && resetBefore == resetAfter' \
     'case TELEPORT, TELEPORT_RETURN, NETHER_ENTER, NETHER_RETURN ->' \
     'terrain_submit_before={}' \
     'terrain_device_after={} current_device={}' \

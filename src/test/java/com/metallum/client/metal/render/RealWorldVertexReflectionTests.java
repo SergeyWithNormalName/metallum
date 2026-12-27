@@ -187,6 +187,15 @@ public final class RealWorldVertexReflectionTests {
     }
 
     private static void testMaterialEnvironmentStageMask() {
+        for (HdrShaderFlavor flavor : HdrShaderFlavor.values()) {
+            require(MetalCompiledRenderPipeline.isInactiveLiveGiPass(flavor, true, false)
+                            == (flavor == HdrShaderFlavor.METALLUM),
+                    "only the base live reload pass may defer GI reception");
+            require(!MetalCompiledRenderPipeline.isInactiveLiveGiPass(flavor, true, true)
+                            && !MetalCompiledRenderPipeline.isInactiveLiveGiPass(flavor, false, false)
+                            && !MetalCompiledRenderPipeline.isInactiveLiveGiPass(flavor, false, true),
+                    "live reload exception escaped into an active Advanced draw or frozen G5");
+        }
         require(!MetalCompiledRenderPipeline.isG5CompatibleFlavor(HdrShaderFlavor.METALLUM)
                         && MetalCompiledRenderPipeline.isG5CompatibleFlavor(
                         HdrShaderFlavor.METALLUM_ADVANCED)

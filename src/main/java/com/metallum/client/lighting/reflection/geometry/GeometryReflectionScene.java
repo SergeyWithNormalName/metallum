@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.BitSet;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -856,6 +857,48 @@ public final class GeometryReflectionScene {
         return terrainPages.air(identity, atlas, key);
     }
 
+    private static final ThreadLocal<PageSignatures> PAGE_SIGNATURES = ThreadLocal.withInitial(PageSignatures::new);
+
+    // Sodium workers own the scratch space. Keep both canonical byte streams identical,
+    // but feed the digest provider in blocks instead of one call per byte of every vertex.
+    private static final class PageSignatures {
+        private static final int BATCH = 32;
+        private static final int CONTENT = GeometryReflectionMesh.TRIANGLE_FLOATS - 1;
+        private static final int[] HIT_LANES = java.util.stream.IntStream.range(0, GeometryReflectionMesh.TRIANGLE_FLOATS)
+                .filter(GeometryReflectionTerrainPage::intersectionLane).toArray();
+        private static final int HIT_OFFSET = BATCH * CONTENT;
+        private final MessageDigest content = sha256();
+        private final MessageDigest intersections = sha256();
+        private final float[] words = new float[HIT_OFFSET + BATCH * HIT_LANES.length];
+        private final byte[] bytes = new byte[words.length * Float.BYTES];
+        private final FloatBuffer littleEndian = ByteBuffer.wrap(bytes)
+                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+
+        void capture(float[][] ordered, GeometryReflectionCellBounds.Builder bounds) {
+            content.reset();
+            intersections.reset();
+            updateInt(content, ordered.length);
+            updateInt(intersections, ordered.length);
+            for (int base = 0; base < ordered.length;) {
+                int count = Math.min(BATCH, ordered.length - base);
+                int full = 0, hit = HIT_OFFSET;
+                for (int i = 0; i < count; i++) {
+                    float[] triangle = ordered[base + i];
+                    bounds.include(triangle, 0, 0, 0);
+                    // The BVH assigns lane 11 (triangle ID). Neither signature includes it.
+                    System.arraycopy(triangle, 0, words, full, 11);
+                    System.arraycopy(triangle, 12, words, full + 11, CONTENT - 11);
+                    full += CONTENT;
+                    for (int lane : HIT_LANES) words[hit++] = triangle[lane];
+                }
+                littleEndian.clear().put(words, 0, full).put(words, HIT_OFFSET, hit - HIT_OFFSET);
+                content.update(bytes, 0, full * Float.BYTES);
+                intersections.update(bytes, full * Float.BYTES, (hit - HIT_OFFSET) * Float.BYTES);
+                base += count;
+            }
+        }
+    }
+
     public static GeometryReflectionTerrainPagePublisher.Capture terrainPageCapture(
             GeometryReflectionTerrainPagePublisher.Ticket ticket, float[][] triangles, boolean valid,
             Lease lease) {
@@ -867,19 +910,8 @@ public final class GeometryReflectionScene {
             return new GeometryReflectionTerrainPagePublisher.Capture(ticket, new float[0][], false, null, null, null, null, lease);
         }
         GeometryReflectionCellBounds.Builder builder = new GeometryReflectionCellBounds.Builder();
-        MessageDigest content = sha256();
-        MessageDigest intersections = sha256();
-        updateInt(content, ordered.length);
-        updateInt(intersections, ordered.length);
-        for (float[] triangle : ordered) {
-            builder.include(triangle, 0, 0, 0);
-            for (int lane = 0; lane < triangle.length; lane++) {
-                if (lane == 11) continue;
-                int bits = Float.floatToRawIntBits(triangle[lane]);
-                updateInt(content, bits);
-                if (GeometryReflectionTerrainPage.intersectionLane(lane)) updateInt(intersections, bits);
-            }
-        }
+        PageSignatures signatures = PAGE_SIGNATURES.get();
+        signatures.capture(ordered, builder);
         GeometryReflectionCellBounds b = builder.build();
         long key = ticket.key();
         double x = SectionPos.x(key) * 16.0, y = SectionPos.y(key) * 16.0, z = SectionPos.z(key) * 16.0;
@@ -887,7 +919,7 @@ public final class GeometryReflectionScene {
         var bounds = b.empty() ? null : new GeometryReflectionTerrainPagePublisher.UnknownBounds(
                 x + b.minX() - padding, y + b.minY() - padding, z + b.minZ() - padding,
                 x + b.maxX() + padding, y + b.maxY() + padding, z + b.maxZ() + padding);
-        String intersectionSignature = HexFormat.of().formatHex(intersections.digest());
+        String intersectionSignature = HexFormat.of().formatHex(signatures.intersections.digest());
         GeometryReflectionTerrainPage replacement = null;
         if (ordered.length != 0 && ticket.needsPreparedPage(intersectionSignature)) {
             // The existing Sodium capture prepares a bounded linear-time page for new geometry.
@@ -900,7 +932,7 @@ public final class GeometryReflectionScene {
             }
         }
         return new GeometryReflectionTerrainPagePublisher.Capture(ticket, replacement == null ? ordered : new float[0][], true,
-                HexFormat.of().formatHex(content.digest()), intersectionSignature, bounds, replacement, lease);
+                HexFormat.of().formatHex(signatures.content.digest()), intersectionSignature, bounds, replacement, lease);
     }
 
     public synchronized void reload() { atlas++; clearSections(); latest.clear(); pendingSince.clear(); dirtySince.clear(); unavailableSince.clear(); hardInvalidate(HardInvalidationReason.ATLAS_RELOAD); }

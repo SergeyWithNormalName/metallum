@@ -300,6 +300,9 @@ private final class MetallumGiLiveContextV1 {
         repeating: 0, count: metallumGiLiveCascadeCountV1)
     private var preparedMask: UInt32 = 0
     private var inFlightMask: UInt32 = 0
+    // Only disjoint, non-preparing writes to the same resident near grid may overlap.
+    private var nearContinuationBricks: UInt64 = 0
+    private var nearContinuationSource: UInt64 = 0
     private var transportDispatches: UInt64 = 0
     private var cascadeBuilds = [UInt64](repeating: 0, count: metallumGiLiveCascadeCountV1)
     private var invalidations: UInt64 = 0
@@ -873,12 +876,21 @@ private final class MetallumGiLiveContextV1 {
         return result
     }
 
+    private func retireWriteLocked(cascadeBit: UInt32, batch: UInt64) {
+        nearContinuationBricks &= ~batch
+        if nearContinuationBricks == 0 {
+            nearContinuationSource = 0
+            inFlightMask &= ~cascadeBit
+        }
+    }
+
     private func rollbackAdmission(
         cascade: Int, cascadeBit: UInt32, prepared: Bool,
+        batch: UInt64,
         slot: MetallumGiLiveParamsSlotV1, reason: MetallumGiLiveAdmissionReasonV1
     ) {
         condition.lock()
-        inFlightMask &= ~cascadeBit
+        retireWriteLocked(cascadeBit: cascadeBit, batch: batch)
         slot.buildBusy = false
         recordAdmissionFailure(reason)
         if prepared {
@@ -979,7 +991,12 @@ private final class MetallumGiLiveContextV1 {
             return metallumGiTransportStatusRejected
         }
         let slot = paramsSlots[inFlightSlot]
-        if inFlightMask != 0 || slot.buildBusy {
+        let overlapping = inFlightMask != 0
+        let admittedBatchMask = header.reserved0
+        let mayContinue = cascade == 0 && !preparing && !scrolling && !stageSemanticCells
+        if slot.buildBusy || (overlapping && (!mayContinue || inFlightMask != cascadeBit
+                || nearContinuationBricks == 0 || nearContinuationSource != header.sourceStamp
+                || nearContinuationBricks & admittedBatchMask != 0)) {
             busyRejects &+= 1; condition.unlock()
             return metallumGiTransportStatusBusy
         }
@@ -1070,6 +1087,10 @@ private final class MetallumGiLiveContextV1 {
             readyMask &= ~cascadeBit
         }
         inFlightMask = cascadeBit
+        if mayContinue {
+            nearContinuationBricks |= admittedBatchMask
+            nearContinuationSource = header.sourceStamp
+        }
         slot.buildBusy = true
         let admittedGeneration = header.fieldGeneration
         let admittedSourceTick = header.sourceTick
@@ -1093,9 +1114,11 @@ private final class MetallumGiLiveContextV1 {
             fp16RelativeTolerance: Self.fp16RelativeTolerance,
             flags: header.flags, sourceStamp: header.sourceStamp,
             reserved0: header.reserved0, reserved1: header.reserved1)
-        withUnsafeBytes(of: &transportHeader) {
-            sharedStaging.transportHeader.contents().copyMemory(
-                from: $0.baseAddress!, byteCount: metallumGiTransportHeaderBytesV1)
+        if !overlapping {
+            withUnsafeBytes(of: &transportHeader) {
+                sharedStaging.transportHeader.contents().copyMemory(
+                    from: $0.baseAddress!, byteCount: metallumGiTransportHeaderBytesV1)
+            }
         }
         if stageSemanticCells {
             sharedStaging.cells.contents().copyMemory(
@@ -1108,7 +1131,7 @@ private final class MetallumGiLiveContextV1 {
         attachGpuTiming(pass, commandBuffer: commandBuffer, stage: .giTransport)
         guard let encoder = trackedMakeComputeCommandEncoder(commandBuffer, descriptor: pass) else {
             rollbackAdmission(cascade: cascade, cascadeBit: cascadeBit,
-                              prepared: preparing, slot: slot, reason: .computeEncoder)
+                              prepared: preparing, batch: admittedBatchMask, slot: slot, reason: .computeEncoder)
             return metallumGiTransportStatusRejected
         }
         encoder.label = remapOnly
@@ -1120,7 +1143,7 @@ private final class MetallumGiLiveContextV1 {
             guard MemoryLayout<MetallumGiLiveRemapParamsV1>.size == 32 else {
                 trackedEndEncoding(encoder)
                 rollbackAdmission(cascade: cascade, cascadeBit: cascadeBit,
-                                  prepared: preparing, slot: slot, reason: .remapLayout)
+                                  prepared: preparing, batch: admittedBatchMask, slot: slot, reason: .remapLayout)
                 return metallumGiTransportStatusRejected
             }
             encoder.setComputePipelineState(remapPipeline)
@@ -1173,7 +1196,13 @@ private final class MetallumGiLiveContextV1 {
         }
         if let source {
             encoder.setComputePipelineState(liveTransportPipeline)
-            encoder.setBuffer(sharedStaging.transportHeader, offset: 0, index: 0)
+            if overlapping {
+                // Metal copies this packet into the command encoder. The earlier
+                // submission still owns the shared header and the cells stay immutable.
+                encoder.setBytes(&transportHeader, length: metallumGiTransportHeaderBytesV1, index: 0)
+            } else {
+                encoder.setBuffer(sharedStaging.transportHeader, offset: 0, index: 0)
+            }
             encoder.setBuffer(sharedStaging.cells, offset: 0, index: 1)
             encoder.setBytes(&cascadeWord, length: MemoryLayout<UInt32>.size, index: 2)
             encoder.setTexture(source.directFaceEnergy, index: 0)
@@ -1197,10 +1226,9 @@ private final class MetallumGiLiveContextV1 {
         }
         condition.unlock()
 
-        let admittedBatchMask = header.reserved0
         commandBuffer.addCompletedHandler { [self] completed in
             condition.lock()
-            inFlightMask &= ~cascadeBit
+            retireWriteLocked(cascadeBit: cascadeBit, batch: admittedBatchMask)
             slot.buildBusy = false
             if completed.status == .completed {
                 transportDispatches &+= 1

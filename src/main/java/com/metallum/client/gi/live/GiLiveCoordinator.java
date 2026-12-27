@@ -30,7 +30,10 @@ public final class GiLiveCoordinator implements AutoCloseable {
     // A placed light reaches at most 12.75 blocks from its center. A dense
     // aggregate can add the diagonal between block centers in an 8-block cell.
     private static final int BLOCK_SOURCE_SECTION_PAD = 26;
+    // Retained near read masks, G6 packet ownership, per-slot sizes, headers and owner growth.
+    static final long LIVE_SCHEDULER_GROWTH_BYTES = 4_096L;
     public static final long G2_G3_ACCOUNTED_BYTES = 19_476_392L
+            + LIVE_SCHEDULER_GROWTH_BYTES
             + GiDirectSourceLayout.STATIC_QUERY_BATCH_ACCOUNTED_BYTES
             + com.metallum.client.gi.semantic.GiCoarseTopology.CPU_BYTES
             + 4_833_280L; // G3 proof packet growth plus persistent fine proof buffers.
@@ -132,7 +135,8 @@ public final class GiLiveCoordinator implements AutoCloseable {
     private final GiLiveDirtyScheduler scheduler = new GiLiveDirtyScheduler();
     private final GiLiveCompletionTracker completion = new GiLiveCompletionTracker();
     private final GiLiveRecoveryPolicy recoveryPolicy = new GiLiveRecoveryPolicy();
-    private final int[] drainedBricks = new int[GiLiveLayout.MAX_BRICKS_PER_SUBMIT];
+    private final int[][] drainedBricks =
+            new int[GiLiveLayout.IN_FLIGHT_SLOTS][GiLiveLayout.MAX_BRICKS_PER_SUBMIT];
     private final GiLiveUpdateClass[] drainedClasses =
             new GiLiveUpdateClass[GiLiveLayout.MAX_BRICKS_PER_SUBMIT];
     private final long[] requiredMasks = new long[GiLiveLayout.CASCADE_COUNT];
@@ -457,10 +461,21 @@ public final class GiLiveCoordinator implements AutoCloseable {
         // ready in the same submit that invalidates it is not a visible recovery receipt.
         observeCompletion(stats, submitIndex);
         publishFinalTelemetry(stats);
-        if (stats.buildInFlight()) return GiLiveLayout.STATUS_BUSY;
-
         long dynamicEpoch = dynamic.epoch().sourceEpoch();
         long dynamicHash = dynamic.sourceHash();
+        if (stats.buildInFlight()) {
+            // An observation change, reduction, scroll or remap must always wait for
+            // the owned atlas writes. Only continue the same prepared C0 plan.
+            if (changed || !staticHealthy || !this.activeEpochAuthoritative
+                    || !this.authoritativeMask[0] || !this.cascadePreparation.isPrepared(0)
+                    || this.scrollCascade[0] || !this.scheduler.nextBatchIsNear()
+                    || !this.completion.canExtend(this.activeEpoch, stats.fieldGeneration(),
+                            stats.transportDispatches(), stats.rejectedCount())) {
+                return GiLiveLayout.STATUS_BUSY;
+            }
+            return encodeScheduledBricks(commandBuffer, fence, inFlightSlot, field,
+                    inputSourceTick, submitIndex, dynamicEpoch, dynamicHash, stats);
+        }
         GiDirectSourceCoordinator.LiveSource available = staticHealthy
                 ? firstAvailableSource(
                         commandBuffer, fence, dynamicEpoch, dynamicHash, inputSourceTick,
@@ -564,19 +579,31 @@ public final class GiLiveCoordinator implements AutoCloseable {
         }
         if (this.scheduler.pendingCount() == 0) return STATUS_NO_WORK;
 
+        return encodeScheduledBricks(commandBuffer, fence, inFlightSlot, field,
+                inputSourceTick, submitIndex, dynamicEpoch, dynamicHash, stats);
+    }
+
+    private int encodeScheduledBricks(
+            final MemorySegment commandBuffer, final MemorySegment fence, final int inFlightSlot,
+            final GiSemanticTransportFieldView field, final long inputSourceTick,
+            final long submitIndex, final long dynamicEpoch, final long dynamicHash,
+            GiLiveGpuResources.Stats stats
+    ) {
         GiLiveEpoch epoch = Objects.requireNonNull(this.activeEpoch, "activeEpoch");
+        boolean continuation = this.completion.pending();
+        int[] bricks = this.drainedBricks[this.completion.dispatchCount()];
         int count = this.scheduler.drainTo(
-                epoch, this.logicalSourceTick, this.drainedBricks, this.drainedClasses
+                epoch, this.logicalSourceTick, bricks, this.drainedClasses
         );
         if (count == 0) return STATUS_NO_WORK;
-        int cascade = GiDirectSourceLayout.cascadeForBrickId(this.drainedBricks[0]);
+        int cascade = GiDirectSourceLayout.cascadeForBrickId(bricks[0]);
         long batchMask = 0L;
         for (int index = 0; index < count; index++) {
-            if (GiDirectSourceLayout.cascadeForBrickId(this.drainedBricks[index]) != cascade) {
-                this.scheduler.retryBatch(epoch, this.drainedBricks, count);
+            if (GiDirectSourceLayout.cascadeForBrickId(bricks[index]) != cascade) {
+                this.scheduler.retryBatch(epoch, bricks, count);
                 throw new IllegalStateException("G6 near-to-far scheduler crossed cascades");
             }
-            int local = this.drainedBricks[index]
+            int local = bricks[index]
                     - cascade * GiLiveLayout.BRICKS_PER_CASCADE;
             batchMask |= 1L << local;
         }
@@ -586,7 +613,7 @@ public final class GiLiveCoordinator implements AutoCloseable {
         );
         if (source == null) {
             traceCoverageSnapshot(stats, "G3_SOURCE_RETRY");
-            this.scheduler.retryBatch(epoch, this.drainedBricks, count);
+            this.scheduler.retryBatch(epoch, bricks, count);
             // Source ownership can advance between planning and the bounded cascade submit. The
             // retry is safe, and a compatible prepared receiver history must not blink to zero
             // for that transient miss. An authoritative scroll handoff resets the Java prepared
@@ -601,17 +628,23 @@ public final class GiLiveCoordinator implements AutoCloseable {
         }
         if (cascade == 0) markFirstNearSource(submitIndex);
         boolean prepare = this.cascadePreparation.requiresPreparation(cascade);
+        if (continuation && (cascade != 0 || prepare || this.authoritativeSources[0] == null
+                || this.authoritativeSources[0].sourceStamp() != source.sourceStamp()
+                || (this.completion.batchMask() & batchMask) != 0L)) {
+            this.scheduler.retryBatch(epoch, bricks, count);
+            return GiLiveLayout.STATUS_BUSY;
+        }
         long dispatchBaseline = stats.transportDispatches();
         long rejectBaseline = stats.rejectedCount();
         int status = this.resources.encodeBricks(
                 commandBuffer, fence, inFlightSlot, epoch, source, field,
                 batchMask, count, prepare ? this.requiredMasks[cascade] : 0L,
-                prepare, this.preserveExact, prepare && this.scrollCascade[cascade]
+                prepare, this.preserveExact, prepare && this.scrollCascade[cascade], continuation
         );
         if (!nativeSubmissionAccepted(status)) {
             reportRejectedAdmission(status, epoch, cascade, prepare,
                     prepare && this.scrollCascade[cascade], false);
-            this.scheduler.retryBatch(epoch, this.drainedBricks, count);
+            this.scheduler.retryBatch(epoch, bricks, count);
             if (prepare) {
                 // Native may have rolled a failed prepared admission back to exact zero.
                 // Conservative Java truth must never retain more coverage than native.
@@ -627,10 +660,14 @@ public final class GiLiveCoordinator implements AutoCloseable {
         this.capturedBasisAvailable = false;
         this.cascadePreparation.markAcceptedAdmission(cascade);
         if (prepare) advanceReceiverOrigin(epoch, cascade);
-        this.completion.admit(
-                count, cascade, prepare, batchMask, epoch.version(),
-                dispatchBaseline, rejectBaseline
-        );
+        if (continuation) {
+            this.completion.append(count, batchMask);
+        } else {
+            this.completion.admit(
+                    count, cascade, prepare, batchMask, epoch.version(),
+                    dispatchBaseline, rejectBaseline
+            );
+        }
         publishFinalTelemetry(this.resources.stats());
         return status;
     }
@@ -716,6 +753,18 @@ public final class GiLiveCoordinator implements AutoCloseable {
         long nativeBytes = this.resources.stats().allocatedBytes();
         return Math.addExact(G2_G3_ACCOUNTED_BYTES,
                 Math.addExact(nativeBytes, GiLiveLayout.JAVA_PACKET_BYTES));
+    }
+
+    /** Benchmark admission only. Conservatively reserve a second native G3/G6 generation. */
+    public long nativeRetirementReserveBytes() {
+        assertOwnerThread();
+        var source = this.direct.nativeStats();
+        return source == null ? 0L : Math.addExact(source.accountedBytes(), this.resources.stats().allocatedBytes());
+    }
+
+    public static boolean fitsLiveBudgets(long resident, long retirementReserve) {
+        return resident > 0L && resident <= RESIDENT_BUDGET_BYTES && retirementReserve > 0L
+                && retirementReserve <= TOTAL_BUDGET_BYTES - resident;
     }
 
     /** Failure-only receipt carries the native guard even when NSLog is not retained. */
@@ -1305,11 +1354,14 @@ public final class GiLiveCoordinator implements AutoCloseable {
 
         GiLiveEpoch epoch = this.activeEpoch;
         if (state == GiLiveCompletionTracker.State.COMPLETED_CURRENT && epoch != null) {
-            GiLiveDirtyScheduler.CompletionResult result = this.completion.remapOnly()
-                    ? GiLiveDirtyScheduler.CompletionResult.COMPLETED
-                    : this.scheduler.completeBatch(
-                            epoch, this.drainedBricks, this.completion.batchCount()
-                    );
+            GiLiveDirtyScheduler.CompletionResult result = GiLiveDirtyScheduler.CompletionResult.COMPLETED;
+            if (!this.completion.remapOnly()) {
+                for (int packet = 0; packet < this.completion.dispatchCount(); packet++) {
+                    result = this.scheduler.completeBatch(
+                            epoch, this.drainedBricks[packet], this.completion.batchCount(packet));
+                    if (result != GiLiveDirtyScheduler.CompletionResult.COMPLETED) break;
+                }
+            }
             if (result != GiLiveDirtyScheduler.CompletionResult.COMPLETED) {
                 failClosedPreparedBatch();
                 this.completion.clearAccepted();
@@ -1350,11 +1402,16 @@ public final class GiLiveCoordinator implements AutoCloseable {
                     this.completion.preparedCascade(),
                     this.scrollCascade[this.completion.cascade()]
             );
-            GiLiveDirtyScheduler.CompletionResult result = this.completion.remapOnly()
-                    ? GiLiveDirtyScheduler.CompletionResult.COMPLETED
-                    : this.scheduler.retryBatch(
-                            epoch, this.drainedBricks, this.completion.batchCount()
-                    );
+            // Continuations never prepare, clear or remap. On one attributed failure,
+            // retry the whole idempotent group using its original queue ownership.
+            GiLiveDirtyScheduler.CompletionResult result = GiLiveDirtyScheduler.CompletionResult.COMPLETED;
+            if (!this.completion.remapOnly()) {
+                for (int packet = 0; packet < this.completion.dispatchCount(); packet++) {
+                    result = this.scheduler.retryBatch(
+                            epoch, this.drainedBricks[packet], this.completion.batchCount(packet));
+                    if (result != GiLiveDirtyScheduler.CompletionResult.COMPLETED) break;
+                }
+            }
             failClosedPreparedBatch();
             this.completion.clearAccepted();
             if (result != GiLiveDirtyScheduler.CompletionResult.COMPLETED) {

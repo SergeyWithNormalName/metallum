@@ -384,22 +384,24 @@ public final class EmissiveTextureRegistry {
     private static Map<String, String> suffixes(final ResourceManager resourceManager) {
         Map<String, String> suffixes = new HashMap<>();
         for (String namespace : resourceManager.getNamespaces()) {
-            Properties properties = new Properties();
             Optional<Resource> resource = resourceManager.getResource(
                     Identifier.fromNamespaceAndPath(namespace, EMISSIVE_PROPERTIES_PATH)
             );
-            if (resource.isPresent()) {
-                try (var reader = resource.get().openAsReader()) {
-                    properties.load(reader);
-                } catch (IOException exception) {
-                    Metallum.LOGGER.warn(
-                            "Could not read OptiFine emissive properties for namespace {}", namespace, exception
-                    );
-                }
-            }
-            suffixes.put(namespace, suffixFromProperties(properties));
+            suffixes.put(namespace, resource.map(value -> readSuffix(value, namespace)).orElse(DEFAULT_SUFFIX));
         }
         return suffixes;
+    }
+
+    static String readSuffix(Resource resource, String namespace) {
+        Properties properties = new Properties();
+        try (var reader = resource.openAsReader()) {
+            properties.load(reader);
+            return suffixFromProperties(properties);
+        } catch (IOException | IllegalArgumentException failure) {
+            // Properties.load can leave a partial declaration after a malformed Unicode escape.
+            Metallum.LOGGER.warn("Could not read OptiFine emissive properties for namespace {}", namespace, failure);
+            return DEFAULT_SUFFIX;
+        }
     }
 
     private static Map<Identifier, SidecarCandidate> discoverSidecars(

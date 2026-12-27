@@ -311,6 +311,10 @@ public final class GiLiveDirtyScheduler {
         return selected;
     }
 
+    boolean nextBatchIsNear() {
+        return pendingCount != 0 && selectBatchCascade() == 0;
+    }
+
     private int selectBatchCascade() {
         boolean near = hasQueuedCascade(0);
         boolean outer = hasQueuedCascade(1) || hasQueuedCascade(2);

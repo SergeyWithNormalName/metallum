@@ -64,6 +64,14 @@ real GLFW video mode. A different display or resolution changes the workload.
   [M1 Pro capability snapshot](../benchmark/current/M1_PRO_GPU_CAPABILITIES.json)
   describes a particular device. Recheck capabilities after a host change.
 
+For a staged **26.4** development build with both port patches applied, use
+[`--settings benchmark/settings/26.4/native-hdr-fancy-v1.json`](../benchmark/settings/26.4/native-hdr-fancy-v1.json).
+The graphics settings match the 26.2 profile. The port loads the full Fabric
+API 0.169.2 resource set and Sodium 0.9.4 writes `use_spherical_render_fog`
+as `false`. Supply the matching Sodium file in the disposable profile before
+launch. The settings ID names the shared output contract. Match both settings
+digests within a series and keep the Minecraft versions separate.
+
 ### Match terrain across runs
 
 For GPU comparisons, record the `METALLUM_TERRAIN_VOLUME` lines from the
@@ -74,6 +82,46 @@ and maximum as well. Shadow-map refreshes are counted separately and can
 be intermittent. These numbers describe submitted work before rasterization.
 They cannot establish visibility or image quality. Compare screenshots
 and the lighting workload as well.
+
+For dense local lighting, compare the L5 backlog and the L6 page sizes
+within the measured windows. Check `voxel_clipmaps.dirty_bricks_remaining`
+and `oldest_dirty_age` in the raw report with `READY`, `STALE`, `APPROXIMATE`,
+`cachedEdges` and uploads in the Minecraft log. These log lines sample
+individual frames. On the saved cave route the same 1328 sources and the
+same terrain indices have produced very different shadow coverage.
+Separate mismatched runs even when the launcher accepted their receipts.
+
+### Compare SOLID and CUTOUT passes
+
+Use a fresh client for each variant. Terrain pass sharing and tile lighting
+are enabled by default. Leave the older compute experiment
+`metallum.sparseSolidLive` off during these comparisons. Enabling it
+takes precedence over both paths.
+
+- `-Dmetallum.joinTerrainPasses=false` disables both paths for the control.
+- `-Dmetallum.tileLocalLighting=false` keeps the regular shaders and allows
+  the main Sodium CUTOUT layer to reuse the active SOLID encoder. Check
+  `METALLUM_TERRAIN_JOINS` for the number of actual joins.
+- With no overrides, eligible groups use tile lighting and share the
+  encoder there. Other compatible groups can still use the regular join.
+  Check `METALLUM_TILE_LIGHTING_VOLUME` during measurement.
+  A group counts a terrain invocation, a resolve counts one lighting draw,
+  and `joined` counts groups with SOLID and CUTOUT in a single encoder.
+  The path requires native opaque terrain, adaptive local lighting and at
+  least 12 nearby static sources. Ultra and authored LabPBR maps exclude it.
+  It reuses the ordinary half-resolution field where eligible. Below 64
+  sources it evaluates the deferred receivers at full resolution.
+
+A startup message alone cannot establish coverage. Keep the light count,
+dynamic shadow coverage and material packs matched between arms.
+For both variants, `METALLUM_JOINED_SNAPSHOTS` reports the highest end
+offset and largest capacity of an individual mapped buffer in bytes.
+`secondary_batches` counts batches that needed another buffer in the same
+submit. These slots are separate from the shared transient staging pool.
+Detailed shader-stage timing forces a boundary between SOLID and CUTOUT.
+Use regular timing to measure the shared pass.
+
+### Compare the ocean and lava views
 
 Two fixed cameras use the same settings profile `nether-lava-stress-v1`.
 

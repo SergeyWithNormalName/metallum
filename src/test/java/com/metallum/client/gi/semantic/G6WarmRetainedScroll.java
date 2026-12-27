@@ -1,11 +1,13 @@
 package com.metallum.client.gi.semantic;
 
+import com.metallum.client.gi.live.GiLiveContinuationValidation;
 import com.metallum.client.gi.live.GiLiveCoordinator;
 import com.metallum.client.gi.live.GiLiveEpoch;
 import com.metallum.client.gi.live.GiLiveGpuResources;
 import com.metallum.client.gi.live.GiLiveLayout;
 import com.metallum.client.gi.live.GiLiveRuntime;
 import com.metallum.client.gi.source.GiDirectSourceCoordinator;
+import com.metallum.client.gi.source.GiDirectSourceGpuResources;
 import com.metallum.client.gi.source.GiDynamicSourceCollector;
 import com.metallum.client.gi.source.GiDynamicSourceSnapshot;
 import com.metallum.client.gi.semantic.GiSemanticWorldToken;
@@ -116,7 +118,7 @@ public final class G6WarmRetainedScroll {
             GiLiveEpoch warmEpoch = epoch(1L, field, sources[0]);
             int invalidated = live.invalidate(warmEpoch, GiLiveLayout.ResetKind.WORLD, 1L);
             require(invalidated == GiLiveLayout.STATUS_OK, "initial G6 reset failed: " + invalidated);
-            buildFullAtlas(queue, live, warmEpoch, field, sources, 1L, false,
+            buildFullAtlas(queue, live, warmEpoch, field, sources, false, false,
                     new boolean[3]);
             GiLiveGpuResources.Stats warm = live.stats();
             require(warm.allCascadesReady()
@@ -130,17 +132,31 @@ public final class G6WarmRetainedScroll {
             System.out.printf("warm G6 receiver SH=%g source-side control SH=%g%n",
                     warmEnergy, warmControlEnergy);
 
-            // The production probe is deliberately one-shot per context. Rebuild the same
-            // deterministic warm atlas in a fresh G6 context so one context captures the
-            // warm content and the other exercises the scroll/remap lifecycle.
+            // Probes are one-shot per context. Compare independent serial and grouped
+            // builds first, then use a fresh context to check scroll/remap.
+            live.close();
+            direct.close();
+            direct = new GiDirectSourceCoordinator(device, queue.nativeHandle(), false, false,
+                    MetalNativeBridge::metallum_release_object);
+            checkNearGroup(queue, fence, direct, directField, registry, dynamic);
+            sources = settleG3(queue, fence, direct, directField, registry, dynamic, 5L);
+            require(java.util.Arrays.equals(warmG3Energy, probeG3(direct)), "grouped G3 irradiance changed");
+            live = GiLiveGpuResources.create(device, queue.nativeHandle(), direct.liveOwner(),
+                    MetalNativeBridge::metallum_release_object);
+            require(live != null, "concurrent G6 context creation failed");
+            require(live.invalidate(warmEpoch, GiLiveLayout.ResetKind.WORLD, 1L)
+                            == GiLiveLayout.STATUS_OK, "concurrent G6 reset failed");
+            buildFullAtlas(queue, live, warmEpoch, field, sources, true, false, new boolean[3]);
+            GiLiveContinuationValidation.compare(warmCapture, probeReceiver(live));
+
             live.close();
             live = GiLiveGpuResources.create(device, queue.nativeHandle(), direct.liveOwner(),
                     MetalNativeBridge::metallum_release_object);
-            require(live != null, "second G6 context creation failed");
+            require(live != null, "scroll G6 context creation failed");
             require(live.invalidate(warmEpoch, GiLiveLayout.ResetKind.WORLD, 1L)
                             == GiLiveLayout.STATUS_OK,
-                    "second G6 context warm reset failed");
-            buildFullAtlas(queue, live, warmEpoch, field, sources, 1L, false,
+                    "scroll G6 context warm reset failed");
+            buildFullAtlas(queue, live, warmEpoch, field, sources, false, false,
                     new boolean[3]);
             System.out.printf("warm G6 ready=0x%x visible=0x%x G3_epoch=%s%n",
                     live.stats().readyMask(), live.stats().receiverVisibleMask(), sources[0].epoch());
@@ -223,7 +239,7 @@ public final class G6WarmRetainedScroll {
 
             // Refresh all local bricks against the new exact G3/G2 epoch so the native one-shot
             // atlas probe can verify the rebuilt post-scroll state after asynchronous remap.
-            buildFullAtlas(queue, live, movedEpoch, field, sources, 2L, true, scroll);
+            buildFullAtlas(queue, live, movedEpoch, field, sources, false, true, scroll);
             GiLiveGpuResources.Stats settled = live.stats();
             require(settled.allCascadesReady()
                             && settled.receiverVisibleMask() == GiLiveLayout.READY_MASK_ALL,
@@ -253,7 +269,7 @@ public final class G6WarmRetainedScroll {
             require(live.invalidate(blockedEpoch, GiLiveLayout.ResetKind.SOURCE, 3L)
                             == GiLiveLayout.STATUS_OK,
                     "blocked G6 reset failed");
-            buildFullAtlas(queue, live, blockedEpoch, field, sources, 3L, false,
+            buildFullAtlas(queue, live, blockedEpoch, field, sources, false, false,
                     new boolean[3]);
             GiLiveGpuResources.DebugProbeCapture blockedCapture = probeReceiver(live);
             float blockedG6Energy = sampleMax(blockedCapture, 0);
@@ -468,6 +484,61 @@ public final class G6WarmRetainedScroll {
                 "fixture G2 receiver section rejected");
     }
 
+    private static void checkNearGroup(
+            MTLCommandQueue queue, MemorySegment fence, GiDirectSourceCoordinator direct,
+            GiSemanticDirectFieldView field, AdvancedLightRegistry registry, GiDynamicSourceSnapshot dynamic
+    ) {
+        // Establish the scheduler and one 16-brick packet. Keep the remaining
+        // three uncommitted to force the exact lifetime seen under GPU load.
+        MTLCommandBuffer initial = queue.makeCommandBuffer("G3 serial preparation");
+        int initialStatus = direct.encodeFrame(initial.handle(), fence, field,
+                EnvironmentDescriptor.NONE, registry, dynamic, 1L);
+        initial.commit();
+        require(initial.waitUntilCompleted(WAIT_MS) && initialStatus == GiDirectSourceGpuResources.STATUS_OK,
+                "G3 first batch failed");
+        initial.close();
+        MTLCommandBuffer[] jobs = new MTLCommandBuffer[3];
+        int committed = 0;
+        try {
+            for (int i = 0; i < jobs.length; i++) {
+                var cb = jobs[i] = queue.makeCommandBuffer("G3 disjoint near " + i);
+                if (i == 1) {
+                    require(direct.encodeFrame(cb.handle(), fence, field, EnvironmentDescriptor.NONE,
+                            registry, dynamic, 2L) == GiDirectSourceGpuResources.STATUS_BUSY,
+                            "G3 spent a second budget within one submit");
+                }
+                int status = direct.encodeFrame(cb.handle(), fence, field, EnvironmentDescriptor.NONE,
+                        registry, dynamic, 2L + i);
+                require(status == GiDirectSourceGpuResources.STATUS_OK,
+                        "G3 continuation rejected at " + i + " status=" + status);
+                require(direct.queueTelemetry().inFlight() == (i + 1) * 16,
+                        "uncommitted G3 packets lost ownership");
+                require(direct.liveTransportSourceForSubmit(0, dynamic.epoch().sourceEpoch(),
+                        dynamic.sourceHash(), cb.handle(), fence, 2L + i) == null,
+                        "cross-buffer G3 results projected before completion");
+            }
+            for (var cb : jobs) {
+                cb.commit();
+                committed++;
+                require(cb.waitUntilCompleted(WAIT_MS), "G3 grouped receipt timeout");
+                var stats = direct.nativeStats();
+                require(stats != null && stats.batches() == 1 + committed
+                                && stats.buildInFlight() == (committed < jobs.length)
+                                && stats.ready() == (committed == jobs.length),
+                        "G3 native status did not account for all outstanding slots");
+            }
+        } finally {
+            for (int i = committed; i < jobs.length; i++) {
+                if (jobs[i] != null) {
+                    jobs[i].commit();
+                    jobs[i].waitUntilCompleted(WAIT_MS);
+                }
+            }
+            for (var cb : jobs) if (cb != null) cb.close();
+        }
+        System.out.println("G3 disjoint near writes retired in three independent command buffers");
+    }
+
     private static GiDirectSourceCoordinator.LiveSource[] settleG3(
             MTLCommandQueue queue,
             MemorySegment fence,
@@ -486,6 +557,7 @@ public final class G6WarmRetainedScroll {
                     EnvironmentDescriptor.NONE, registry, dynamic, tick);
             commandBuffer.commit();
             require(commandBuffer.waitUntilCompleted(WAIT_MS), "G3 source settle timed out at " + tick);
+            commandBuffer.close();
             if (status < 0 && status != GiDirectSourceCoordinator.STATUS_INPUT_NOT_READY) {
                 throw new AssertionError("G3 source admission failed with status " + status);
             }
@@ -527,13 +599,17 @@ public final class G6WarmRetainedScroll {
             GiLiveEpoch epoch,
             GiSemanticTransportFieldView field,
             GiDirectSourceCoordinator.LiveSource[] sources,
-            long sourceTick,
+            boolean concurrentNear,
             boolean preserving,
             boolean[] remappedCascades
     ) throws Exception {
         for (int cascade = 0; cascade < 3; cascade++) {
             for (int firstBrick = 0; firstBrick < 64; firstBrick += 16) {
                 requireWithinTimeBudget("G6 atlas build");
+                if (concurrentNear && cascade == 0 && firstBrick == 16) {
+                    GiLiveContinuationValidation.finishNear(queue, live, epoch, field, sources[0], WAIT_MS);
+                    break;
+                }
                 long mask = 0xffffL << firstBrick;
                 int count = 16;
                 boolean prepare = firstBrick == 0
@@ -548,6 +624,7 @@ public final class G6WarmRetainedScroll {
                         "G6 atlas batch rejected c=" + cascade + " first=" + firstBrick + " status=" + status);
                 cb.commit();
                 require(cb.waitUntilCompleted(WAIT_MS), "G6 atlas batch timed out");
+                cb.close();
             }
         }
     }

@@ -2629,9 +2629,13 @@ def validate_release_contract(
                 raise ReportError(
                     f"line {window.line}: release telemetry must attest GI_OFF"
                 )
+        # Schema 6 records the clamped present inputs even for SDR. The tracked
+        # profile keeps both sliders set. Output mode, encoding, headroom and
+        # zero HDR resources independently attest the actual SDR path.
+        configured_strengths = window.schema >= 6 or resolved_output == "hdr"
         for key, expected_value in (
-            ("hdr_strength", 1.0 if resolved_output == "hdr" else 0.0),
-            ("bloom_strength", 0.18 if resolved_output == "hdr" else 0.0),
+            ("hdr_strength", 1.0 if configured_strengths else 0.0),
+            ("bloom_strength", 0.18 if configured_strengths else 0.0),
             ("hdr_bloom_strength", 0.18),
         ):
             actual = metadata.get(key)
@@ -5636,6 +5640,38 @@ def self_test() -> None:
             value["window_maximum"] == 0
             for value in gi_off_summary["global_illumination"]["counters"].values()
         )
+
+        schema6_sdr_release = root / "schema6-sdr-release.raw.jsonl"
+        sdr_windows = [g0_line(i, advanced=True, detail=False) for i in range(10)]
+        for payload in sdr_windows:
+            payload["metadata"].update({
+                "settings_id": "native-sdr-fancy-v1",
+                "hdr_output_mode": "SDR",
+                "source_encoding": "LINEAR",
+                "current_edr_headroom": 1.0,
+                "bloom_strength": 0.18000000715255737,
+            })
+            payload["renderer_generation"]["resolved_output_mode"] = "sdr"
+            payload["renderer_generation"]["resource_bytes"]["hdr"] = 0
+
+        def check_current_sdr() -> None:
+            schema6_sdr_release.write_text(
+                "".join(json.dumps(payload) + "\n" for payload in sdr_windows),
+                encoding="utf-8",
+            )
+            summary, _ = _derive_release_summary(schema6_sdr_release)
+            assert summary["renderer_generation"]["resolved_output_mode"] == "sdr"
+
+        check_current_sdr()
+        for key in ("hdr_strength", "bloom_strength", "hdr_bloom_strength"):
+            original = sdr_windows[0]["metadata"][key]
+            for payload in sdr_windows:
+                payload["metadata"][key] = 0.0
+            expect_error(check_current_sdr, f"metadata.{key} must be")
+            for payload in sdr_windows:
+                payload["metadata"][key] = original
+        sdr_windows[0]["renderer_generation"]["resource_bytes"]["hdr"] = 1
+        expect_error(check_current_sdr, "SDR generation contains HDR resource bytes")
 
         transport_timing = {
             "frames": 1,

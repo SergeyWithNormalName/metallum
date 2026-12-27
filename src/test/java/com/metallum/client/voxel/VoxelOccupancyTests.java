@@ -35,6 +35,9 @@ public final class VoxelOccupancyTests {
         testCameraScrollAndToroidalAddressing();
         testAsyncPackingOracleAtAllSubdivisions();
         testAsyncPackingStateMachineAndRaces();
+        testFullRefillReplacesOldWindow();
+        testDiagonalScrollRetiresOnlyOutgoingBricks();
+        testDeferredQueueResumesOnPublication();
         testControllerRetryPreservesTelemetryDeltas();
         testClipmapControllerLifecycleAndRetry();
         testDirtyQueueCoalescingBoundsAgeAndActualDrain();
@@ -834,7 +837,7 @@ public final class VoxelOccupancyTests {
                 2, VoxelDirtyQueue.Priority.CRITICAL, 9L, 1L
         );
         require(VoxelClipmapController.compareReadyForPublication(
-                        coarseCritical, fineNormal, 10L, 5L
+                        coarseCritical, fineNormal, 10L, 5L, false
                 ) < 0,
                 "ready L2 critical update still starved behind an L0 normal update");
 
@@ -842,14 +845,17 @@ public final class VoxelOccupancyTests {
                 2, VoxelDirtyQueue.Priority.LOW, 0L, 2L
         );
         require(VoxelClipmapController.compareReadyForPublication(
-                        oldCoarse, coarseCritical, 10L, 5L
+                        oldCoarse, coarseCritical, 10L, 5L, false
                 ) < 0,
                 "starved ready coarse update did not outrank fresh fine work");
+        require(VoxelClipmapController.compareReadyForPublication(
+                        oldCoarse, coarseCritical, 10L, 5L, true
+                ) > 0, "completed edit was stranded behind the refill on its own turn");
         VoxelDirtyQueue.DirtyBrick olderSequence = readyWork(
                 1, VoxelDirtyQueue.Priority.LOW, 0L, 1L
         );
         require(VoxelClipmapController.compareReadyForPublication(
-                        olderSequence, oldCoarse, 10L, 5L
+                        olderSequence, oldCoarse, 10L, 5L, false
                 ) < 0,
                 "starved ready updates lost deterministic FIFO order");
     }
@@ -996,6 +1002,100 @@ public final class VoxelOccupancyTests {
         require(controller.snapshot() != null, "Foreign world close removed the active L5 world");
         controller.closeWorld(nextWorld);
         require(controller.snapshot() == null, "L5 world close retained stale clipmap state");
+    }
+
+    private static void testFullRefillReplacesOldWindow() {
+        var budget = VoxelClipmapLayout.forPreset(VoxelClipmapLayout.Preset.ULTRA);
+        var controller = new VoxelClipmapController(budget, () -> new VoxelBrickPacker(Runnable::run));
+        Object world = new Object();
+        controller.openWorld(world, "minecraft:overworld");
+        controller.updateCamera(world, 0, 76, 0);
+        int slots = controller.telemetry().dirtyQueue().queuedBricks();
+        require(slots == 3 * 12 * 12 * 12, "unexpected Ultra refill size");
+        long generation = controller.snapshot().clipmapGeneration();
+        // The previous window has not drained. Two full windows cannot fit together.
+        for (int x : new int[]{96, -512, 0}) {
+            controller.updateCamera(world, x, 76, 0);
+            var queue = controller.telemetry().dirtyQueue();
+            require(controller.snapshot().clipmapGeneration() == ++generation
+                            && queue.queuedBricks() == slots && queue.highWaterMark() == slots
+                            && queue.rejected() == 0,
+                    "full refill mixed generations or triggered overflow recovery");
+        }
+        var pending = controller.leaseUploadBatch(10);
+        require(pending != null && controller.retryUploadBatch(pending.batchId()),
+                "could not queue pre-teleport retry");
+        controller.updateCamera(world, -1024, 76, 0);
+        var current = controller.leaseUploadBatch(11);
+        require(current != null && current.clipmapGeneration() == generation + 1
+                        && current.patches().stream().allMatch(patch -> patch.logicalBrickX() < 0),
+                "a pre-teleport retry or ready patch escaped into the replacement window");
+        controller.closeWorld(world);
+    }
+
+    private static void testDiagonalScrollRetiresOnlyOutgoingBricks() {
+        var budget = VoxelClipmapLayout.forPreset(VoxelClipmapLayout.Preset.PERFORMANCE);
+        var controller = new VoxelClipmapController(budget, () -> new VoxelBrickPacker(Runnable::run));
+        Object world = new Object();
+        controller.openWorld(world, "minecraft:overworld");
+        controller.updateCamera(world, 0, 64, 0);
+        int size = controller.telemetry().dirtyQueue().queuedBricks();
+        long generation = controller.snapshot().clipmapGeneration();
+        // Reverse all three axes with a still-full queue, crossing zero in X and Z.
+        for (int x : new int[]{32, -16, 16, 0}) {
+            controller.updateCamera(world, x, 64 - x, -x);
+            var queue = controller.telemetry().dirtyQueue();
+            require(controller.snapshot().clipmapGeneration() == generation
+                            && queue.queuedBricks() == size && queue.rejected() == 0,
+                    "a diagonal scroll dropped coverage or reset a resident level");
+        }
+        var keys = new java.util.HashSet<VoxelShadowCacheMirror.Key>();
+        for (int i = 0; i < size; i++) {
+            var batch = controller.leaseUploadBatch(i);
+            if (batch == null) break;
+            VoxelShadowCacheMirror.validateBatchContract(batch, controller.snapshot());
+            for (var patch : batch.patches()) {
+                require(keys.add(new VoxelShadowCacheMirror.Key(patch.level(),
+                                patch.destinationBrickX(), patch.destinationBrickY(), patch.destinationBrickZ())),
+                        "duplicate toroidal slot after a direction change");
+            }
+            controller.completeUploadBatch(batch.batchId());
+        }
+        require(keys.size() == size, "missing toroidal slot after diagonal movement");
+        controller.closeWorld(world);
+    }
+
+    private static void testDeferredQueueResumesOnPublication() {
+        var budget = VoxelClipmapLayout.forPreset(VoxelClipmapLayout.Preset.PERFORMANCE);
+        var controller = new VoxelClipmapController(budget, () -> new VoxelBrickPacker(Runnable::run));
+        Object world = new Object();
+        String dimension = "minecraft:overworld";
+        controller.openWorld(world, dimension);
+        controller.updateCamera(world, 0, 64, 0);
+        long key = SectionPos.asLong(0, 4, 0);
+        var owner = controller.beginSectionTask(world, dimension, key);
+        controller.markBlockDirty(world, dimension, 0, 64, 0);
+        for (int frame = 0; frame < 80; frame++) {
+            var batch = controller.leaseUploadBatch(frame);
+            if (batch != null) controller.completeUploadBatch(batch.batchId());
+        }
+        var waiting = controller.telemetry();
+        require(waiting.dirtyQueue().queuedBricks() > 0 && waiting.deferredWithoutAcceptedGeometry() > 0,
+                "expected pending geometry to block the last bricks");
+        require(!controller.publishAccepted(VoxelSectionCandidate.empty(owner)),
+                "stale geometry must not wake blocked bricks");
+        for (int frame = 80; frame < 95; frame++) {
+            require(controller.leaseUploadBatch(frame) == null, "uploaded an unaccepted section");
+        }
+        require(controller.telemetry().deferredWithoutAcceptedGeometry()
+                        == waiting.deferredWithoutAcceptedGeometry(),
+                "unchanged blocked queue repeated the same contributor scan");
+        var task = controller.beginSectionTask(world, dimension, key);
+        require(controller.publishAccepted(VoxelSectionCandidate.empty(task)),
+                "accepted snapshot failed to wake a coalesced offer");
+        var ready = controller.leaseUploadBatch(95);
+        require(ready != null && !ready.patches().isEmpty(), "pending work never resumed");
+        controller.closeWorld(world);
     }
 
     private static void testControllerRetryPreservesTelemetryDeltas() {

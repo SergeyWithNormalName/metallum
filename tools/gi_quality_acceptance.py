@@ -18,7 +18,8 @@ from typing import Any
 import metal_benchmark_fixture as fixture
 import metal_benchmark_report as report
 
-CAP = 25_165_824
+CAP = 32 * 1024 * 1024
+PEAK_CAP = 48 * 1024 * 1024
 ROUTES = {
     'gi-quality-overworld-v1': 'gi-g0-overworld-v1',
     'gi-quality-cave-v1': 'gi-scene-stone-cave-v1',
@@ -251,7 +252,8 @@ def validate_logs(text: str, arm: str, route: str, warmup: int, frames: int, *, 
     require(start_n < admitted_n < begin_n and end_n < stable_n < final_n < complete_n,
             'G6/G7 warmup/stable/final receipt ordering differs')
     expect(admitted, {'requested': 'g6_live', 'resolved': 'g6_live', 'contract': '6', 'state': 'READY',
-                      'cap_bytes': str(CAP), 'dynamic': 'true', 'vertex_only': 'true',
+                      'cap_bytes': str(CAP), 'peak_cap_bytes': str(PEAK_CAP),
+                      'dynamic': 'true', 'vertex_only': 'true',
                       'fragment_texture3d': '0', 'stale': '0', 'rejected': '0', 'status': 'PASS'}, 'G6_ADMISSION')
     require(1 <= number(admitted, 'ready_mask') <= 7, 'admission has no ready coverage')
     number(admitted, 'field_bindings', minimum=1)
@@ -271,8 +273,10 @@ def validate_logs(text: str, arm: str, route: str, warmup: int, frames: int, *, 
         require(number(final, main, minimum=1 if main == 'field_generation' else 0)
                 == number(final, terrain), 'terminal terrain/field identity differs')
     allocated = number(final, 'combined_accounted_bytes', minimum=1)
-    require(allocated <= CAP and number(admitted, 'combined_accounted_bytes', minimum=1) <= CAP,
-            'GI memory exceeds 24 MiB')
+    require(allocated == number(admitted, 'combined_accounted_bytes', minimum=1) <= CAP,
+            'GI resident memory exceeds 32 MiB or changed after admission')
+    require(allocated + number(admitted, 'retirement_reserve_bytes', minimum=1) <= PEAK_CAP,
+            'GI native overlap exceeds 48 MiB')
     require(number(final, 'measurement_start_bytes') == allocated, 'GI allocation changed in measurement')
     require(number(final, 'queue_queued') == number(final, 'queue_completed') + number(final, 'queue_discarded'),
             'terminal scheduler algebra is not exact')
@@ -536,13 +540,13 @@ def self_test(root: Path):
         'ADVANCED_ADMISSION expected=advanced defaults_used=false requested=advanced resolved=advanced l3=true l5=true l6=true status=PASS',
         'ROUTE_READY route=gi-quality-overworld-v1',
         'SEGMENT_START index=1 total=1 mode=OFF warmup=1800 measure=3000',
-        'GI_G6_ADMISSION requested=g6_live resolved=g6_live contract=6 state=READY cap_bytes=25165824 dynamic=true vertex_only=true fragment_texture3d=0 stale=0 rejected=0 status=PASS ready_mask=7 field_bindings=1 device_generation=1 transport_dispatches=1 combined_accounted_bytes=25048352 presented_frame=100',
+        'GI_G6_ADMISSION requested=g6_live resolved=g6_live contract=6 state=READY cap_bytes=33554432 retirement_reserve_bytes=14000000 peak_cap_bytes=50331648 dynamic=true vertex_only=true fragment_texture3d=0 stale=0 rejected=0 status=PASS ready_mask=7 field_bindings=1 device_generation=1 transport_dispatches=1 combined_accounted_bytes=32000000 presented_frame=100',
         'ROUTE_CHECK event=MEASURE_START route=gi-quality-overworld-v1 status=ready',
         'MEASURE_START index=1 mode=OFF presented_frame=1800',
         'MEASURE_END index=1 mode=OFF presented_frame=4800',
         'ROUTE_CHECK event=MEASURE_END route=gi-quality-overworld-v1 status=ready',
         'GI_G7_STABLE route=gi-quality-overworld-v1 zero_delta=0 status=PASS contract=7 zero_before=10 zero_now=10 field_before=1 field_now=11 field_delta=10',
-        'GI_G6_FINAL state=READY admission_emitted=true ready_mask=7 build_in_flight=false stale=0 rejected=0 latest_bind_status=1 latest_carrier_safe=true latest_frame_compatible=true latest_ready_mask=7 latest_exact_mask_nonzero=true cap_bytes=25165824 queue_pending=0 queue_in_flight=0 queue_algebra=true accounted_delta=0 readback_bytes=0 status=PASS contract=6 device_generation=1 admission_device_generation=1 latest_terrain_device_generation=1 latest_terrain_submit=4800 field_generation=1 latest_field_generation=1 source_tick=1 latest_source_tick=1 combined_accounted_bytes=25048352 measurement_start_bytes=25048352 queue_queued=0 queue_completed=0 queue_discarded=0 ' + ' '.join(f'{k}_samples=0 {k}_p95_submits=-1 {k}_p99_submits=-1 {k}_sla=false' for k in ('block', 'static', 'scroll', 'reset')),
+        'GI_G6_FINAL state=READY admission_emitted=true ready_mask=7 build_in_flight=false stale=0 rejected=0 latest_bind_status=1 latest_carrier_safe=true latest_frame_compatible=true latest_ready_mask=7 latest_exact_mask_nonzero=true cap_bytes=33554432 queue_pending=0 queue_in_flight=0 queue_algebra=true accounted_delta=0 readback_bytes=0 status=PASS contract=6 device_generation=1 admission_device_generation=1 latest_terrain_device_generation=1 latest_terrain_submit=4800 field_generation=1 latest_field_generation=1 source_tick=1 latest_source_tick=1 combined_accounted_bytes=32000000 measurement_start_bytes=32000000 queue_queued=0 queue_completed=0 queue_discarded=0 ' + ' '.join(f'{k}_samples=0 {k}_p95_submits=-1 {k}_p99_submits=-1 {k}_sla=false' for k in ('block', 'static', 'scroll', 'reset')),
         'COMPLETE segments=1 measured_frames=3000 framebuffer=3024x1964',
     ]
     text = '\n'.join(common + line for line in records)
@@ -550,7 +554,10 @@ def self_test(root: Path):
     for before, after, label in [('ready_mask=7', 'ready_mask=0', 'zero mask'),
                                  ('latest_field_generation=1', 'latest_field_generation=2', 'stale field'),
                                  ('zero_now=10', 'zero_now=11', 'stable fallback'),
-                                 ('combined_accounted_bytes=25048352', 'combined_accounted_bytes=25165825', 'memory cap'),
+                                 ('32000000', '33554433', 'resident cap'),
+                                 ('retirement_reserve_bytes=14000000', 'retirement_reserve_bytes=18331649', 'peak cap'),
+                                 ('retirement_reserve_bytes=14000000', 'retirement_reserve_bytes=0', 'missing reserve'),
+                                 ('cap_bytes=33554432', 'cap_bytes=25165824', 'historic cap'),
                                  ('block_sla=false', 'block_sla=true', 'unknown SLA')]:
         reject(lambda b=before, a=after: validate_logs(text.replace(b, a), 'on', 'gi-quality-overworld-v1', 1800, 3000), label)
     meta = {'thermal_state': 'unknown'}

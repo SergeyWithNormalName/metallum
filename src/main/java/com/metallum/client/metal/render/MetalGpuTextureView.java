@@ -17,7 +17,7 @@ final class MetalGpuTextureView extends GpuTextureView {
 
     MetalGpuTextureView(final GpuTexture texture, final int baseMipLevel, final int mipLevels) {
         super(texture, baseMipLevel, mipLevels);
-        ((MetalGpuTexture) texture).addView();
+        ((MetalGpuTexture) texture).addView(baseMipLevel, mipLevels);
     }
 
     MemorySegment nativeHandle() {

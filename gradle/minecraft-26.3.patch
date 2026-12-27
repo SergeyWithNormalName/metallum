@@ -1127,7 +1127,7 @@ diff --git a/src/main/java/com/metallum/client/metal/render/GodRayVisibilityRend
  import org.jspecify.annotations.Nullable;
  
 diff --git a/src/main/java/com/metallum/client/metal/render/HalfDiffuseRenderer.java b/src/main/java/com/metallum/client/metal/render/HalfDiffuseRenderer.java
-index 9aa6c23e..8cb7985d 100644
+index 556f0be4..43ce6919 100644
 --- a/src/main/java/com/metallum/client/metal/render/HalfDiffuseRenderer.java
 +++ b/src/main/java/com/metallum/client/metal/render/HalfDiffuseRenderer.java
 @@ -6,13 +6,15 @@ import com.metallum.client.metal.render.mtl.MTLRenderCommandEncoder;
@@ -1152,18 +1152,16 @@ index 9aa6c23e..8cb7985d 100644
  import org.joml.Vector4f;
  
  import java.util.IdentityHashMap;
-@@ -28,7 +30,9 @@ public final class HalfDiffuseRenderer {
+@@ -29,6 +31,8 @@ public final class HalfDiffuseRenderer {
      private static final GpuFormat COLOR = GpuFormat.RGBA32_FLOAT;
      private static final IdentityHashMap<RenderPipeline, Pipelines> PIPES = new IdentityHashMap<>();
  
--    private record Pipelines(RenderPipeline capture, RenderPipeline consumer, RenderPipeline sparseMiss) {}
 +    private static final IdentityHashMap<RenderPipeline, FrontendRenderPipeline> FRONTENDS = new IdentityHashMap<>();
 +
-+    private record Pipelines(RenderPipeline capture, RenderPipeline consumer, RenderPipeline sparseConsumer) {}
+     private enum Receiver { FIELD, SPARSE, TILE_DIRECT }
  
-     // All mutable capture state belongs to the render thread.
-     private static MetalDevice owner;
-@@ -59,35 +63,47 @@ public final class HalfDiffuseRenderer {
+     private record Pipelines(RenderPipeline capture, RenderPipeline consumer,
+@@ -64,41 +68,53 @@ public final class HalfDiffuseRenderer {
          staticNearby = count;
      }
  
@@ -1177,37 +1175,48 @@ index 9aa6c23e..8cb7985d 100644
              Pipelines variants = PIPES.get(pipeline);
 -            if (variants == null) {
 -                var capture = createCapturePipeline(pipeline);
--                var consumer = createConsumerPipeline(pipeline, false);
+-                var consumer = createConsumerPipeline(pipeline, Receiver.FIELD);
 -                device.warmSodiumTerrainPipeline(capture, shaders::getShader);
 -                device.warmSodiumTerrainPipeline(consumer, shaders::getShader);
 -                RenderPipeline sparse = null;
+-                RenderPipeline tileDirect = null;
 -                if (SparseSolidMissCapture.prewarmEvaluator(device)) {
 -                    try {
--                        sparse = createConsumerPipeline(pipeline, true);
+-                        sparse = createConsumerPipeline(pipeline, Receiver.SPARSE);
 -                        device.warmSodiumTerrainPipeline(sparse, shaders::getShader);
+-                        if (SparseSolidMissCapture.TILED) {
+-                            tileDirect = createConsumerPipeline(pipeline, Receiver.TILE_DIRECT);
+-                            device.warmSodiumTerrainPipeline(tileDirect, shaders::getShader);
+-                        }
 -                    } catch (RuntimeException failure) {
 -                        SparseSolidMissCapture.failPreflight(failure);
 -                        sparse = null;
--                    }
+-                        tileDirect = null;
 +            if (variants != null) {
 +                device.warmSodiumTerrainPipeline(variants.capture(), null);
 +                device.warmSodiumTerrainPipeline(variants.consumer(), null);
-+                warmSparseConsumer(device, variants.sparseConsumer());
++                warmSparseConsumer(device, variants.sparseMiss());
++                warmSparseConsumer(device, variants.tileDirect());
 +                return;
 +            }
 +            var capture = createCapturePipeline(pipeline);
-+            var consumer = createConsumerPipeline(pipeline, false);
++            var consumer = createConsumerPipeline(pipeline, Receiver.FIELD);
 +            device.warmSodiumTerrainPipeline(capture, null);
 +            device.warmSodiumTerrainPipeline(consumer, null);
 +            RenderPipeline sparseConsumer = null;
++            RenderPipeline tileDirect = null;
 +            if (SparseSolidMissCapture.prewarmEvaluator(device)) {
-+                var sparse = createConsumerPipeline(pipeline, true);
++                var sparse = createConsumerPipeline(pipeline, Receiver.SPARSE);
 +                if (warmSparseConsumer(device, sparse)) {
 +                    sparseConsumer = sparse;
++                    if (SparseSolidMissCapture.TILED) {
++                        var direct = createConsumerPipeline(pipeline, Receiver.TILE_DIRECT);
++                        if (warmSparseConsumer(device, direct)) tileDirect = direct;
+                     }
                  }
--                PIPES.put(pipeline, new Pipelines(capture, consumer, sparse));
+-                PIPES.put(pipeline, new Pipelines(capture, consumer, sparse, tileDirect));
              }
-+            PIPES.put(pipeline, new Pipelines(capture, consumer, sparseConsumer));
++            PIPES.put(pipeline, new Pipelines(capture, consumer, sparseConsumer, tileDirect));
          } catch (RuntimeException failure) {
              fail(failure);
          }
@@ -1227,18 +1236,7 @@ index 9aa6c23e..8cb7985d 100644
      public static void beginFrame() {
          if (!ENABLED) {
              return;
-@@ -184,7 +200,9 @@ public final class HalfDiffuseRenderer {
-         }
-         Pipelines variants = PIPES.get(ordinary);
-         if (variants != null) {
--            if (!capturing && SparseSolidMissCapture.active() && variants.sparseMiss() != null) return variants.sparseMiss();
-+            if (!capturing && SparseSolidMissCapture.active() && variants.sparseConsumer() != null) {
-+                return variants.sparseConsumer();
-+            }
-             return capturing ? variants.capture() : variants.consumer();
-         }
-         if (capturing) {
-@@ -193,6 +211,27 @@ public final class HalfDiffuseRenderer {
+@@ -214,6 +230,27 @@ public final class HalfDiffuseRenderer {
          return ordinary;
      }
  
@@ -1266,7 +1264,7 @@ index 9aa6c23e..8cb7985d 100644
      static boolean isCapture(RenderPipeline pipeline) {
          return pipeline != null && pipeline.getShaderDefines().flags().contains(CAPTURE);
      }
-@@ -202,9 +241,11 @@ public final class HalfDiffuseRenderer {
+@@ -227,7 +264,7 @@ public final class HalfDiffuseRenderer {
      }
  
      static boolean isSolid(RenderPipeline pipeline) {
@@ -1274,42 +1272,26 @@ index 9aa6c23e..8cb7985d 100644
 +        return NativeTerrainRaster.pass(pipeline) == 0;
      }
  
-+    static boolean sparseMissFieldReady() { return isFieldReady(); }
-+
-     private static boolean isFieldReady() {
-         return ready && !capturing && !PlanarReflectionRenderer.isRendering()
-                 && WaterReducedReflectionRenderer.activeTarget() == null
-@@ -212,8 +253,6 @@ public final class HalfDiffuseRenderer {
-                 && captureSubmit == owner.currentSubmitIndex();
-     }
- 
--    static boolean sparseMissFieldReady() { return isFieldReady(); }
--
-     static void captureBound(RenderPipeline pipeline) {
-         if (capturing && isCapture(pipeline)) {
-             drawn = true;
-@@ -230,6 +269,7 @@ public final class HalfDiffuseRenderer {
+     private static boolean canConsume(long submit) {
+@@ -265,6 +302,7 @@ public final class HalfDiffuseRenderer {
  
      static void clearPipelines() {
          PIPES.clear();
 +        FRONTENDS.clear();
          ready = false;
+         tileDirectSubmit = Long.MIN_VALUE;
          disabled = false;
-     }
-@@ -247,6 +287,7 @@ public final class HalfDiffuseRenderer {
-         ready = false;
+@@ -284,6 +322,7 @@ public final class HalfDiffuseRenderer {
+         tileDirectSubmit = Long.MIN_VALUE;
          disabled = false;
          PIPES.clear();
 +        FRONTENDS.clear();
          dynamicListSubmit = Long.MIN_VALUE;
          densitySubmit = Long.MIN_VALUE;
      }
-@@ -259,30 +300,33 @@ public final class HalfDiffuseRenderer {
-                 .build();
-     }
+@@ -298,8 +337,8 @@ public final class HalfDiffuseRenderer {
  
--    private static RenderPipeline createConsumerPipeline(RenderPipeline original, boolean sparseMiss) {
-+    private static RenderPipeline createConsumerPipeline(RenderPipeline original, boolean sparse) {
+     private static RenderPipeline createConsumerPipeline(RenderPipeline original, Receiver receiver) {
          var builder = copyPipeline(original);
 -        if (original.getColorTargetState() != null) {
 -            builder.withColorTargetState(original.getColorTargetState());
@@ -1318,14 +1300,7 @@ index 9aa6c23e..8cb7985d 100644
          }
          if (original.getDepthStencilState() != null) {
              builder.withDepthStencilState(original.getDepthStencilState());
-         }
--        if (sparseMiss) builder.withShaderDefine(SparseSolidMissCapture.DEFINE);
-+        if (sparse) {
-+            builder.withShaderDefine(SparseSolidMissCapture.DEFINE);
-+        }
-         return builder.withShaderDefine(CONSUMER).build();
-     }
- 
+@@ -312,15 +351,16 @@ public final class HalfDiffuseRenderer {
      static RenderPipeline.Builder copyPipeline(RenderPipeline original) {
          var b = RenderPipeline.builder()
                  .withLocation(original.getLocation())
@@ -3399,7 +3374,7 @@ diff --git a/src/main/java/com/metallum/client/metal/render/MetalGpuTexture.java
                  || !trackedHazards || format != GpuFormat.RGBA16_FLOAT
                  || (usage & GpuTexture.USAGE_RENDER_ATTACHMENT) == 0 || depthOrLayers != 1 || mipLevels != 1)) {
 @@ -118,6 +131,27 @@
-         this.nativeHandle = createdTexture;
+         this.nativeHandle = requireAllocation(createdTexture, label, width, height);
      }
  
 +    @Override
@@ -3464,11 +3439,11 @@ diff --git a/src/main/java/com/metallum/client/metal/render/MetalGpuTextureView.
  
      MetalGpuTextureView(final GpuTexture texture, final int baseMipLevel, final int mipLevels) {
 -        super(texture, baseMipLevel, mipLevels);
--        ((MetalGpuTexture) texture).addView();
+-        ((MetalGpuTexture) texture).addView(baseMipLevel, mipLevels);
 +        this.texture = (MetalGpuTexture) texture;
 +        this.baseMipLevel = baseMipLevel;
 +        this.mipLevels = mipLevels;
-+        this.texture.addView();
++        this.texture.addView(baseMipLevel, mipLevels);
      }
 +
 +    @Override
@@ -3750,18 +3725,8 @@ index 5ea46c26..a2641b22 100644
      }
  
      @Override
-@@ -284,12 +318,14 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
-         bindDrawState(enc);
-         rejectAlternateCompactPositionCarrierDraw("multiDrawIndexed(IntBuffer)");
- 
-+        int start = drawParameters.position();
-         for (int i = 0; i < drawCount; i++) {
--            int firstIndex = drawParameters.get(i * 3);
--            int indexCount = drawParameters.get(i * 3 + 1);
--            int baseVertex = drawParameters.get(i * 3 + 2);
-+            int firstIndex = drawParameters.get(start + i * 3);
-+            int indexCount = drawParameters.get(start + i * 3 + 1);
-+            int baseVertex = drawParameters.get(start + i * 3 + 2);
+@@ -293,6 +327,7 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
+             int baseVertex = drawParameters.get(start + i * 3 + 2);
              if (indexCount > 0) {
                  drawIndexedNative(enc, nativeIndexBuffer, firstIndex, indexCount, baseVertex, instanceCount, indexType, firstInstance);
 +                if (this.g5TerrainPipeline) this.device.reportVanillaGiTerrainDraw(enc);
@@ -3829,34 +3794,6 @@ index 5ea46c26..a2641b22 100644
      @Override
      public void draw(final int vertexCount, final int instanceCount, final int firstVertex, final int firstInstance) {
          if (vertexCount <= 0 || instanceCount <= 0) {
-@@ -513,18 +512,21 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
- 
-     @Override
-     public void multiDraw(@NonNull IntBuffer drawParameters, int instanceCount, int firstInstance, int drawCount) {
--        if (suppressUnsupportedMaterialDraw()) {
--            return;
-+        int start = drawParameters.position();
-+        for (int i = 0; i < drawCount; i++) {
-+            int firstVertex = drawParameters.get(start + i * 2);
-+            int vertexCount = drawParameters.get(start + i * 2 + 1);
-+            draw(vertexCount, instanceCount, firstVertex, firstInstance);
-         }
--        throw new UnsupportedOperationException();
-     }
- 
-     @Override
-     public void multiDraw(@NonNull IntBuffer firstVertices, @NonNull IntBuffer vertexCounts, int drawCount) {
--        if (suppressUnsupportedMaterialDraw()) {
--            return;
-+        int firstVertexStart = firstVertices.position();
-+        int vertexCountStart = vertexCounts.position();
-+        for (int i = 0; i < drawCount; i++) {
-+            draw(vertexCounts.get(vertexCountStart + i), 1, firstVertices.get(firstVertexStart + i), 0);
-         }
--        throw new UnsupportedOperationException();
-     }
- 
-     @Override
 @@ -578,7 +580,7 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
  
      private boolean suppressUnsupportedMaterialDraw() {
@@ -5152,14 +5089,14 @@ index cc7f8589..2ec6c3e5 100644
 +    private MetalRenderPass scenePass;
      private long submit;
      private boolean drawn;
- 
+     private boolean joinedCutout;
 @@ -80,7 +82,7 @@ public final class SparseSolidMissCapture {
      }
  
      public static boolean begin(RenderTarget target) {
 -        if (!ENABLED || unavailable || active || erasePipeline == null || SignedMetalLabNative.requested()
 +        if (!ENABLED || unavailable || active || erasePipelines.isEmpty() || SignedMetalLabNative.requested()
-                 || evaluator.address() == 0 || !HalfDiffuseRenderer.sparseMissFieldReady() || target == null
+                 || evaluator.address() == 0 || !HalfDiffuseRenderer.canDeferLighting() || target == null
                  || DiagnosticAblationMode.getSystemCurrent() != DiagnosticAblationMode.FULL_ADVANCED
                  || Boolean.getBoolean("metallum.shadow.debug.visualize")) return false;
 @@ -89,6 +91,8 @@ public final class SparseSolidMissCapture {
@@ -5168,9 +5105,9 @@ index cc7f8589..2ec6c3e5 100644
                  || color.getFormat() != GpuFormat.RGBA16_FLOAT || device != evaluatorOwner) return false;
 +        MetalRenderPass scenePass = device.createCommandEncoder().sparseSolidScenePass(color, depth);
 +        if (scenePass == null) return false;
+         if (TILED && (device.terrainAuthoredLabPbr() || !device.acceptsTileLightingTargets(color, depth))) return false;
          int clusterCount = device.sparseMissClusterCount();
          if (clusterCount <= 0) return false;
-         long submit = device.currentSubmitIndex();
 @@ -101,6 +105,7 @@ public final class SparseSolidMissCapture {
              if (!device.fillSparseMissInputs(current.pairs, submit)) return false;
              current.scene = color;
@@ -5178,7 +5115,7 @@ index cc7f8589..2ec6c3e5 100644
 +            current.scenePass = scenePass;
              current.submit = submit;
              current.drawn = false;
-             active = true;
+             current.joinedCutout = false;
 @@ -123,7 +128,7 @@ public final class SparseSolidMissCapture {
          var renderer = current;
          try {
@@ -5187,7 +5124,7 @@ index cc7f8589..2ec6c3e5 100644
 +            renderer.device.createCommandEncoder().encodeSparseSolidMiss(renderer.scenePass, renderer);
              if (!logged) {
                  logged = true;
-                 Metallum.LOGGER.info("SPARSE_SOLID_LIVE_COMPOSITE submit={} width={} height={} clusters={}",
+                 if (TILED) {
 @@ -132,6 +137,7 @@ public final class SparseSolidMissCapture {
          } finally {
              renderer.scene = null;
@@ -8028,21 +7965,21 @@ index 22771aa..2479f1b 100644
  
      private static final Map<String, String> EXPECTED_SOURCE_GOLDENS = Map.of(
 -            "sodium-solid-vsh", "f7d9059f853e52360d4ba34b54e0032261f6158936fb3e328728e51a0856f063",
--            "sodium-solid-fsh", "6f937b8fa780806ba9a39dbd997e09bdb48174b7a22887c58191345cb7754097",
+-            "sodium-solid-fsh", "342cdae21c588762c85541d741389af34033a115c31b5deeb74aec6ec4b7efa5",
 -            "sodium-cutout-vsh", "6d269773f58c447a039872e8e6d87f9778a293ef0644978870d418c5005fed16",
--            "sodium-cutout-fsh", "64715d3fa9ca8dd741423e107e2b77e7d992981861c9be27d68aee50cabf86ec",
+-            "sodium-cutout-fsh", "536a5e8b4dc5cb0182de921f957ad8a77f58b119580103d57d9c558cb61e560d",
 -            "minecraft-entity-vsh", "67a4503bb1ca91f3b366dbe2315d1f3f6b815753fd65fac0217450d9b96c005a",
--            "minecraft-entity-fsh", "ff8750d12b3e2fd2a8cd59462b0b4494527b65ffefb4d4523f2d82e9ce96c8d1",
+-            "minecraft-entity-fsh", "4dbd54adbb240758dd8cb9d9bceb6a5e768dcd2a2c46367d39ec26387bbb48a6",
 -            "minecraft-end-portal-vsh", "2f029354d062b9ec1049397802ee7230ae2123a7706f50c25c8757abfea18428",
--            "minecraft-end-portal-fsh", "c2daa249bcde53a7258e24f2953d8588becc21f927707dfa21cdde9150ddedea"
+-            "minecraft-end-portal-fsh", "7c1b74b5cb926bda6ca9fab797abbc95bb911e57bc02f987a80a3329c2c447ff"
 +            "sodium-solid-vsh", "83af047d13362557e8e945c9570a8b772b01052bad4269534e1d0c6b59c4a361",
-+            "sodium-solid-fsh", "af2abdc49e87d67fba5e19e793f3003c34f756a4e3dbbf436f80f53236db6b1b",
++            "sodium-solid-fsh", "28f473c605d14141d8c134a9e82c86c232add5197c11106479f1716114296ec8",
 +            "sodium-cutout-vsh", "3bea28882f530466f03f380d5584e0245e9643b3a16ecb79a2b569e535a00e59",
-+            "sodium-cutout-fsh", "95b5fd9682fbb57e0d215c693c661478e8cba29df2e48ff8d772b1dca9ecd409",
++            "sodium-cutout-fsh", "28cc20c0fbe15dd54b23eff08a26435cb2becd062cea8405761f7f8541203295",
 +            "minecraft-entity-vsh", "2e86ee988677820fd911126fd714656047e2b495699135dbad043e5b3da6a21e",
-+            "minecraft-entity-fsh", "67562b5b2307768930686da90f89d178727d320f0726a2c6da05f517c045c558",
++            "minecraft-entity-fsh", "5c7b22029a7059624485676677afd844096d130e5cab89bcfdfed476b61f90ea",
 +            "minecraft-end-portal-vsh", "c8690771c9339c3eff43a9dd669f00cd981fb12b99fe3d6febb0563869cf3e44",
-+            "minecraft-end-portal-fsh", "0396db4db8afb524d818e27fe16bbf9f39e23020c16a2e894b1f4fd46a4cbf5c"
++            "minecraft-end-portal-fsh", "4e3c87014908533576e9e207d8345c87880f89c484ab4097afc5b5983c3755d9"
      );
  
      public static void main(final String[] args) throws IOException {
@@ -8612,10 +8549,11 @@ diff --git a/src/test/java/com/metallum/client/metal/render/MetalRuntimeTests.ja
 index baec8108..34ca6166 100644
 --- a/src/test/java/com/metallum/client/metal/render/MetalRuntimeTests.java
 +++ b/src/test/java/com/metallum/client/metal/render/MetalRuntimeTests.java
-@@ -30,16 +30,16 @@ import com.metallum.client.metal.render.mtl.MTLHazardTrackingMode;
+@@ -30,17 +30,17 @@ import com.metallum.client.metal.render.mtl.MTLHazardTrackingMode;
  import com.metallum.client.metal.render.mtl.MTLResourceOptions;
  import com.metallum.client.metal.render.mtl.MTLStorageMode;
  import com.metallum.client.metal.render.mtl.MTLPixelFormat;
+-import com.mojang.blaze3d.GpuOutOfMemoryException;
 -import com.mojang.blaze3d.buffers.GpuBuffer;
 -import com.mojang.blaze3d.buffers.GpuBufferSlice;
 -import com.mojang.blaze3d.pipeline.BlendFunction;
@@ -8626,6 +8564,7 @@ index baec8108..34ca6166 100644
 -import com.mojang.blaze3d.textures.GpuTextureView;
 -import com.mojang.blaze3d.vulkan.VulkanBindGroupLayout;
 -import com.mojang.blaze3d.vulkan.VulkanBindGroupLayout.VulkanBindGroupEntryType;
++import com.mojang.renderpearl.api.device.GpuOutOfMemoryException;
 +import com.mojang.renderpearl.api.buffers.GpuBuffer;
 +import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 +import com.mojang.renderpearl.api.pipeline.BlendFunction;
@@ -9371,19 +9310,6 @@ index de17f20a..54313f4e 100644
          'rejectAlternateCompactPositionCarrierDraw("draw")',
          'rejectAlternateCompactPositionCarrierDraw("drawIndirect")',
      )
-@@ -980,6 +981,12 @@ def verify_java_sources(root: Path) -> None:
-     require(render_pass.count("rejectAlternateCompactPositionCarrierDraw(")
-             == len(alternate_routes) + 1,
-             "G5 alternate draw-route guard count changed unexpectedly")
-+    for multi_draw in (
-+        "void multiDraw(@NonNull IntBuffer drawParameters",
-+        "void multiDraw(@NonNull IntBuffer firstVertices",
-+    ):
-+        require("draw(" in extract_braced_declaration(render_pass, multi_draw),
-+                "non-indexed batch draws must delegate to the guarded draw route")
-     compiled_pipeline = text(
-         root,
-         "src/main/java/com/metallum/client/metal/render/MetalCompiledRenderPipeline.java",
 @@ -1063,9 +1070,9 @@ def verify_java_sources(root: Path) -> None:
                  f"reflection topology gate is not restart-stable in {relative}")
      gradle_properties = text(root, "gradle.properties")

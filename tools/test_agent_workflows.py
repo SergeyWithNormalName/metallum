@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,11 +15,13 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tools/visual_qa")]
 import agent
+import agent_scratch
 import compare
 import check_staged_fixture as staged
 import room
 import profile_jar
 import native_contract as native
+import install_macluma
 
 
 class AgentWorkflowTests(unittest.TestCase):
@@ -26,6 +29,20 @@ class AgentWorkflowTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
+
+    def test_macos_compiler_temp_alias(self):
+        job = self.base / "Проект с пробелами"
+        job.mkdir()
+        with patch.object(sys, "platform", "darwin"):
+            with agent_scratch.compiler_temp_path(job) as tmp:
+                self.assertTrue(str(tmp).isascii())
+                self.assertTrue(tmp.samefile(job))
+                (tmp / "output").write_text("evidence")
+            self.assertFalse(tmp.is_symlink())
+            self.assertEqual("evidence", (job / "output").read_text())
+            ascii_job = Path("/tmp/normal-project")
+            with agent_scratch.compiler_temp_path(ascii_job) as tmp:
+                self.assertEqual(ascii_job, tmp)
 
     def test_plans(self):
         gradle = (ROOT / "build.gradle").read_text()
@@ -219,6 +236,90 @@ touch "build/libs/macluma-mc$(cat src/version)-test.jar"
         write(candidate, "other", "=26.2")
         with self.assertRaisesRegex(ValueError, "26.4"):
             profile_jar.verify(candidate, mods)
+        for depends in (None, [], "=26.4"):
+            with self.subTest(depends=depends):
+                with zipfile.ZipFile(candidate, "w") as jar:
+                    jar.writestr("fabric.mod.json", json.dumps({"id": "metallum", "depends": depends}))
+                with self.assertRaisesRegex(ValueError, "26.4"):
+                    profile_jar.verify(candidate, mods)
+
+    @staticmethod
+    def write_mod(path, data, target="26.4", mod_id="metallum", runtime=True):
+        with zipfile.ZipFile(path, "w") as jar:
+            jar.writestr("fabric.mod.json", json.dumps(
+                {"id": mod_id, "version": "1.0.0", "depends": {"minecraft": "=" + target}}))
+            jar.writestr("payload", data)
+            if runtime:
+                jar.writestr("com/metallum/client/metal/render/MetalBackend.class", bytes.fromhex("cafebabe"))
+                jar.writestr("natives/macos/libmetallum.dylib", bytes.fromhex("cffaedfe0c0000010000000006000000"))
+                jar.writestr("natives/macos/metallum.metallib", b"MTLB")
+
+    def test_install_rejects_metadata_only_jar_before_touching_profile(self):
+        mods = self.base / "mods"
+        mods.mkdir()
+        candidate = self.base / "macluma-mc26.4-1.0.0.jar"
+        self.write_mod(candidate, "metadata only", runtime=False)
+        destination = mods / candidate.name
+        self.write_mod(destination, "old")
+        original = destination.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Incomplete MacLuma renderer"):
+            install_macluma.install(candidate, "26.4", self.base)
+        self.assertEqual(original, destination.read_bytes())
+        self.assertFalse((self.base / ".metallum-backups").exists())
+
+    def test_install_updates_only_the_selected_fabric_mod(self):
+        for target, folder in (("26.2", ".minecraft"), ("26.4", "minecraft")):
+            profile = self.base / "Library/Application Support/ElyPrismLauncher/instances" / (target + " Metal") / folder
+            mods = profile / "mods"
+            mods.mkdir(parents=True)
+            candidate = self.base / f"macluma-mc{target}-1.0.0.jar"
+            self.write_mod(candidate, "new", target)
+            destination = mods / candidate.name
+            renamed = mods / "Old MacLuma.jar"
+            other = mods / f"macluma-mc{target}-unrelated.jar"
+            self.write_mod(destination, "old", target)
+            self.write_mod(renamed, "legacy", target)
+            self.write_mod(other, "keep", target, "another_mod")
+            originals = {p.name: p.read_bytes() for p in (destination, renamed)}
+            untouched = other.read_bytes()
+            for _ in range(2):
+                subprocess.run(["bash", ROOT / f"scripts/install-{target}.sh", candidate], check=True,
+                               env=dict(os.environ, HOME=str(self.base)), cwd=self.base, capture_output=True)
+                self.assertEqual(candidate.read_bytes(), destination.read_bytes())
+                self.assertEqual(untouched, other.read_bytes())
+                self.assertFalse(renamed.exists())
+                backups = list((profile / ".metallum-backups").iterdir())
+                self.assertEqual(1, len(backups))
+                self.assertEqual(originals, {p.name: p.read_bytes() for p in backups[0].iterdir()})
+
+    def test_install_rejects_wrong_identity_and_preserves_collisions(self):
+        mods = self.base / "mods"
+        mods.mkdir()
+        candidate = self.base / "macluma-mc26.4-1.0.0.jar"
+        destination = mods / candidate.name
+        self.write_mod(destination, "unchanged", mod_id="another_mod")
+        original = destination.read_bytes()
+        for target, mod_id in (("26.4", "other"), ("26.2", "metallum"), ("26.4", "metallum")):
+            self.write_mod(candidate, "candidate", target, mod_id)
+            with self.assertRaises(ValueError):
+                install_macluma.install(candidate, "26.4", self.base)
+            self.assertEqual(original, destination.read_bytes())
+        self.assertFalse((self.base / ".metallum-backups").exists())
+
+    def test_install_rolls_back_failed_final_check(self):
+        mods = self.base / "mods"
+        mods.mkdir()
+        candidate = self.base / "macluma-mc26.4-1.0.0.jar"
+        self.write_mod(candidate, "new")
+        self.write_mod(mods / "renamed.jar", "legacy")
+        for had_destination in (False, True):
+            if had_destination:
+                self.write_mod(mods / candidate.name, "old")
+            original = {p: p.read_bytes() for p in mods.iterdir()}
+            with patch.object(install_macluma, "installed_jars", side_effect=[list(original), []]), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, "verification"):
+                install_macluma.install(candidate, "26.4", self.base)
+            self.assertEqual(original, {p: p.read_bytes() for p in mods.iterdir()})
 
     def test_saved_room_arguments(self):
         for args in (["--wall", "1", "2", "3"], ["--wall", "1", "2", "3", "--torch", "3", "4", "5",

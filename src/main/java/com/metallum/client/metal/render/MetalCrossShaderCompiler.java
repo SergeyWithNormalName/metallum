@@ -91,6 +91,10 @@ final class MetalCrossShaderCompiler {
             HdrPipelinePolicy.Role role = classifyPipeline(pipeline);
             var nativeTerrain = compileNativeTerrain(device, pipeline, shaderSource, role);
             if (nativeTerrain != null) return nativeTerrain;
+            if (SparseSolidMissCapture.TILED && SparseSolidMissCapture.requested(pipeline)) {
+                // The ordinary GLSL gather has a fourth target and a different payload.
+                throw new IllegalStateException("Tile lighting requires the native terrain shader");
+            }
             EnumMap<HdrShaderFlavor, MetalCompiledRenderPipeline.ShaderVariantSource> variants =
                     new EnumMap<>(HdrShaderFlavor.class);
 

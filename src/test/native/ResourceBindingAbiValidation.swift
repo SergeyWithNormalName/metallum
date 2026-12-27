@@ -27,6 +27,12 @@ private typealias NativeCreateBuffer = @convention(c) (
 private typealias CreateTextureView = @convention(c) (
     UnsafeMutableRawPointer?, UInt64, UInt64
 ) -> UnsafeMutableRawPointer?
+private typealias CreateTexture2D = @convention(c) (
+    UnsafeMutableRawPointer?, UInt, UInt64, UInt64, UInt64, UInt64, UInt64, UInt, UInt, Int32, UnsafePointer<CChar>?
+) -> UnsafeMutableRawPointer?
+private typealias CreateBufferTextureView = @convention(c) (
+    UnsafeMutableRawPointer?, UInt, UInt64, UInt64, UInt64, UInt64
+) -> UnsafeMutableRawPointer?
 private typealias CreateSampler = @convention(c) (
     UnsafeRawPointer?, UInt, UInt, UInt, UInt, UInt, UInt, Int32, Double, Double
 ) -> UnsafeMutableRawPointer?
@@ -35,6 +41,14 @@ private typealias NativeReleaseObject = @convention(c) (
     UnsafeMutableRawPointer?
 ) -> Void
 
+private typealias BeginArchive = @convention(c) (
+    UnsafeMutableRawPointer, UnsafePointer<CChar>, UnsafePointer<CChar>
+) -> Void
+private typealias EndArchive = @convention(c) (UnsafeMutableRawPointer) -> Void
+private typealias MakePipeline = @convention(c) (
+    UnsafeMutableRawPointer, UnsafeMutableRawPointer
+) -> UnsafeMutableRawPointer?
+
 private typealias NativeBufferHandleIsLive = @convention(c) (
     UnsafeMutableRawPointer?
 ) -> Int32
@@ -42,6 +56,14 @@ private typealias NativeBufferHandleIsLive = @convention(c) (
 private typealias NativeIndexedFan = @convention(c) (
     UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?,
     Int, Int, Int, Int, Int, Int, Int
+) -> Void
+
+private typealias NativeIndirect = @convention(c) (
+    UnsafeMutableRawPointer?, UInt, UnsafeMutableRawPointer?, UInt64, Int, UInt64
+) -> Void
+
+private typealias NativeIndexedIndirect = @convention(c) (
+    UnsafeMutableRawPointer?, UInt, UInt, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UInt64, Int, UInt64
 ) -> Void
 
 private let headerBytes = 32
@@ -126,12 +148,88 @@ private func apply(
     }
 }
 
+// Reproduce a resource reload that requests new PSOs under an existing key.
+// Validation uses the shipped bridge and real disk archives on the current GPU.
+private func validateArchiveReload(_ device: MTLDevice, _ library: UnsafeMutableRawPointer,
+                                   _ release: NativeReleaseObject) throws {
+    guard let beginSymbol = dlsym(library, "metallum_preflight_binary_archive_begin_v1"),
+          let endSymbol = dlsym(library, "metallum_preflight_binary_archive_end_v1"),
+          let createSymbol = dlsym(library, "metallum_MTLDevice_makeRenderPipelineState") else {
+        throw ValidationFailure.message("Missing native pipeline archive functions")
+    }
+    let begin = unsafeBitCast(beginSymbol, to: BeginArchive.self)
+    let end = unsafeBitCast(endSymbol, to: EndArchive.self)
+    let create = unsafeBitCast(createSymbol, to: MakePipeline.self)
+    let manager = FileManager.default
+    let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: directory) }
+    let shaders = try device.makeLibrary(source: """
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 positionOnly() { return float4(0, 0, 0, 1); }
+        fragment float4 red() { return float4(1, 0, 0, 1); }
+        fragment float4 green() { return float4(0, 1, 0, 1); }
+        fragment float4 blue() { return float4(0, 0, 1, 1); }
+        fragment float4 white() { return float4(1); }
+        """, options: nil)
+    let pointer = Unmanaged.passUnretained(device as AnyObject).toOpaque()
+    func compile(_ names: [String], expectedReaders: Int? = nil) throws {
+        begin(pointer, directory.path, String(repeating: "a", count: 64))
+        defer { end(pointer) }
+        for name in names {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = shaders.makeFunction(name: "positionOnly")
+            descriptor.fragmentFunction = shaders.makeFunction(name: name)
+            descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
+            guard let pso = create(pointer, Unmanaged.passUnretained(descriptor).toOpaque()) else {
+                throw ValidationFailure.message("Archive reload failed to create \(name) pipeline")
+            }
+            release(pso)
+            if let expectedReaders {
+                try require(descriptor.binaryArchives?.count == expectedReaders, "Miss on warm pipeline \(name)")
+            }
+        }
+    }
+    func files() throws -> [URL: Data] {
+        var contents: [URL: Data] = [:]
+        for url in try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            try require(url.pathExtension == "metallib", "Unpublished temporary archive left on disk")
+            contents[url] = try Data(contentsOf: url)
+        }
+        return contents
+    }
+    try compile(["red"])
+    let initial = try files()
+    try require(initial.count == 1, "Cold preflight must publish one archive")
+    try compile(["red", "green"])
+    let second = try files()
+    try require(second.count == 2, "Preflight appended to a loaded archive instead of publishing new functions")
+    try compile(["green", "blue"])
+    let third = try files()
+    try require(third.count == 3, "Missing additional PSOs after the next reload")
+    try compile(["red", "green", "blue"], expectedReaders: 3)
+    let warm = try files()
+    try require(warm == third, "A warm preflight changed its archives")
+    try compile(["white"])
+    try compile(["red", "white"], expectedReaders: 3)
+    let rotated = try files()
+    try require(rotated.count == 3 && rotated != warm, "Failed to rotate the bounded preflight cache")
+    for (url, bytes) in initial {
+        try require(second[url] == bytes && warm[url] == bytes && rotated[url] == bytes,
+                    "A reload replaced the cold-start archive")
+    }
+    print("PASS: preflight archive reuse, read-only hits and bounded supplemental writes")
+}
+
 @main
 private enum ResourceBindingAbiValidationMain {
     static func main() {
         do {
             let arguments = CommandLine.arguments
-            try require(arguments.count == 2, "Usage: ResourceBindingAbiValidation <libmetallum.dylib>")
+            let archiveOnly = arguments.count == 3 && arguments[2] == "--preflight-archive"
+            try require(arguments.count == 2 || archiveOnly,
+                        "Usage: ResourceBindingAbiValidation <libmetallum.dylib> [--preflight-archive]")
             guard let library = dlopen(arguments[1], RTLD_NOW | RTLD_LOCAL) else {
                 let detail = dlerror().map { String(cString: $0) } ?? "unknown dlopen error"
                 throw ValidationFailure.message("Could not load native library: \(detail)")
@@ -160,12 +258,21 @@ private enum ResourceBindingAbiValidationMain {
                 to: NativeBufferHandleIsLive.self
             )
 
-            guard let device = MTLCreateSystemDefaultDevice(),
-                  let queue = device.makeCommandQueue(),
+            guard let device = MTLCreateSystemDefaultDevice() else {
+                throw ValidationFailure.message("Could not create Metal device")
+            }
+            if archiveOnly {
+                try validateArchiveReload(device, library, nativeReleaseObject)
+                return
+            }
+            guard let queue = device.makeCommandQueue(),
                   let commandBuffer = queue.makeCommandBuffer() else {
                 throw ValidationFailure.message("Could not create Metal validation resources")
             }
             let devicePointer = Unmanaged.passUnretained(device as AnyObject).toOpaque()
+            try require(nativeCreateBuffer(devicePointer, -1, 0) == nil
+                            && nativeCreateBuffer(devicePointer, Int.max, 0) == nil,
+                        "Invalid buffer size reached Metal")
             guard let lifecycleProbe = nativeCreateBuffer(
                 devicePointer,
                 64,
@@ -213,10 +320,39 @@ private enum ResourceBindingAbiValidationMain {
                 throw ValidationFailure.message("Could not create Metal validation texture")
             }
             guard let viewSymbol = dlsym(library, "metallum_create_texture_view"),
+                  let textureSymbol = dlsym(library, "metallum_create_texture_2d"),
+                  let bufferViewSymbol = dlsym(library, "metallum_create_buffer_texture_view"),
                   let samplerSymbol = dlsym(library, "metallum_create_sampler") else {
                 throw ValidationFailure.message("Missing binding constructors")
             }
             let createView = unsafeBitCast(viewSymbol, to: CreateTextureView.self)
+            let create2D = unsafeBitCast(textureSymbol, to: CreateTexture2D.self)
+            let createBufferView = unsafeBitCast(bufferViewSymbol, to: CreateBufferTextureView.self)
+            let format = MTLPixelFormat.rgba8Unorm.rawValue
+            func makeTexture(_ width: UInt64, _ height: UInt64, _ layers: UInt64,
+                             _ mips: UInt64, _ cube: UInt64 = 0) -> UnsafeMutableRawPointer? {
+                create2D(devicePointer, format, width, height, layers, mips, cube,
+                         MTLTextureUsage.shaderRead.rawValue, MTLStorageMode.private.rawValue, 1, nil)
+            }
+            try require(makeTexture(.max, 4, 1, 1) == nil && makeTexture(4, 0, 1, 1) == nil
+                            && makeTexture(4, 4, .max, 1) == nil && makeTexture(4, 4, 1, .max) == nil
+                            && makeTexture(4, 4, 1, 4) == nil && makeTexture(4, 4, 5, 1, 1) == nil,
+                        "Invalid texture descriptor reached Metal")
+            guard let mipTexture = makeTexture(5, 4, 1, 3),
+                  let lastMip = createView(mipTexture, 2, 1) else {
+                throw ValidationFailure.message("Last valid mip of an odd-sized texture was rejected")
+            }
+            try require(createView(mipTexture, 0, .max) == nil && createView(mipTexture, .max, 1) == nil
+                            && createView(mipTexture, 2, UInt64(Int.max)) == nil && createView(mipTexture, 2, 2) == nil,
+                        "Invalid texture mip range reached Metal")
+            nativeReleaseObject(lastMip)
+            nativeReleaseObject(mipTexture)
+            try require(createBufferView(bufferHandle, format, .max, 1, 1, 4) == nil
+                            && createBufferView(bufferHandle, format, 0, .max, 1, 4) == nil
+                            && createBufferView(bufferHandle, format, 0, 1, 1, .max) == nil
+                            && createBufferView(bufferHandle, format, 60, 2, 1, 8) == nil,
+                        "Invalid buffer texture range reached Metal")
+            print("PASS buffer and texture ranges, overflow and last valid mip")
             let createSampler = unsafeBitCast(samplerSymbol, to: CreateSampler.self)
             guard let viewHandle = createView(Unmanaged.passUnretained(texture as AnyObject).toOpaque(), 0, 1),
                   let samplerHandle = createSampler(devicePointer, 0, 0, 0, 0, 0, 0, 1, 16, 0),
@@ -251,6 +387,24 @@ private enum ResourceBindingAbiValidationMain {
             try require(UnsafeRawBufferPointer(start: buffer.contents(), count: 64).allSatisfy { $0 == 0x55 },
                         "Rejected indexed fan mutated the source or destination")
             print("PASS indexed fan rejects private, short, overflow, misaligned, invalid and overlapping inputs")
+
+            // These calls must finish before touching the encoder, even when the first
+            // command alone would fit. No pipeline has been installed on this encoder.
+            guard let indirectSymbol = dlsym(library, "metallum_MTLRenderCommandEncoder_drawPrimitivesIndirect"),
+                  let indexedSymbol = dlsym(library, "metallum_MTLRenderCommandEncoder_drawIndexedPrimitivesIndirect")
+            else { throw ValidationFailure.message("Indirect draw validation unavailable") }
+            let indirect = unsafeBitCast(indirectSymbol, to: NativeIndirect.self)
+            let indexed = unsafeBitCast(indexedSymbol, to: NativeIndexedIndirect.self)
+            let invalidCommands: [(UInt64, Int, UInt64)] = [
+                (0, -1, 20), (0, 0, 20), (0, 4, 20), (2, 1, 20), (0, 1, 0),
+                (0, 2, 22), (52, 1, 20), (.max, 1, 20), (0, 1, .max), (0, .max, 20)
+            ]
+            for (offset, count, stride) in invalidCommands {
+                indirect(enc, MTLPrimitiveType.triangle.rawValue, bufferHandle, offset, count, stride)
+                indexed(enc, MTLPrimitiveType.triangle.rawValue, MTLIndexType.uint16.rawValue,
+                        privateHandle, bufferHandle, offset, count, stride)
+            }
+            print("PASS indirect draws reject incomplete batches, misalignment and integer overflow")
 
             let valid = validPacket(buffer: buffer, texture: view, sampler: sampler)
             try require(apply(nativeApply, encoder: nil, bytes: valid) == -1,

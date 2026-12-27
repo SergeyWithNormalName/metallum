@@ -1,5 +1,6 @@
 package com.metallum.client.metalfx;
 
+import com.metallum.client.testutil.IsolatedLoaderConfig;
 import com.metallum.client.hdr.HdrOutputMode;
 import com.metallum.client.hdr.HdrUiRenderTarget;
 import com.metallum.client.renderer.interpolation.AdaptiveSpatialFrameInterpolationPolicy;
@@ -12,7 +13,13 @@ public final class DrsScalingTests {
     private DrsScalingTests() {
     }
 
-    public static void main(final String[] args) {
+    public static void main(final String[] args) throws Exception {
+        try (var fixture = new IsolatedLoaderConfig()) {
+            runTests();
+        }
+    }
+
+    private static void runTests() {
         OverlayFrameTimingsTests.run();
         testLiveCadence();
         testHysteresisScaleDown();

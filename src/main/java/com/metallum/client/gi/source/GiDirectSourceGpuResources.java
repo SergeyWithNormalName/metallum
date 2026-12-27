@@ -17,6 +17,7 @@ import java.util.function.Consumer;
 
 /** Render-thread owner of the private, field-only G3 direct-irradiance resources. */
 public final class GiDirectSourceGpuResources implements AutoCloseable {
+    static final int MAX_PENDING_BATCHES = 3;
     public static final int ABI_VERSION = 4;
     public static final int LAYOUT_BYTES = 160;
     public static final int HEADER_BYTES = 160;
@@ -108,6 +109,57 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
                 }
             }
             return mask;
+        }
+
+        /**
+         * Conservative footprint of the geometry reads in MetallumGiField.metal.
+         * C0 has unit cells and no fine topology traversal. Sky and sun never step
+         * against their direction. A point-light supercover stays between the
+         * receiving face and its endpoint, including both cells at a boundary.
+         * Overestimate by a cell around each endpoint for ties and the face bias.
+         */
+        long nearGeometryReads(int index, int brickId) {
+            int x = brickId & 3, y = (brickId >>> 2) & 3, z = brickId >>> 4;
+            long mask = 1L << brickId;
+            if (header.get(LE_FLOAT, 140L) != 0.0f) mask |= box(x, x, y, 3, z, z);
+            if (header.get(LE_FLOAT, 108L) != 0.0f) {
+                float dx = header.get(LE_FLOAT, 96L);
+                float dy = header.get(LE_FLOAT, 100L);
+                float dz = header.get(LE_FLOAT, 104L);
+                if (!Float.isFinite(dx) || !Float.isFinite(dy) || !Float.isFinite(dz)) return -1L;
+                mask |= box(dx < 0 ? 0 : x, dx > 0 ? 3 : x,
+                        dy < 0 ? 0 : y, dy > 0 ? 3 : y, dz < 0 ? 0 : z, dz > 0 ? 3 : z);
+            }
+            int first = bricks.get(LE_INT, (long) index * BRICK_BYTES + 16);
+            int count = bricks.get(LE_INT, (long) index * BRICK_BYTES + 20);
+            if (first < 0 || count < 0 || first > sourceCount - count) return -1L;
+            for (int i = first; i < first + count; i++) {
+                long offset = (long) i * SOURCE_BYTES;
+                float sx = sources.get(LE_FLOAT, offset);
+                float sy = sources.get(LE_FLOAT, offset + 4);
+                float sz = sources.get(LE_FLOAT, offset + 8);
+                if (!Float.isFinite(sx) || !Float.isFinite(sy) || !Float.isFinite(sz)) return -1L;
+                // The shader rejects exterior endpoints before reading geometry.
+                if (sx < 0 || sx >= 32 || sy < 0 || sy >= 32 || sz < 0 || sz >= 32) continue;
+                mask |= box(lower(x, sx), upper(x, sx), lower(y, sy), upper(y, sy),
+                        lower(z, sz), upper(z, sz));
+            }
+            return mask;
+        }
+
+        private static int lower(int brick, float cell) {
+            return Math.min(brick, Math.max(0, ((int) cell - 1) >> 3));
+        }
+
+        private static int upper(int brick, float cell) {
+            return Math.max(brick, Math.min(3, ((int) cell + 1) >> 3));
+        }
+
+        // Four bits per row, four rows per plane. Bounds are inclusive.
+        static long box(int x0, int x1, int y0, int y1, int z0, int z1) {
+            int row = (2 << x1) - (1 << x0);
+            int plane = (row * 0x1111) & ((1 << (4 * (y1 + 1))) - (1 << (4 * y0)));
+            return (plane * 0x0001_0001_0001_0001L) & (-1L << (16 * z0)) & (-1L >>> (16 * (3 - z1)));
         }
 
         private boolean hasContent(final int batchIndex) {
@@ -718,46 +770,35 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
     }
 
     /**
-     * Allocation-free poll for one native-accepted asynchronous batch. The completion handler
+     * Allocation-free poll for a bounded group of native-accepted asynchronous batches. The completion handler
      * serializes these counters with {@code buildInFlight}, so OK proves that native published
      * {@code ready=true}; REJECTED means the accepted command buffer completed unsuccessfully.
      */
     int pollAcceptedBatchCompletion(
             final GiDirectSourceEpoch acceptedEpoch,
             final long batchesBaseline,
-            final long rejectedBaseline
+            final long rejectedBaseline, final int count
     ) {
         assertUsable();
         Objects.requireNonNull(acceptedEpoch, "acceptedEpoch");
-        if (batchesBaseline < 0L || rejectedBaseline < 0L) {
-            throw new IllegalArgumentException("G3 completion baselines cannot be negative");
-        }
         queryStatsPacket();
-        if (this.stats.get(LE_INT, 4L) == 1) {
-            return STATUS_BUSY;
-        }
-        long batches = this.stats.get(LE_LONG, 80L);
-        long rejected = this.stats.get(LE_LONG, 128L);
-        if (batches == batchesBaseline
-                && rejected == Math.incrementExact(rejectedBaseline)) {
-            return STATUS_REJECTED;
-        }
-        if (batches == Math.incrementExact(batchesBaseline)
-                && rejected == rejectedBaseline
-                && this.stats.get(LE_INT, 0L) == 1
-                && this.stats.get(LE_LONG, 8L) == acceptedEpoch.g2WorldGeneration()
-                && this.stats.get(LE_LONG, 16L) == acceptedEpoch.g2ClipmapGeneration()
-                && this.stats.get(LE_LONG, 24L) == acceptedEpoch.g2PaletteGeneration()
-                && this.stats.get(LE_LONG, 32L) == acceptedEpoch.g2ContentGeneration()
-                && this.stats.get(LE_LONG, 40L) == acceptedEpoch.staticLightRegistryEpoch()
-                && this.stats.get(LE_LONG, 48L) == acceptedEpoch.environmentEpoch()) {
-            return STATUS_OK;
-        }
+        if (this.stats.get(LE_INT, 4L) == 1) return STATUS_BUSY;
+        return completedGroupStatus(count, batchesBaseline, rejectedBaseline,
+                this.stats.get(LE_LONG, 80L), this.stats.get(LE_LONG, 128L), queriedFieldMatches(acceptedEpoch));
+    }
+
+    static int completedGroupStatus(int count, long batchesBaseline, long rejectedBaseline,
+                                    long batches, long rejected, boolean currentReady) {
+        if (count < 1 || count > MAX_PENDING_BATCHES || batchesBaseline < 0L || rejectedBaseline < 0L
+                || batches < batchesBaseline || rejected < rejectedBaseline) return STATUS_INVALID;
+        long succeeded = batches - batchesBaseline;
+        if (succeeded == count - 1L && rejected - rejectedBaseline == 1L) return STATUS_REJECTED;
+        if (succeeded == count && rejected == rejectedBaseline && currentReady) return STATUS_OK;
         return STATUS_INVALID;
     }
 
-    /** Captures the two monotonic counters before encode into caller-owned fixed storage. */
-    void captureCompletionBaselines(final long[] destination) {
+    /** Captures both counters before encode and tests the ready field in the same snapshot. */
+    boolean captureCompletionBaselines(final long[] destination, final GiDirectSourceEpoch epoch) {
         assertUsable();
         Objects.requireNonNull(destination, "destination");
         if (destination.length < 2) {
@@ -769,6 +810,7 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
         }
         destination[0] = this.stats.get(LE_LONG, 80L);
         destination[1] = this.stats.get(LE_LONG, 128L);
+        return queriedFieldMatches(epoch);
     }
 
     public Stats stats() {
@@ -796,6 +838,10 @@ public final class GiDirectSourceGpuResources implements AutoCloseable {
         assertUsable();
         Objects.requireNonNull(epoch, "epoch");
         queryStatsPacket();
+        return queriedFieldMatches(epoch);
+    }
+
+    private boolean queriedFieldMatches(final GiDirectSourceEpoch epoch) {
         return this.stats.get(LE_INT, 0L) == 1
                 && this.stats.get(LE_INT, 4L) == 0
                 && this.stats.get(LE_LONG, 8L) == epoch.g2WorldGeneration()

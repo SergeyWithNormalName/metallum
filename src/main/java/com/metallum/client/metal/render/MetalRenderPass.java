@@ -281,18 +281,19 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
 
     @Override
     public void multiDrawIndexed(@NonNull IntBuffer drawParameters, int instanceCount, int firstInstance, int drawCount) {
-        if (suppressUnsupportedMaterialDraw()) {
+        if (drawCount == 0 || suppressUnsupportedMaterialDraw()) {
             return;
         }
+        int start = checkedDrawStart(drawParameters, drawCount, 3);
         MetalGpuBuffer nativeIndexBuffer = (MetalGpuBuffer) indexBuffer;
         MTLRenderCommandEncoder enc = renderEncoder();
         bindDrawState(enc);
         rejectAlternateCompactPositionCarrierDraw("multiDrawIndexed(IntBuffer)");
 
         for (int i = 0; i < drawCount; i++) {
-            int firstIndex = drawParameters.get(i * 3);
-            int indexCount = drawParameters.get(i * 3 + 1);
-            int baseVertex = drawParameters.get(i * 3 + 2);
+            int firstIndex = drawParameters.get(start + i * 3);
+            int indexCount = drawParameters.get(start + i * 3 + 1);
+            int baseVertex = drawParameters.get(start + i * 3 + 2);
             if (indexCount > 0) {
                 drawIndexedNative(enc, nativeIndexBuffer, firstIndex, indexCount, baseVertex, instanceCount, indexType, firstInstance);
             }
@@ -301,31 +302,59 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
 
     @Override
     public void multiDrawIndexed(@NonNull PointerBuffer firstIndexOffsets, @NonNull IntBuffer indexCounts, @NonNull IntBuffer vertexOffsets, int drawCount) {
-        if (suppressUnsupportedMaterialDraw()) {
+        if (drawCount == 0 || suppressUnsupportedMaterialDraw()) {
             return;
         }
-        MTLPrimitiveType primitiveType = primitiveTopology();
-        if (primitiveType == MTLPrimitiveType.TriangleFan) {
-            throw new UnsupportedOperationException("Metal backend does not support triangle fan multiDrawIndexed");
+        int countStart = checkedDrawStart(indexCounts, drawCount, 1);
+        int vertexStart = checkedDrawStart(vertexOffsets, drawCount, 1);
+        if (drawCount > firstIndexOffsets.remaining()) {
+            throw new IllegalArgumentException("Missing offsets for indexed multi-draw");
         }
+        MTLPrimitiveType primitiveType = primitiveTopology();
 
         MetalGpuBuffer nativeIndexBuffer = (MetalGpuBuffer) indexBuffer;
         MTLRenderCommandEncoder enc = renderEncoder();
         bindDrawState(enc);
         rejectAlternateCompactPositionCarrierDraw("multiDrawIndexed(PointerBuffer)");
 
+        if (primitiveType == MTLPrimitiveType.TriangleFan || !nativeDrawParameters(indexCounts)
+                || !nativeDrawParameters(vertexOffsets)) {
+            // Heap and byte-swapped parameters cannot be passed to Swift as native Int32 arrays.
+            int start = firstIndexOffsets.position();
+            for (int i = 0; i < drawCount; i++) {
+                long offset = firstIndexOffsets.get(start + i);
+                if (offset < 0 || offset % indexType.bytes != 0) {
+                    throw new IllegalArgumentException("Invalid first index byte offset " + offset);
+                }
+                drawIndexedNative(enc, nativeIndexBuffer, Math.toIntExact(offset / indexType.bytes),
+                        indexCounts.get(countStart + i), vertexOffsets.get(vertexStart + i), 1, indexType, 0);
+            }
+            return;
+        }
         MetalNativeBridge.MTLRenderCommandEncoder_multiDrawIndexed(
                 enc.handle(),
                 primitiveType.value,
                 indexType.value,
                 nativeIndexBuffer.nativeHandle(),
                 MemorySegment.ofAddress(org.lwjgl.system.MemoryUtil.memAddress(firstIndexOffsets)),
-                MemorySegment.ofAddress(org.lwjgl.system.MemoryUtil.memAddress(indexCounts)),
-                MemorySegment.ofAddress(org.lwjgl.system.MemoryUtil.memAddress(vertexOffsets)),
+                MemorySegment.ofBuffer(indexCounts),
+                MemorySegment.ofBuffer(vertexOffsets),
                 drawCount,
                 1L,
                 0L
         );
+        java.lang.ref.Reference.reachabilityFence(firstIndexOffsets);
+    }
+
+    static boolean nativeDrawParameters(IntBuffer values) {
+        return values.isDirect() && values.order() == java.nio.ByteOrder.nativeOrder();
+    }
+
+    static int checkedDrawStart(IntBuffer values, int count, int stride) {
+        if (count < 0 || stride <= 0 || count > values.remaining() / stride) {
+            throw new IllegalArgumentException("Invalid multi-draw parameter range");
+        }
+        return values.position();
     }
 
     @Override
@@ -372,14 +401,15 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
         if (requiredBytes == 0L) {
             return;
         }
-        if (commandBuffer.hasCpuVisibleStorage()) {
-            throw new IllegalArgumentException("Prepared Sodium indirect commands must use private GPU storage");
+        if (commandBuffer.hasCpuVisibleStorage() && !commandEncoder.ownsJoinedSnapshot(commandBuffer)) {
+            throw new IllegalArgumentException("Prepared Sodium commands require a private or current owned snapshot");
         }
         this.zeroSkyDrawRequested = zeroSky;
         this.waterOnlyDrawRequested = waterOnly && !zeroSky;
         if (zeroSky) this.pipelineDirty = true;
         try {
             drawIndexedIndirectOwned(commandBuffer, commands.offset(), drawCount, drawnG5CarrierSlices);
+            commandEncoder.preparedSodiumDrawEncoded();
         } finally {
             if (zeroSky) this.pipelineDirty = true;
             this.zeroSkyDrawRequested = false;
@@ -447,12 +477,16 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
     }
 
     static long requiredIndexedIndirectCommandBytes(final int drawCount, final long availableBytes) {
-        if (drawCount < 0) {
-            throw new IllegalArgumentException("Indexed indirect draw count cannot be negative");
+        return requiredIndirectCommandBytes(drawCount, availableBytes, VkDrawIndexedIndirectCommand.SIZEOF);
+    }
+
+    static long requiredIndirectCommandBytes(int drawCount, long availableBytes, int stride) {
+        if (drawCount < 0 || stride <= 0) {
+            throw new IllegalArgumentException("Invalid indirect draw count or stride");
         }
-        long requiredBytes = Math.multiplyExact((long) drawCount, VkDrawIndexedIndirectCommand.SIZEOF);
+        long requiredBytes = (long) drawCount * stride;
         if (availableBytes < requiredBytes) {
-            throw new IllegalArgumentException("Indexed indirect command slice is too small");
+            throw new IllegalArgumentException("Indirect command slice is too small");
         }
         return requiredBytes;
     }
@@ -521,18 +555,21 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
 
     @Override
     public void multiDraw(@NonNull IntBuffer drawParameters, int instanceCount, int firstInstance, int drawCount) {
-        if (suppressUnsupportedMaterialDraw()) {
-            return;
+        int start = checkedDrawStart(drawParameters, drawCount, 2);
+        for (int i = 0; i < drawCount; i++) {
+            int firstVertex = drawParameters.get(start + i * 2);
+            int vertexCount = drawParameters.get(start + i * 2 + 1);
+            draw(vertexCount, instanceCount, firstVertex, firstInstance);
         }
-        throw new UnsupportedOperationException();
     }
 
     @Override
     public void multiDraw(@NonNull IntBuffer firstVertices, @NonNull IntBuffer vertexCounts, int drawCount) {
-        if (suppressUnsupportedMaterialDraw()) {
-            return;
+        int firstVertexStart = checkedDrawStart(firstVertices, drawCount, 1);
+        int vertexCountStart = checkedDrawStart(vertexCounts, drawCount, 1);
+        for (int i = 0; i < drawCount; i++) {
+            draw(vertexCounts.get(vertexCountStart + i), 1, firstVertices.get(firstVertexStart + i), 0);
         }
-        throw new UnsupportedOperationException();
     }
 
     @Override
@@ -540,6 +577,7 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
         if (suppressUnsupportedMaterialDraw()) {
             return;
         }
+        if (requiredIndirectCommandBytes(drawCount, commands.length(), VkDrawIndirectCommand.SIZEOF) == 0L) return;
         MTLPrimitiveType primitiveType = primitiveTopology();
         if (primitiveType == MTLPrimitiveType.TriangleFan) {
             throw new UnsupportedOperationException("Metal backend does not support triangle fan indirect draws");
@@ -814,8 +852,9 @@ final class MetalRenderPass implements RenderPassBackend, TerrainIndirectDrawAcc
     }
 
     private void drawTriangleFan(MTLRenderCommandEncoder encoder, final int firstVertex, final int vertexCount, final int instanceCount, final int baseInstance) {
+        if (vertexCount < 3) return;
         int triangleCount = vertexCount - 2;
-        int indexCount = triangleCount * 3;
+        int indexCount = Math.multiplyExact(triangleCount, 3);
         MTLIndexType fanIndexType = vertexCount - 1 <= 0xFFFF ? MTLIndexType.UInt16 : MTLIndexType.UInt32;
 
         try (GpuBufferSlice.MappedView mapped = commandEncoder.transientMemory().allocateGpuMapped((long) indexCount * fanIndexType.bytes, fanIndexType.bytes, GpuBuffer.USAGE_INDEX)) {

@@ -54,7 +54,16 @@ reproduction case and user impact.
   presentation latency before changing submission lifetime again.
 - Check pressure on the L6 atlas while moving. Trace the age and cause of
   blocked uploads per stable ID. The historical count of one pending page
-  alone cannot establish starvation.
+  alone cannot establish starvation. One 26.4 control on
+  `dense-cave-stage0-v2-stage3-ceiling-motion-v1` had 12 unresolved L5 bricks
+  in all ten measured windows, 6–7 stale L6 pages at the sampled frames and
+  about 1.4 MiB of shared-to-private copies per frame. Other runs drained the
+  queue. A separate saved-cave reproduction traced 29 blocked bricks
+  to same-frame duplicate reflection preloads, now deferred. Seven IDs
+  repeatedly uploaded in a 20-submit sample were disjoint from the traced
+  page builds blocked on missing geometry. Verify the replacement policy
+  independently before attributing that traffic or the moving case to the
+  same cause.
 - Verify recovery in newly exposed outer GI cascades, where existing
   meshes may never have had a capture. Count retained CPU arrays outside
   all clipmaps and compare scroll recovery against a stationary rebuild.

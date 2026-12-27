@@ -16,6 +16,7 @@ public final class GeometryReflectionTerrainPagePublisherTests {
         guardedColdSourceAndMutations();
         independentChestAndRelighting();
         canonicalCaptureOrderAndLighting();
+        bufferedCaptureSignatures();
         sameRasterRevisionDuringEdits();
         acceptedOutputOrderingAndOwnerRetirement();
         timeoutAndIdentityChanges();
@@ -134,6 +135,46 @@ public final class GeometryReflectionTerrainPagePublisherTests {
         check(cell(f.publisher.frame()).terrain() == replacement, "late owner removal cannot retire replacement");
         f.publisher.column(f.world, SectionPos.x(KEY), SectionPos.z(KEY));
         check(cell(f.publisher.frame()) == null, "column unload revokes resident content");
+    }
+
+    private static void bufferedCaptureSignatures() {
+        // Exercise partial, full and repeated batches, then reuse the same worker on a small page.
+        // Use the original byte layout independently of the production serializer.
+        for (int count : new int[]{0, 1, 31, 32, 33, 63, 64, 65, 1024, 1, 0}) {
+            var f = new Fixture();
+            var values = new float[count][];
+            for (int i = 0; i < count; i++) {
+                float[] t = triangle((count - i) % 15)[0];
+                t[3] = -0.0f;
+                t[11] = i;
+                for (int lane = 12; lane < t.length; lane++) t[lane] = (lane + i) / 4096.0f;
+                values[i] = t;
+            }
+            var capture = GeometryReflectionScene.terrainPageCapture(f.begin(f.owner), values, true, null);
+            var full = java.nio.ByteBuffer.allocate(4 + count * 35 * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            var hits = java.nio.ByteBuffer.allocate(4 + count * 20 * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            full.putInt(count);
+            hits.putInt(count);
+            for (float[] tri : GeometryReflectionTerrainPage.canonicalOrder(values)) {
+                for (int lane = 0; lane < tri.length; lane++) {
+                    if (lane != 11) full.putInt(Float.floatToRawIntBits(tri[lane]));
+                    if (lane < 11 || lane == 12 || lane == 13 || lane == 16 || lane == 17 || lane == 20
+                            || lane == 21 || lane == 27 || lane == 31 || lane == 35) {
+                        hits.putInt(Float.floatToRawIntBits(tri[lane]));
+                    }
+                }
+            }
+            try {
+                var sha = java.security.MessageDigest.getInstance("SHA-256");
+                var hex = java.util.HexFormat.of();
+                check(capture.valid() && !full.hasRemaining() && !hits.hasRemaining()
+                                && capture.contentSignature().equals(hex.formatHex(sha.digest(full.array())))
+                                && capture.intersectionSignature().equals(hex.formatHex(sha.digest(hits.array()))),
+                        "terrain page byte layout changed for " + count + " triangles");
+            } catch (java.security.NoSuchAlgorithmException impossible) {
+                throw new AssertionError(impossible);
+            }
+        }
     }
 
     private static void canonicalCaptureOrderAndLighting() {

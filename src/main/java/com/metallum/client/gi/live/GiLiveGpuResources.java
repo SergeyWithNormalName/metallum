@@ -685,6 +685,17 @@ public final class GiLiveGpuResources implements AutoCloseable {
             final boolean preserveExact,
             final boolean scrollRemap
     ) {
+        return encodeBricks(commandBuffer, fence, inFlightSlot, epoch, source, field,
+                batchMask, batchCount, requiredMask, prepareCascade, preserveExact, scrollRemap, false);
+    }
+
+    int encodeBricks(
+            final MemorySegment commandBuffer, final MemorySegment fence, final int inFlightSlot,
+            final GiLiveEpoch epoch, final GiDirectSourceCoordinator.LiveSource source,
+            final GiSemanticTransportFieldView field, final long batchMask, final int batchCount,
+            final long requiredMask, final boolean prepareCascade, final boolean preserveExact,
+            final boolean scrollRemap, final boolean continuation
+    ) {
         assertUsable();
         requireSlot(inFlightSlot);
         if (MetalNativeBridge.isNullHandle(commandBuffer)) {
@@ -707,7 +718,10 @@ public final class GiLiveGpuResources implements AutoCloseable {
             throw new IllegalArgumentException("Invalid G6 incremental brick batch");
         }
 
-        if (queryStats().buildInFlight()) {
+        if (continuation && (prepareCascade || scrollRemap || source.cascade() != 0)) {
+            throw new IllegalArgumentException("A G6 continuation must reuse the prepared near grid");
+        }
+        if (!continuation && queryStats().buildInFlight()) {
             return GiLiveLayout.STATUS_BUSY;
         }
 

@@ -220,7 +220,7 @@ final class EnvironmentLightingGlsl {
                     return 1.0;
                 }
                 float orientationFactor = clamp(nDotRefracted * 1.25, 0.0, 1.0);
-                float depthWeight = exp(-0.08 * depth);
+                float depthWeight = metallumWaterLightRangeV1(depth);
 
                 float projectionDistance = depth / refractedToLight.y;
                 vec2 surfacePointXZ = worldPosition.xz + refractedToLight.xz * projectionDistance;

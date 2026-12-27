@@ -2,6 +2,8 @@ package com.metallum.client.lighting.cloud;
 
 import com.metallum.client.renderer.style.CloudStyleProfile;
 
+import java.util.Locale;
+
 /** Shapes and lights the vanilla cloud cells in the main and mirrored scene. */
 public final class CloudAppearanceShader {
     public static final int SKY_BUFFER_SLOT = 26;
@@ -35,7 +37,7 @@ public final class CloudAppearanceShader {
         if (main < 0 || !source.contains(COLOR) || !source.contains(POSITION)) {
             return null;
         }
-        String uniforms = """
+        String uniforms = String.format(Locale.ROOT, """
                 layout(std430, binding = %d) readonly buffer MetallumCloudSkyAppearance {
                     vec4 lightAndThickness;
                     vec4 controls;
@@ -44,7 +46,7 @@ public final class CloudAppearanceShader {
                 } metallumCloudSky;
                 const float metallumCloudOvercastCutoff = %s;
 
-                """.formatted(SKY_BUFFER_SLOT, Float.toString(OVERCAST_CUTOFF));
+                """, SKY_BUFFER_SLOT, Float.toString(OVERCAST_CUTOFF));
         if (!source.contains(index)) {
             if (!source.contains("int index = (gl_VertexIndex / 4) * 3;")) {
                 return null;
@@ -191,7 +193,7 @@ public final class CloudAppearanceShader {
                         color.a *= 1.0f - linear_fog_value(vertexDistance, 0, FogCloudsEnd);
                     }
                 """;
-        return (source.substring(0, main) + """
+        return (source.substring(0, main) + String.format(Locale.ROOT, """
                 in vec3 metallumCloudLocal;
                 in vec4 metallumCloudRimRadiance;
                 flat in vec4 metallumCloudFace;
@@ -199,7 +201,7 @@ public final class CloudAppearanceShader {
                 layout(binding = %d) uniform sampler2D %s;
                 const float metallumCloudOvercastCutoff = %s;
 
-                """.formatted(CONTACT_DEPTH_SLOT, CONTACT_DEPTH_TEXTURE, Float.toString(OVERCAST_CUTOFF)) + source.substring(main))
+                """, CONTACT_DEPTH_SLOT, CONTACT_DEPTH_TEXTURE, Float.toString(OVERCAST_CUTOFF)) + source.substring(main))
                 .replaceFirst("(?m)^#version [^\\r\\n]+", "#version 430 core")
                 .replace(fog, shading);
     }

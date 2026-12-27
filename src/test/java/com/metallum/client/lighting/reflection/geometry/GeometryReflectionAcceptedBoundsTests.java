@@ -37,7 +37,7 @@ public final class GeometryReflectionAcceptedBoundsTests {
         double[] max = {bounds.maxX(), bounds.maxY(), bounds.maxZ()};
         var triangles = new ArrayList<float[]>();
         GeometryReflectionMesh.append(solid, 0, 0, 0, triangles, 4);
-        GeometryReflectionMesh.append(cutout, 0, 0, 0, triangles, 4);
+        GeometryReflectionMesh.append(cutout, 0, 0, 0, triangles, 4, false, null);
         for (int axis = 0; axis < 3; axis++) {
             check(min[axis] == origins[axis] - 8.0 - PADDING, "the compact minimum can overhang the owned section");
             check(max[axis] == origins[axis] + 24.0 - 1.0 / 32768 + PADDING,

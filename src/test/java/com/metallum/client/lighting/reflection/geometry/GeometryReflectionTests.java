@@ -9,6 +9,7 @@ import java.util.*;
 /** Independent first-hit oracle over decoded fixture triangles and packed escape-index BVH. */
 public final class GeometryReflectionTests {
     public static void main(String[] args) {
+        com.metallum.client.compat.sodium.mixin.TerrainMeshSubmissionTests.run();
         GeometryReflectionTerrainPageTests.runAll();
         GeometryReflectionTerrainPagePublisherTests.run();
         testV2SourceParity();
@@ -22,8 +23,9 @@ public final class GeometryReflectionTests {
         testFloatSharedEdgeRegression();
         testIceReflectionSourceIsNonEmissive();
         testGlowBerryReflectionOverlay();
+        testTerrainPassCoverage();
         List<float[]> triangles = new ArrayList<>();
-        GeometryReflectionMesh.append(quad(.25f, 4, true), 0, 0, 0, triangles, 32);
+        GeometryReflectionMesh.append(quad(.25f, 0, true), 0, 0, 0, triangles, 32, false, null);
         GeometryReflectionMesh.append(quad(1.5f, 0, false), 0, 0, 0, triangles, 32);
         check(triangles.size() == 4, "stock quad topology");
         check(Math.abs(triangles.get(0)[0] - .25) < 1e-6, "position bits exclude carrier top bits");
@@ -61,10 +63,25 @@ public final class GeometryReflectionTests {
         }
     }
 
+    private static void testTerrainPassCoverage() {
+        var triangles = new ArrayList<float[]>();
+        for (int material = 0; material <= 255; material++) {
+            ByteBuffer mesh = quad(.25f, material, false);
+            triangles.clear();
+            GeometryReflectionMesh.append(mesh, 0, 0, 0, triangles, 4, false, null);
+            GeometryReflectionMesh.append(mesh, 0, 0, 0, triangles, 4, true, null);
+            for (int i = 0; i < 2; i++) {
+                float[] cutout = triangles.get(i), solid = triangles.get(i + 2);
+                check(cutout[3] == .5f && solid[3] == 0f, "pass owns coverage for material " + material);
+                check(cutout[7] == solid[7], "pass must not change emission");
+            }
+        }
+    }
+
     private static void testGlowBerryReflectionOverlay() {
         var triangles = new ArrayList<float[]>();
         GeometryReflectionMesh.append(quad(.25f, SurfaceMaterialPolicy.CAVE_VINE_CARRIER, false),
-                0, 0, 0, triangles, 2);
+                0, 0, 0, triangles, 2, false, null);
         GeometryReflectionMesh.associateOverlays(triangles);
         check(triangles.size() == 2, "bare vine needs only a base quad");
         for (float[] t : triangles) {

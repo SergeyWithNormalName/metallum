@@ -41,6 +41,7 @@ final class NativeTerrainRaster {
     private static final int AMBIENT_ONLY = 1 << 3;
     private static final int HALF_DIFFUSE = 1 << 5;
     private static final int SPARSE = 1 << 6;
+    private static final int TILE_LOCAL_LIGHTING = 1 << 25;
     private static final int LAB_PBR = 1 << 7;
     private static final int THIN_SSS = 1 << 8;
     private static final int THIN_SSS_SUN_ONLY = 1 << 9;
@@ -203,8 +204,11 @@ final class NativeTerrainRaster {
         }
         if (GiReceiverRuntime.isRequested() && GiLiveRuntime.isRequested()) features |= GI_DYNAMIC;
         if (ambient) features |= AMBIENT_ONLY;
-        if (capture || consumer) features |= HALF_DIFFUSE;
-        if (sparse) features |= SPARSE;
+        if (capture || (consumer && !HalfDiffuseRenderer.isTileDirect(pipeline))) features |= HALF_DIFFUSE;
+        if (sparse) {
+            features |= SPARSE;
+            if (SparseSolidMissCapture.TILED) features |= TILE_LOCAL_LIGHTING;
+        }
         if (device.terrainAuthoredLabPbr()) features |= LAB_PBR;
         if (!ambient && device.terrainThinSss()) {
             features |= THIN_SSS;

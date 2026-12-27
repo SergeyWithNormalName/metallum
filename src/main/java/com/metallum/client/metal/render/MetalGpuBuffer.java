@@ -58,7 +58,7 @@ class MetalGpuBuffer extends GpuBuffer {
         this.dynamic = isDynamic(usage);
         this.cpuAccessible = isCpuAccessible(usage) || this.dynamic;
         this.resourceOptions = toMtlResourceOptions(usage);
-        this.allocationSize = (size + 15L) & ~15L;
+        this.allocationSize = checkedAllocationSize(size, this.cpuAccessible);
         this.staticGeometryAllocation = usePrivateGeometryHeap;
         MemorySegment nativeHandle = usePrivateGeometryHeap
                 ? MetalNativeBridge.metallum_create_static_geometry_buffer(
@@ -103,6 +103,18 @@ class MetalGpuBuffer extends GpuBuffer {
     }
 
     boolean belongsTo(MetalDevice device) { return this.device == device; }
+
+    static long checkedAllocationSize(long size, boolean cpuAccessible) {
+        // Mapped storage needs a single ByteBuffer view. Reject it before retaining native memory.
+        if (size <= 0 || size > Long.MAX_VALUE - 15L) {
+            throw new IllegalArgumentException("Invalid Metal buffer size " + size);
+        }
+        long aligned = (size + 15L) & ~15L;
+        if (cpuAccessible && aligned > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Mapped Metal buffer exceeds ByteBuffer capacity: " + aligned);
+        }
+        return aligned;
+    }
 
     ByteBuffer sliceStorage(final long offset, final long length) {
         if (this.storage == null) {

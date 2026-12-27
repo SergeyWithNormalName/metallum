@@ -26,8 +26,9 @@ import java.util.Iterator;
  *
  * <p>Sodium deliberately fills every per-region batch in a first loop and draws the same
  * batches in a second loop. Snapshotting in that gap keeps the AGX lifetime fix intact while
- * allowing every shared-to-private copy to share one blit encoder. The draw loop then consumes
- * only Metallum-owned immutable ranges and therefore keeps one render encoder open.</p>
+ * allowing private uploads to share one blit encoder. For a joined CUTOUT layer the backend
+ * can instead fill its own mapped snapshots without interrupting SOLID. Both paths consume
+ * immutable ranges protected by the current submit's semaphore.</p>
  */
 public final class SodiumIndexedIndirectBatcher {
     private static long nextRenderInvocationEpoch = 1L;
@@ -52,6 +53,8 @@ public final class SodiumIndexedIndirectBatcher {
             renderInvocationEpoch = nextRenderInvocationEpoch++;
         }
         activeRenderInvocationEpoch = renderInvocationEpoch;
+        encoder.prepareSodiumTerrainLayer(pass == DefaultTerrainRenderPasses.SOLID,
+                pass == DefaultTerrainRenderPasses.CUTOUT);
 
         Iterator<ChunkRenderList> iterator = renderLists.iterator(pass.isTranslucent());
         while (iterator.hasNext()) {

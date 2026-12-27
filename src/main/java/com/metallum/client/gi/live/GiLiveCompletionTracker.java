@@ -2,7 +2,7 @@ package com.metallum.client.gi.live;
 
 import org.jspecify.annotations.Nullable;
 
-/** Fixed-storage completion proof and consecutive native failure count for one G6 batch. */
+/** Completion proof for one preparation or a bounded group of disjoint near-field writes. */
 final class GiLiveCompletionTracker {
     static final int MAX_ASYNC_COMPLETION_FAILURES = 3;
 
@@ -16,7 +16,8 @@ final class GiLiveCompletionTracker {
     }
 
     private boolean pending;
-    private int batchCount;
+    private final int[] batchCounts = new int[GiLiveLayout.IN_FLIGHT_SLOTS];
+    private int dispatchCount;
     private int cascade;
     private boolean preparedCascade;
     private boolean remapOnly;
@@ -47,7 +48,8 @@ final class GiLiveCompletionTracker {
             throw new IllegalArgumentException("Invalid G6 accepted-batch proof");
         }
         this.pending = true;
-        this.batchCount = acceptedBatchCount;
+        this.batchCounts[0] = acceptedBatchCount;
+        this.dispatchCount = 1;
         this.cascade = acceptedCascade;
         this.preparedCascade = acceptedPreparedCascade;
         this.remapOnly = acceptedRemapOnly;
@@ -55,6 +57,23 @@ final class GiLiveCompletionTracker {
         this.epochVersion = acceptedEpochVersion;
         this.dispatchBaseline = acceptedDispatchBaseline;
         this.rejectBaseline = acceptedRejectBaseline;
+    }
+
+    boolean canExtend(@Nullable GiLiveEpoch epoch, long nativeGeneration, long dispatches, long rejects) {
+        return pending && epoch != null && epoch.version() == epochVersion && nativeGeneration == epochVersion
+                && cascade == 0 && !preparedCascade && dispatchCount < batchCounts.length
+                && rejects == rejectBaseline && dispatches >= dispatchBaseline
+                && dispatches - dispatchBaseline < dispatchCount;
+    }
+
+    void append(int count, long mask) {
+        if (!pending || preparedCascade || cascade != 0 || dispatchCount >= batchCounts.length
+                || count <= 0 || count > GiLiveLayout.MAX_BRICKS_PER_SUBMIT
+                || Long.bitCount(mask) != count || (batchMask & mask) != 0L) {
+            throw new IllegalArgumentException("Invalid G6 continuation");
+        }
+        batchCounts[dispatchCount++] = count;
+        batchMask |= mask;
     }
 
     State classify(
@@ -66,9 +85,12 @@ final class GiLiveCompletionTracker {
     ) {
         if (!this.pending) return State.IDLE;
         if (buildInFlight) return State.IN_FLIGHT;
-        boolean completed = exactlyOneGreater(transportDispatches, this.dispatchBaseline)
+        // A group owns the same semantic packet and epoch. Retire only after
+        // the last GPU callback and exact accounting for every submitted write.
+        long succeeded = transportDispatches - this.dispatchBaseline;
+        boolean completed = transportDispatches >= this.dispatchBaseline && succeeded == this.dispatchCount
                 && rejectedCount == this.rejectBaseline;
-        boolean failed = transportDispatches == this.dispatchBaseline
+        boolean failed = transportDispatches >= this.dispatchBaseline && succeeded == this.dispatchCount - 1L
                 && exactlyOneGreater(rejectedCount, this.rejectBaseline);
         // Classify the counter receipt before considering rotation. An impossible receipt is a
         // terminal native contract violation even when the accepted epoch has become stale.
@@ -100,7 +122,9 @@ final class GiLiveCompletionTracker {
     }
 
     boolean pending() { return this.pending; }
-    int batchCount() { return this.batchCount; }
+    int batchCount() { return pending ? batchCounts[0] : 0; }
+    int dispatchCount() { return dispatchCount; }
+    int batchCount(int packet) { return batchCounts[packet]; }
     int cascade() { return this.cascade; }
     boolean preparedCascade() { return this.preparedCascade; }
     boolean remapOnly() { return this.remapOnly; }
@@ -110,7 +134,7 @@ final class GiLiveCompletionTracker {
 
     void clearAccepted() {
         this.pending = false;
-        this.batchCount = 0;
+        this.dispatchCount = 0;
         this.cascade = 0;
         this.preparedCascade = false;
         this.remapOnly = false;

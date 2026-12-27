@@ -5,6 +5,13 @@
 #define ivec2 int2
 #endif
 
+// Shared range of the focused light, measured vertically from the surface.
+// Incident light and view-path absorption are already applied by each pass.
+// Keep in sync with WaterCausticsPolicy.evaluateDepthAttenuation.
+float metallumWaterLightRangeV1(float depth) {
+    return 1.0 - smoothstep(12.0, 30.0, depth);
+}
+
 float metallumWaterHashV1(ivec2 cell, int periodMask) {
     ivec2 wrapped = cell & ivec2(periodMask);
     uint hash = uint(wrapped.x) * 0x9e3779b9u

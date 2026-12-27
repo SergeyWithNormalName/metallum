@@ -7,6 +7,8 @@ public interface GeometryReflectionAccess {
         Object metallum$geometryWorld();
         long metallum$geometryKey();
         boolean metallum$geometryHasPendingMesh();
+        void metallum$noteTerrainMeshTask(int submitTime);
+        boolean metallum$hasTerrainMeshTaskAt(int submitTime);
         boolean metallum$geometryDisposed();
         long metallum$geometryPositionKey();
         void metallum$rememberAcceptedTerrainBounds(GeometryReflectionTerrainPagePublisher.BoundsReceipt receipt);

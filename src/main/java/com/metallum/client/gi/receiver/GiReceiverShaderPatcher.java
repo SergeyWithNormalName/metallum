@@ -1,5 +1,6 @@
 package com.metallum.client.gi.receiver;
 
+import java.util.Locale;
 import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -169,7 +170,7 @@ public final class GiReceiverShaderPatcher {
                     vec4 cameraFractionAndMinTrans;
                 } metallumGiVoxelCamera;
                 """;
-        return ("""
+        return String.format(Locale.ROOT, """
                 out vec4 %s;
                 layout(binding = %d) uniform sampler3D %s;
                 layout(binding = %d) uniform sampler3D %s;
@@ -182,7 +183,7 @@ public final class GiReceiverShaderPatcher {
                     uvec4 reserved;
                 } %s;
                 %s// %s
-                """).formatted(
+                """,
                 GiReceiverBindingAbi.VARYING,
                 GiReceiverLayout.SH_RED_TEXTURE_SLOT, GiReceiverBindingAbi.SH_RED_SAMPLER,
                 GiReceiverLayout.SH_GREEN_TEXTURE_SLOT, GiReceiverBindingAbi.SH_GREEN_SAMPLER,
@@ -204,7 +205,7 @@ public final class GiReceiverShaderPatcher {
         String cameraBlock = reflectionCoexists
                 ? "metallumVoxelShadow.cameraBlockAndFlags.xyz"
                 : "metallumGiVoxelCamera.cameraBlockAndFlags.xyz";
-        return ("""
+        return String.format(Locale.ROOT, """
                     bool metallumGiCarrierSafe = %s.receiverState.y == 1u;
                     uint metallumGiPositionCarrier = ((a_Position.x >> 30u) & 3u)
                             | (((a_Position.y >> 30u) & 3u) << 2u);
@@ -271,7 +272,7 @@ public final class GiReceiverShaderPatcher {
                                 : vec4(0.0);
                         %s = metallumGiEvaluated;
                     }
-                """).formatted(
+                """,
                 GiReceiverBindingAbi.PARAMS_BLOCK,
                 priorFace, priorFace,
                 worldPosition,

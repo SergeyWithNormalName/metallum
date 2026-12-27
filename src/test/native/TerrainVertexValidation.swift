@@ -1389,6 +1389,7 @@ private func validateRasterPipelines(device: MTLDevice, create: CreateFunction) 
     let ambient: UInt32 = 1 << 3
     let halfDiffuse: UInt32 = 1 << 5
     let sparse: UInt32 = 1 << 6
+    let tiled: UInt32 = 1 << 25
     let labPbr: UInt32 = 1 << 7
     let thinSss: UInt32 = 1 << 8
     let sunOnly: UInt32 = thinSss | (1 << 9)
@@ -1407,7 +1408,13 @@ private func validateRasterPipelines(device: MTLDevice, create: CreateFunction) 
         ("sparse solid solar SSS", 0, 2 | halfDiffuse | sparse | sunOnly),
         ("half diffuse capture", 0, 2 | halfDiffuse | capture),
         ("sparse solid reactive", 0, 2 | halfDiffuse | sparse | reactive),
-        ("sparse cutout reactive", 1, 2 | sparse | reactive)
+        ("sparse cutout reactive", 1, 2 | sparse | reactive),
+        ("tile solid", 0, 2 | halfDiffuse | sparse | tiled),
+        ("tile solid without field", 0, 2 | sparse | tiled),
+        ("tile solid without field reactive", 0, 2 | sparse | tiled | reactive),
+        ("tile solid reactive", 0, 2 | halfDiffuse | sparse | tiled | reactive),
+        ("tile cutout SSS", 1, 2 | sparse | tiled | thinSss),
+        ("tile cutout reactive", 1, 2 | sparse | tiled | reactive | thinSss)
     ]
     func function(_ name: String, _ features: UInt32, _ pass: UInt32, _ reflectionMode: UInt32 = 0) throws -> MTLFunction {
         let handle = name.withCString { create(devicePointer, $0, features, pass, reflectionMode) }
@@ -1431,10 +1438,10 @@ private func validateRasterPipelines(device: MTLDevice, create: CreateFunction) 
         if features & reactive != 0 { descriptor.colorAttachments[1].pixelFormat = .r8Unorm }
         if features & sparse != 0 {
             descriptor.colorAttachments[2].pixelFormat = .rgba32Float
-            if pass == 0 {
+            if pass == 0 || features & tiled != 0 {
                 descriptor.colorAttachments[3].pixelFormat = .rgba32Float
                 descriptor.colorAttachments[4].pixelFormat = .rgba32Float
-                descriptor.colorAttachments[5].pixelFormat = .rg32Float
+                if features & tiled == 0 { descriptor.colorAttachments[5].pixelFormat = .rg32Float }
             }
         }
         descriptor.depthAttachmentPixelFormat = .depth32Float
@@ -1766,6 +1773,173 @@ private func validateFlameRadiance(device: MTLDevice, sourcePath: String) throws
     print("Flame HDR validation passed: hot=\(p[0].x) soul=\(p[1].x) edge=\(p[2].x) distant=\(p[4].x)")
 }
 
+// Use the native pass and the shipped resolve shader. The L6 diagnostic color
+// is a deterministic red contribution of 0.5 with an empty light list.
+private func validateTileLighting(_ device: MTLDevice, library: UnsafeMutableRawPointer) throws {
+    guard device.supportsFamily(.apple7) else { return }
+    typealias Handle = UnsafeMutableRawPointer
+    typealias Prepare = @convention(c) (Handle?) -> Handle?
+    typealias Targets = @convention(c) (Handle?, Handle?, Handle?) -> Handle?
+    typealias Formats = @convention(c) (Handle?) -> Int32
+    typealias Begin = @convention(c) (Handle?, Handle?, Handle?, Handle?, Handle?, Int32,
+                                     Float, Float, Float, Float, Int32, Int32, Double, Int32) -> Handle?
+    typealias Resolve = @convention(c) (Handle?, Handle?) -> Int32
+    typealias Release = @convention(c) (Handle?) -> Void
+    func entry(_ name: String) throws -> Handle {
+        guard let value = dlsym(library, name) else { throw Failure(description: "Missing \(name)") }
+        return value
+    }
+    func handle(_ object: AnyObject) -> Handle { Unmanaged.passUnretained(object).toOpaque() }
+    let prepare = unsafeBitCast(try entry("metallum_sparse_solid_tile_pipelines"), to: Prepare.self)
+    let targets = unsafeBitCast(try entry("metallum_sparse_solid_tile_targets"), to: Targets.self)
+    let formats = unsafeBitCast(try entry("metallum_sparse_solid_tile_formats"), to: Formats.self)
+    let begin = unsafeBitCast(try entry("metallum_sparse_solid_tile_begin"), to: Begin.self)
+    let resolve = unsafeBitCast(try entry("metallum_sparse_solid_tile_resolve"), to: Resolve.self)
+    let release = unsafeBitCast(try entry("metallum_release_object"), to: Release.self)
+    func texture(_ format: MTLPixelFormat, _ width: Int = 8, _ height: Int = 2) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
+        descriptor.usage = .renderTarget
+        descriptor.storageMode = .private
+        guard let t = device.makeTexture(descriptor: descriptor) else { throw Failure(description: "Tile test texture") }
+        return t
+    }
+    let color = try texture(.rgba16Float)
+    let depth = try texture(.depth32Float)
+    let mask = try texture(.r8Unorm)
+    guard let programs = prepare(handle(device)), let queue = device.makeCommandQueue(),
+          let buffers = device.makeBuffer(length: 65536, options: .storageModeShared),
+          let output = device.makeBuffer(length: 1536, options: .storageModeShared)
+    else { throw Failure(description: "Tile lighting setup") }
+    defer { release(programs) }
+    guard targets(handle(color), handle(color), handle(depth)) == nil,
+          targets(programs, handle(mask), handle(depth)) == nil,
+          let state = targets(programs, handle(color), handle(depth)) else {
+        throw Failure(description: "Tile lighting target validation")
+    }
+    defer { release(state) }
+    let displayMask = try texture(.r8Unorm, 20, 5)
+    guard let probe = queue.makeCommandBuffer() else { throw Failure(description: "Tile validation command") }
+    for invalid in try [texture(.r8Unorm, 7, 5), texture(.r8Unorm, 20, 1), texture(.rgba8Unorm)] {
+        guard begin(state, handle(probe), handle(color), handle(invalid), handle(depth),
+                    1, 0, 0, 1, 1, 1, 1, 0.25, -1) == nil else {
+            throw Failure(description: "Tile lighting accepted an incompatible reactive mask")
+        }
+    }
+    let wideColor = try texture(.rgba16Float, 20, 5)
+    let wideDepth = try texture(.depth32Float, 20, 5)
+    guard begin(state, handle(probe), handle(wideColor), nil, handle(depth),
+                1, 0, 0, 1, 1, 1, 1, 0.25, -1) == nil,
+          begin(state, handle(probe), handle(color), nil, handle(wideDepth),
+                1, 0, 0, 1, 1, 1, 1, 0.25, -1) == nil else {
+        throw Failure(description: "Tile lighting accepted a mismatched scene or depth")
+    }
+    memset(buffers.contents(), 0, buffers.length)
+    // MetallumLightingParamsV1 at 0, TerrainLocalShadow at 256.
+    let u = buffers.contents().assumingMemoryBound(to: UInt32.self)
+    u[(128 + 8) / 4] = 6
+    u[(192 + 12) / 4] = 64
+    u[(208 + 12) / 4] = 1
+    u[(256 + 240 + 12) / 4] = 1
+    let shader = try device.makeLibrary(source: """
+    #include <metal_stdlib>
+    using namespace metal;
+    vertex float4 triangle(uint id [[vertex_id]]) {
+        return float4(id == 1u ? 3.0 : -1.0, id == 2u ? 3.0 : -1.0, 0.5, 1);
+    }
+    constant bool withMask [[function_constant(0)]];
+    struct Pixel {
+        float4 color [[color(0)]];
+        float reactive [[color(1), function_constant(withMask)]];
+        float4 receiver [[color(2)]];
+        float4 normal [[color(3)]];
+        float4 albedo [[color(4)]];
+        float depth [[depth(any)]];
+    };
+    fragment Pixel surface(float4 p [[position]], constant uint& layer [[buffer(0)]]) {
+        uint x = uint(p.x);
+        if (x >= 3u || (layer == 1u && x == 0u)) discard_fragment();
+        Pixel out{};
+        out.color = float4(0.125, layer == 1u ? 0.75 : 0.25, 0, 0.5);
+        if (withMask) out.reactive = layer == 0u ? 0.2f : 0.8f;
+        // The last layer is behind all previous fragments, including the
+        // surface visible through the hole in the second layer.
+        out.depth = layer == 0u ? 0.5f : (layer == 1u ? 0.75f : 0.125f);
+        out.normal.z = 1;
+        out.receiver.w = layer == 0u ? 1.0f : (x == 1u ? -0.5f : 0.0f);
+        return out;
+    }
+    """, options: nil)
+    let depthDescriptor = MTLDepthStencilDescriptor()
+    depthDescriptor.isDepthWriteEnabled = true
+    depthDescriptor.depthCompareFunction = .greater
+    guard let depthState = device.makeDepthStencilState(descriptor: depthDescriptor) else {
+        throw Failure(description: "Tile lighting depth state")
+    }
+    // No Temporal, fixed Temporal and dynamic Temporal at 40% resolution.
+    for attachment in [nil, mask, displayMask] {
+        let reactive = attachment != nil
+        let d = MTLRenderPipelineDescriptor()
+        let constants = MTLFunctionConstantValues()
+        var withMask = reactive
+        constants.setConstantValue(&withMask, type: .bool, index: 0)
+        d.vertexFunction = shader.makeFunction(name: "triangle")
+        d.fragmentFunction = try shader.makeFunction(name: "surface", constantValues: constants)
+        d.colorAttachments[0].pixelFormat = .rgba16Float
+        if reactive {
+            d.colorAttachments[1].pixelFormat = .r8Unorm
+        }
+        d.depthAttachmentPixelFormat = .depth32Float
+        guard formats(handle(d)) == 1, d.colorAttachments[5].pixelFormat == .invalid,
+              let command = queue.makeCommandBuffer(),
+              let raw = begin(state, handle(command), handle(color), attachment.map { handle($0) },
+                              handle(depth), 1, 0, 0, 1, 1, 1, 1, 0.25, -1),
+              let encoder = Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue() as? MTLRenderCommandEncoder
+        else { throw Failure(description: "Tile encoder creation") }
+        encoder.setRenderPipelineState(try device.makeRenderPipelineState(descriptor: d))
+        encoder.setDepthStencilState(depthState)
+        for var layer in UInt32(0)...2 {
+            encoder.setFragmentBytes(&layer, length: 4, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        for slot in [7, 13, 14, 15, 16, 26, 27, 28, 29, 30] {
+            encoder.setFragmentBuffer(buffers, offset: slot == 16 ? 256 : 0, index: slot)
+        }
+        encoder.setScissorRect(MTLScissorRect(x: 3, y: 0, width: 1, height: 1))
+        guard resolve(programs, raw) < 0, resolve(state, raw) == 1, resolve(state, raw) < 0 else {
+            throw Failure(description: "Tile resolve accepted an unrelated or already resolved encoder")
+        }
+        encoder.endEncoding()
+        guard let blit = command.makeBlitCommandEncoder() else { throw Failure(description: "Tile readback") }
+        for (index, t) in [color, depth, attachment ?? mask].enumerated() where reactive || index < 2 {
+            blit.copy(from: t, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: 8, height: 2, depth: 1), to: output, destinationOffset: index * 512,
+                      destinationBytesPerRow: 256, destinationBytesPerImage: 512)
+        }
+        blit.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { throw Failure(description: "Tile GPU command failed") }
+        for y in 0..<2 {
+            let bytes = output.contents().advanced(by: y * 256)
+            let pixel = bytes.assumingMemoryBound(to: SIMD4<Float16>.self)
+            let z = bytes.advanced(by: 512).assumingMemoryBound(to: Float.self)
+            let r = bytes.advanced(by: 1024).assumingMemoryBound(to: UInt8.self)
+            let expected: [SIMD4<Float16>] = [
+                SIMD4(0.625, 0.25, 0, 0.5), SIMD4(0.375, 0.75, 0, 0.5),
+                SIMD4(0.125, 0.75, 0, 0.5), SIMD4(0, 0, 1, 1)
+            ]
+            for x in 0..<8 {
+                let expectedDepth: Float = x == 0 ? 0.5 : (x < 3 ? 0.75 : 0.25)
+                let expectedMask: UInt8 = x == 0 ? 51 : (x < 3 ? 204 : 0)
+                guard pixel[x] == expected[min(x, 3)], z[x] == expectedDepth, !reactive || r[x] == expectedMask else {
+                    throw Failure(description: "Tile lighting mismatch at \(x), \(y): \(pixel[x]) z=\(z[x])")
+                }
+            }
+        }
+    }
+    print("Terrain tile lighting passed (discard, replacement, fog, empty pixel, depth, alpha, fixed and dynamic masks)")
+}
+
 @main
 private enum TerrainVertexValidation {
     static func main() {
@@ -1789,6 +1963,7 @@ private enum TerrainVertexValidation {
             try validateVertex(device: device, create: create)
             print("Terrain vertex validation passed (Sodium ABI, three vanilla layout variants, raster varyings, and specialized light sidecar and G6)")
             try validateRasterPipelines(device: device, create: create)
+            try validateTileLighting(device, library: library)
             let directory = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
             try validateLocalHighlights(device: device, directory: directory)
             try validateOpaqueMetalOptics(device: device, directory: directory)

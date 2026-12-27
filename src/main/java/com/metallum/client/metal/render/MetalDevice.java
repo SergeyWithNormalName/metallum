@@ -4148,7 +4148,23 @@ public final class MetalDevice implements GpuDeviceBackend {
         }
         int slot = (int) (this.commandEncoder.currentSubmitIndex()
                 % FrameStatePacketRing.SLOT_COUNT);
-        return resources.pair(slot).reactive() != null;
+        FrameState.Extent extent = this.activeRenderExtent;
+        return extent != null && reactiveMaskCovers(resources.pair(slot).reactive(), extent.width(), extent.height());
+    }
+
+    private boolean reactiveMaskCovers(@Nullable MetalGpuTexture mask, int width, int height) {
+        return mask != null && !mask.isClosed() && mask.device() == this
+                && mask.getFormat() == GpuFormat.R8_UNORM && mask.getDepthOrLayers() == 1
+                && mask.getWidth(0) >= width && mask.getHeight(0) >= height;
+    }
+
+    // Decide before choosing tile-only shaders. No mask clear or ring mutation on a declined group.
+    boolean acceptsTileLightingTargets(MetalGpuTexture color, MetalGpuTexture depth) {
+        return color.device() == this && depth.device() == this && !color.isClosed() && !depth.isClosed()
+                && color.getDepthOrLayers() == 1 && depth.getDepthOrLayers() == 1
+                && color.getWidth(0) == depth.getWidth(0) && color.getHeight(0) == depth.getHeight(0)
+                && matchesAdmittedRenderExtent(color.getWidth(0), color.getHeight(0))
+                && (!this.temporalScalingActive || this.isL8ReactiveWorldPassActive());
     }
 
     boolean isL6TemporalWorldPassActive() {
@@ -4652,14 +4668,16 @@ public final class MetalDevice implements GpuDeviceBackend {
                 || latestBindStatus != GiLiveLayout.STATUS_OK) {
             return;
         }
+        if (stats.rejectedCount() != 0L || stats.staleRejects() != 0L) {
+            GiLiveRuntime.reportInvalid("G6 admission telemetry is not clean");
+            return;
+        }
+        if ((stats.readyMask() & 1) == 0 || stats.buildInFlight()) return;
         long accounted = live.accountedBytes();
-        if ((stats.readyMask() & 1) == 0 || stats.buildInFlight()
-                || stats.rejectedCount() != 0L || stats.staleRejects() != 0L
-                || accounted > GiLiveCoordinator.TOTAL_BUDGET_BYTES) {
-            if (stats.rejectedCount() != 0L || stats.staleRejects() != 0L
-                    || accounted > GiLiveCoordinator.TOTAL_BUDGET_BYTES) {
-                GiLiveRuntime.reportInvalid("G6 admission telemetry is not clean");
-            }
+        long retirementReserve = live.nativeRetirementReserveBytes();
+        if (!GiLiveCoordinator.fitsLiveBudgets(accounted, retirementReserve)) {
+            GiLiveRuntime.reportInvalid("G6 memory budget exceeded: resident=" + accounted
+                    + " retirement_reserve=" + retirementReserve);
             return;
         }
         Metallum.LOGGER.info(
@@ -4670,7 +4688,8 @@ public final class MetalDevice implements GpuDeviceBackend {
                         + "transport_dispatches={} cascade_builds={}/{}/{} invalidations={} "
                         + "bindings={} zero_bindings={} field_bindings={} "
                         + "resident_bytes={} staging_bytes={} java_packet_bytes={} "
-                        + "combined_accounted_bytes={} cap_bytes={} dynamic=true "
+                        + "combined_accounted_bytes={} cap_bytes={} "
+                        + "retirement_reserve_bytes={} peak_cap_bytes={} dynamic=true "
                         + "vertex_only=true fragment_texture3d=0 stale=0 rejected=0 status=PASS",
                 this.giLiveDeviceGeneration,
                 submitIndex,
@@ -4682,7 +4701,8 @@ public final class MetalDevice implements GpuDeviceBackend {
                 stats.invalidations(),
                 stats.bindCount(), stats.zeroBindings(), stats.fieldBindings(),
                 stats.residentBytes(), stats.stagingBytes(), GiLiveLayout.JAVA_PACKET_BYTES,
-                accounted, GiLiveCoordinator.TOTAL_BUDGET_BYTES
+                accounted, GiLiveCoordinator.RESIDENT_BUDGET_BYTES,
+                retirementReserve, GiLiveCoordinator.TOTAL_BUDGET_BYTES
         );
         GiLiveRuntime.reportAdmissionReceiptEmitted(
                 this.giLiveDeviceGeneration, submitIndex
@@ -4974,11 +4994,7 @@ public final class MetalDevice implements GpuDeviceBackend {
                 "Temporal resources disappeared during the L8 world pass"
         );
         MetalGpuTexture reactive = resources.pair(slot).reactive();
-        if (reactive == null
-                || reactive.isClosed()
-                || reactive.getFormat() != GpuFormat.R8_UNORM
-                || reactive.getWidth(0) < source.getWidth(0)
-                || reactive.getHeight(0) < source.getHeight(0)) {
+        if (!reactiveMaskCovers(reactive, source.getWidth(0), source.getHeight(0))) {
             throw new IllegalStateException(
                     "Temporal reactive texture is incompatible with the L8 scene attachment"
             );

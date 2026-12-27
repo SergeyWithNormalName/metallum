@@ -226,17 +226,13 @@ final class MetalTransientMemory implements TransientMemory {
 
         GpuBufferSlice result;
         try (MappedView mapped = allocateMapped(totalSize, alignment, usage, minimumAllocation, elementSize)) {
-            long mappedPtr = MemoryUtil.memAddress(mapped.data());
             long offset = 0L;
             for (ByteBuffer buffer : data) {
-                long copyLength = checkedUploadCopyLength(
-                        mapped.slice().length(), offset, buffer.remaining()
-                );
-                MemoryUtil.memCopy(MemoryUtil.memAddress(buffer), mappedPtr + offset, copyLength);
+                int copyLength = copyUpload(mapped.data(), offset, buffer);
                 if (this.workloadTelemetry != null) {
                     this.workloadTelemetry.recordCpuToShared(copyLength);
                 }
-                offset += buffer.remaining();
+                offset += copyLength;
                 offset = Mth.roundToward(offset, alignment);
                 if (offset >= mapped.slice().length()) {
                     break;
@@ -245,6 +241,15 @@ final class MetalTransientMemory implements TransientMemory {
             result = mapped.slice();
         }
         return result;
+    }
+
+    static int copyUpload(ByteBuffer destination, long offset, ByteBuffer source) {
+        // A heap ByteBuffer has no native address. Absolute bulk put handles both kinds
+        // and keeps both cursors intact, including for read-only and sliced sources.
+        int length = source.remaining();
+        checkedUploadCopyLength(destination.remaining(), offset, length);
+        destination.put(destination.position() + (int) offset, source, source.position(), length);
+        return length;
     }
 
     /**
@@ -296,8 +301,7 @@ final class MetalTransientMemory implements TransientMemory {
                 if (gpuBlockAllocator.canAllocateInCurrentBlock(currentBuffer.remaining(), alignment)) {
                     sortedIndices.removeInt(i);
                     try (MappedView view = allocateGpuMapped(currentBuffer.remaining(), alignment, usage)) {
-                        int copyLength = currentBuffer.remaining();
-                        MemoryUtil.memCopy(currentBuffer, view.data());
+                        int copyLength = copyUpload(view.data(), 0L, currentBuffer);
                         if (this.workloadTelemetry != null) {
                             this.workloadTelemetry.recordCpuToShared(copyLength);
                         }
@@ -312,8 +316,7 @@ final class MetalTransientMemory implements TransientMemory {
                 int bufferIndex = sortedIndices.popInt();
                 ByteBuffer currentBuffer = data.get(bufferIndex);
                 try (MappedView view = allocateGpuMapped(currentBuffer.remaining(), alignment, usage)) {
-                    int copyLength = currentBuffer.remaining();
-                    MemoryUtil.memCopy(currentBuffer, view.data());
+                    int copyLength = copyUpload(view.data(), 0L, currentBuffer);
                     if (this.workloadTelemetry != null) {
                         this.workloadTelemetry.recordCpuToShared(copyLength);
                     }

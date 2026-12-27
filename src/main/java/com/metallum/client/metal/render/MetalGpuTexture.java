@@ -106,21 +106,21 @@ final class MetalGpuTexture extends GpuTexture {
                 trackedHazards,
                 label
         );
-        if (MetalNativeBridge.isNullHandle(createdTexture)) {
-            if (signedMetalLabSceneWrite) {
-                // MainTarget's original allocator catches this exact type and tries its next
-                // dimensions with paired depth/views. There is no second color allocation here.
-                throw new GpuOutOfMemoryException("Metal failed to allocate primary signed-delta scene '" + label
-                        + "' (" + width + "x" + height + ")");
-            }
-            throw new IllegalStateException("Metal failed to allocate texture '" + label + "' (" + width + "x" + height + ")");
-        }
-        this.nativeHandle = createdTexture;
+        this.nativeHandle = requireAllocation(createdTexture, label, width, height);
     }
 
     boolean belongsTo(MetalDevice device) { return this.device == device; }
 
     boolean hasSignedMetalLabSceneWrite() { return this.signedMetalLabSceneWrite; }
+
+    static MemorySegment requireAllocation(@Nullable MemorySegment handle, String label, int width, int height) {
+        // MainTarget retries the color/depth pair at a fallback size only for this exception.
+        if (handle == null || handle.address() == 0L) {
+            throw new GpuOutOfMemoryException("Metal failed to allocate texture '" + label
+                    + "' (" + width + "x" + height + ")");
+        }
+        return handle;
+    }
 
     int pixelSize() {
         return this.getFormat().blockSize();
@@ -197,7 +197,15 @@ final class MetalGpuTexture extends GpuTexture {
         this.device.queueResourceRelease(handle);
     }
 
-    void addView() {
+    static void checkMipRange(int available, int base, int count) {
+        if (base < 0 || count <= 0 || base >= available || count > available - base) {
+            throw new IllegalArgumentException("Invalid mip range " + base + "+" + count + " for " + available + " levels");
+        }
+    }
+
+    void addView(int baseMipLevel, int mipLevels) {
+        if (closed) throw new IllegalStateException("Cannot create a view of a closed Metal texture");
+        checkMipRange(getMipLevels(), baseMipLevel, mipLevels);
         this.views++;
     }
 

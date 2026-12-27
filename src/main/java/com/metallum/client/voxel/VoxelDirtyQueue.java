@@ -140,6 +140,7 @@ public final class VoxelDirtyQueue {
     private final long starvationBoundTicks;
     private final Map<BrickKey, PendingBrick> pending = new LinkedHashMap<>();
     private long currentTick;
+    private boolean editsFirst = true;
     private long nextSequence;
     private int highWaterMark;
     private long offered;
@@ -243,7 +244,12 @@ public final class VoxelDirtyQueue {
             return new Drain(List.of(), 0, 0L);
         }
         List<PendingBrick> ordered = new ArrayList<>(this.pending.values());
-        ordered.sort(processingOrder());
+        // Alternate only async packing attempts with work. A teleport refill can age
+        // thousands of entries past the deadline together. An edit must not queue
+        // behind all of them, and a continuous stream of edits must not starve them.
+        boolean preferEdits = submit != null && editsFirst;
+        if (submit != null) editsFirst = !editsFirst;
+        ordered.sort(processingOrder(preferEdits));
         int limit = Math.min(hardLimit, requestedCount);
         List<DirtyBrick> drained = new ArrayList<>(Math.min(limit, ordered.size()));
         long estimatedTotal = 0L;
@@ -392,8 +398,16 @@ public final class VoxelDirtyQueue {
         );
     }
 
-    private Comparator<PendingBrick> processingOrder() {
+    static int compareEdits(Priority left, Priority right) {
+        return Boolean.compare(right == Priority.CRITICAL, left == Priority.CRITICAL);
+    }
+
+    private Comparator<PendingBrick> processingOrder(boolean preferEdits) {
         return (left, right) -> {
+            if (preferEdits && left.priority != right.priority) {
+                int edits = compareEdits(left.priority, right.priority);
+                if (edits != 0) return edits;
+            }
             boolean leftStarved = age(left) >= this.starvationBoundTicks;
             boolean rightStarved = age(right) >= this.starvationBoundTicks;
             if (leftStarved != rightStarved) {

@@ -1,6 +1,7 @@
 package com.metallum.client.gi.source;
 
 import java.util.Objects;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Bounded second-pass gate for G3 direct texels whose rays depend on an occluder in another brick.
@@ -88,7 +89,8 @@ final class GiDirectGeometryReplay {
 
     private final long[] pendingBrickMasks = new long[GiDirectSourceLayout.CASCADE_COUNT];
     private final long[] geometryIndependent = new long[GiDirectSourceLayout.CASCADE_COUNT];
-    private final long[] lastCompleted = new long[GiDirectSourceLayout.CASCADE_COUNT];
+    private final long[] currentGeometryInjections = new long[GiDirectSourceLayout.CASCADE_COUNT];
+    private final long[] nearGeometryReads = new long[GiDirectSourceLayout.BRICKS_PER_CASCADE];
     private long requiredCascadeMask;
     private long affectG6CascadeMask;
     private long pendingAffectG6CascadeMask;
@@ -105,11 +107,15 @@ final class GiDirectGeometryReplay {
         for (int cascade = 0; cascade < this.pendingBrickMasks.length; cascade++) {
             this.pendingBrickMasks[cascade] = 0L;
             this.geometryIndependent[cascade] = 0L;
-            this.lastCompleted[cascade] = 0L;
+            this.currentGeometryInjections[cascade] = 0L;
         }
     }
 
     void rotate(final GiDirectSourceEpoch next, final long preservableCascadeMask) {
+        rotate(next, preservableCascadeMask, false);
+    }
+
+    void rotate(final GiDirectSourceEpoch next, final long preservableCascadeMask, boolean sameNearGrid) {
         Objects.requireNonNull(next, "next");
         if (next.equals(this.epoch)) return;
         long validMask = (1L << GiDirectSourceLayout.CASCADE_COUNT) - 1L;
@@ -132,6 +138,11 @@ final class GiDirectGeometryReplay {
         this.replayQueuedBricks = 0L;
         for (int cascade = 0; cascade < this.pendingBrickMasks.length; cascade++) {
             long bit = 1L << cascade;
+            // On the same physical near grid, individual writes revoke all
+            // earlier injections that could read them before publication.
+            if ((preservableCascadeMask & bit) == 0L && !(sameNearGrid && cascade == 0)) {
+                this.currentGeometryInjections[cascade] = 0L;
+            }
             if ((debt & bit) == 0L) {
                 this.pendingBrickMasks[cascade] = 0L;
                 continue;
@@ -174,6 +185,17 @@ final class GiDirectGeometryReplay {
         if (affectsG6) this.affectG6CascadeMask |= bit;
     }
 
+    void restartNearAfterFailure(GiDirectSourceEpoch expected) {
+        requireEpoch(expected);
+        // Retry keeps the original queue ages. Discard the partially proven
+        // sweep so a second edit cannot turn an uncertain write into a hit.
+        this.pendingBrickMasks[0] = 0L;
+        this.pendingAffectG6CascadeMask &= ~1L;
+        this.geometryIndependent[0] = 0L;
+        this.currentGeometryInjections[0] = 0L;
+        requireCascade(expected, 0, true);
+    }
+
     boolean canBegin(
             final GiDirectSourceEpoch expected,
             final int cascade,
@@ -203,9 +225,9 @@ final class GiDirectGeometryReplay {
         this.affectG6CascadeMask &= ~bit;
         // canBegin requires all primary stamps to match and no queued or in-flight
         // writes. Swift applies the entire batch's geometry, fences textures and
-        // buffers, then injects. The last completed writes therefore saw the final
-        // geometry of this cascade. Frozen validation still replays all 64 bricks.
-        long replay = live ? ~(this.geometryIndependent[cascade] | this.lastCompleted[cascade]) : ALL_BRICKS;
+        // buffers, then injects. Retained successful injections saw every geometry
+        // write in their footprint. Frozen validation still replays all 64 bricks.
+        long replay = live ? ~(this.geometryIndependent[cascade] | this.currentGeometryInjections[cascade]) : ALL_BRICKS;
         this.pendingBrickMasks[cascade] = replay;
         if (affectsG6 && replay != 0L) this.pendingAffectG6CascadeMask |= bit;
         this.replayQueuedBricks = Math.addExact(this.replayQueuedBricks, Long.bitCount(replay));
@@ -226,6 +248,24 @@ final class GiDirectGeometryReplay {
             final int count,
             final int independentMask
     ) {
+        // Without a stamp comparison only the most recent batch can be proven current.
+        completeBatch(completedEpoch, brickIds, count, independentMask, -1);
+    }
+
+    void completeBatch(
+            final GiDirectSourceEpoch completedEpoch,
+            final int[] brickIds,
+            final int count,
+            final int independentMask,
+            final int changedGeometryCascades
+    ) {
+        completeBatch(completedEpoch, brickIds, count, independentMask, changedGeometryCascades, -1L, null);
+    }
+
+    void completeBatch(
+            GiDirectSourceEpoch completedEpoch, int[] brickIds, int count, int independentMask,
+            int changedGeometryCascades, long changedNearGeometry, long @Nullable [] nearReads
+    ) {
         Objects.requireNonNull(completedEpoch, "completedEpoch");
         Objects.requireNonNull(brickIds, "brickIds");
         if (count < 0 || count > brickIds.length) {
@@ -238,17 +278,44 @@ final class GiDirectGeometryReplay {
             GiDirectSourceLayout.validateBrickId(brick);
             int cascade = GiDirectSourceLayout.cascadeForBrickId(brick);
             int local = brick - cascade * GiDirectSourceLayout.BRICKS_PER_CASCADE;
-            if ((touched & (1 << cascade)) == 0) {
-                this.lastCompleted[cascade] = 0L;
+            if ((changedGeometryCascades & ~touched & (1 << cascade)) != 0) {
+                if (cascade == 0 && nearReads != null) {
+                    revokeNearReads(changedNearGeometry);
+                } else {
+                    this.currentGeometryInjections[cascade] = 0L;
+                }
                 touched |= 1 << cascade;
             }
             long bit = 1L << local;
-            this.lastCompleted[cascade] |= bit;
+            if (cascade == 0) this.nearGeometryReads[local] = nearReads == null ? -1L : nearReads[index];
+            this.currentGeometryInjections[cascade] |= bit;
             if ((independentMask & (1 << index)) != 0) this.geometryIndependent[cascade] |= bit;
             else this.geometryIndependent[cascade] &= ~bit;
             this.pendingBrickMasks[cascade] &= ~(1L << local);
             if (this.pendingBrickMasks[cascade] == 0L) {
                 this.pendingAffectG6CascadeMask &= ~(1L << cascade);
+            }
+        }
+    }
+
+    // Do not assume that a ray in another command buffer observed a
+    // blocker before its write completed, even on a single ordered queue.
+    void revokeCrossPacketReads(int[] ids, int count, long otherChanges) {
+        for (int i = 0; i < count; i++) {
+            int id = ids[i];
+            if ((this.nearGeometryReads[id] & otherChanges) != 0L) {
+                this.currentGeometryInjections[0] &= ~(1L << id);
+            }
+        }
+    }
+
+    private void revokeNearReads(long changedNearGeometry) {
+        long previous = this.currentGeometryInjections[0];
+        while (previous != 0L) {
+            int brick = Long.numberOfTrailingZeros(previous);
+            previous &= previous - 1L;
+            if ((this.nearGeometryReads[brick] & changedNearGeometry) != 0L) {
+                this.currentGeometryInjections[0] &= ~(1L << brick);
             }
         }
     }

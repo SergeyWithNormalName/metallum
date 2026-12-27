@@ -6,6 +6,7 @@ import org.joml.Matrix3f;
 import org.joml.Vector3f;
 
 import java.nio.ByteBuffer;
+import java.util.Locale;
 
 /** Static sky-space coverage for the vanilla star quads used by the 26.2 and 26.3 sky renderers. */
 public final class WaterStarReflection {
@@ -34,7 +35,7 @@ public final class WaterStarReflection {
     }
 
     public static String shader() {
-        return """
+        return String.format(Locale.ROOT, """
                 layout(binding = %d) uniform sampler2D %s;
 
                 float metallumWaterStarsV1(vec3 flatRay, vec3 incident, vec3 worldNormal, float roughness) {
@@ -73,7 +74,7 @@ public final class WaterStarReflection {
                     return star * light * clarity * smoothstep(0.025, 0.12, worldRay.y);
                 }
 
-                """.formatted(SLOT, SAMPLER, TILE, INTERIOR, WIDTH, HEIGHT, SAMPLER);
+                """, SLOT, SAMPLER, TILE, INTERIOR, WIDTH, HEIGHT, SAMPLER);
     }
 
     /** Rasterized once per device. Paint each small quad into every neighboring cube face it touches. */

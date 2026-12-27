@@ -6,6 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from zipfile import BadZipFile, ZipFile
@@ -48,6 +49,19 @@ def verify_client(jar: ZipFile, metadata: dict) -> None:
             raise ValueError(f"Inconsistent translations in {folder}")
 
     names = set(jar.namelist())
+    # Swift looks up fallback kernels next to the extracted dylib. Both packaging
+    # and the Java extraction list have to cover every built-in source file.
+    builtins = (ROOT / "src/main/native/pipeline/BuiltinShaders.swift").read_text()
+    sources = set(re.findall(r'case \.\w+: "(Metallum\w+\.metal)"', builtins))
+    if not sources:
+        raise ValueError("Could not identify built-in Metal fallback sources")
+    loader = jar.read("com/metallum/client/metal/render/bridge/NativeLibraryResources.class")
+    for name in sorted(sources | {"MetallumColorGradingCommon.metalh"}):
+        path = f"natives/macos/shaders/{name}"
+        if path not in names or ("/" + path).encode() not in loader:
+            raise ValueError(f"Missing packaged or staged Metal fallback: {name}")
+        if name.startswith("MetallumTerrain") and re.search(rb'^\s*#include\s+"', jar.read(path), re.M):
+            raise ValueError(f"Unresolved local include in terrain fallback: {name}")
 
     def require_class(name: str) -> None:
         if name.replace(".", "/") + ".class" not in names:
@@ -63,6 +77,23 @@ def verify_client(jar: ZipFile, metadata: dict) -> None:
         for group in ("client", "mixins"):
             for mixin in config.get(group, []):
                 require_class(f"{config['package']}.{mixin}")
+
+
+def verify_runtime(jar: ZipFile) -> tuple[bytes, bytes]:
+    """Check the renderer payload without tying an older build to today's art or documentation."""
+    try:
+        backend = jar.read("com/metallum/client/metal/render/MetalBackend.class")
+        dylib = jar.read(DYLIB)
+        metallib = jar.read(METALLIB)
+    except KeyError as error:
+        raise ValueError(f"Incomplete MacLuma renderer: {error}") from error
+    if not backend.startswith(bytes.fromhex("cafebabe")):
+        raise ValueError("Missing MetalBackend class header")
+    if not dylib.startswith(ARM64_MACH_O_HEADER) or dylib[12:16] != MACH_O_DYLIB_TYPE:
+        raise ValueError("Missing a valid ARM64 Mach-O dylib header")
+    if not metallib.startswith(b"MTLB"):
+        raise ValueError("Missing the Metal library header")
+    return dylib, metallib
 
 
 def verify_jar(path: Path, version: str, target: str) -> dict:
@@ -97,12 +128,7 @@ def verify_jar(path: Path, version: str, target: str) -> dict:
                     or cloud_class not in names):
                 raise ValueError(f"{path.name} is missing the stepped cloud mesh integration")
 
-        dylib = jar.read(DYLIB)
-        metallib = jar.read(METALLIB)
-        if not dylib.startswith(ARM64_MACH_O_HEADER) or dylib[12:16] != MACH_O_DYLIB_TYPE:
-            raise ValueError(f"{path.name} is missing a valid ARM64 Mach-O dylib header")
-        if not metallib.startswith(b"MTLB"):
-            raise ValueError(f"{path.name} is missing the Metal library header")
+        dylib, metallib = verify_runtime(jar)
 
     return {
         "file": path.name,

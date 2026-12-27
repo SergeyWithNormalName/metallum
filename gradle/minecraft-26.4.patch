@@ -5817,18 +5817,18 @@ index 29bb3ee1..fc60337e 100644
  
      private static final Map<String, String> EXPECTED_SOURCE_GOLDENS = Map.of(
 -            "sodium-solid-vsh", "83af047d13362557e8e945c9570a8b772b01052bad4269534e1d0c6b59c4a361",
--            "sodium-solid-fsh", "af2abdc49e87d67fba5e19e793f3003c34f756a4e3dbbf436f80f53236db6b1b",
+-            "sodium-solid-fsh", "28f473c605d14141d8c134a9e82c86c232add5197c11106479f1716114296ec8",
 -            "sodium-cutout-vsh", "3bea28882f530466f03f380d5584e0245e9643b3a16ecb79a2b569e535a00e59",
--            "sodium-cutout-fsh", "95b5fd9682fbb57e0d215c693c661478e8cba29df2e48ff8d772b1dca9ecd409",
+-            "sodium-cutout-fsh", "28cc20c0fbe15dd54b23eff08a26435cb2becd062cea8405761f7f8541203295",
 +            "sodium-solid-vsh", "d8f781c35939008a7e3f5862c03a5e9a1e2824026a2e1dc89610034785b23986",
-+            "sodium-solid-fsh", "1d99da5e23101da63e3abdea34854762cbe1fc51db8f3d9e444fcbcb1720273e",
++            "sodium-solid-fsh", "2eb9bc0e9b4af2331c3180cf92d800280f004a9bdf7e802b5a0c7877a44cbe78",
 +            "sodium-cutout-vsh", "59828ebed32c4f101cfe411bd15942f73ffb166e97d4dec01f382ed5546f8c9d",
-+            "sodium-cutout-fsh", "bc09a08972de540cf205f4a81df09e5cc12d4c26d4d45a70dd71054b05b0afec",
++            "sodium-cutout-fsh", "a6a85a9b4ef51efaa4f4d6d097a2755bf6af2991f9e8850cd2d8cf84408e27fb",
              "minecraft-entity-vsh", "2e86ee988677820fd911126fd714656047e2b495699135dbad043e5b3da6a21e",
--            "minecraft-entity-fsh", "67562b5b2307768930686da90f89d178727d320f0726a2c6da05f517c045c558",
-+            "minecraft-entity-fsh", "c5a24f02e4d767c2a79e2a59daf571b75995a9ec6138b6152d3fa7ac5bbdcdb8",
+-            "minecraft-entity-fsh", "5c7b22029a7059624485676677afd844096d130e5cab89bcfdfed476b61f90ea",
++            "minecraft-entity-fsh", "afb0d537d3f0697d1a5259eafd2b27a987cf52184a86f9701fde4332ec95e456",
              "minecraft-end-portal-vsh", "c8690771c9339c3eff43a9dd669f00cd981fb12b99fe3d6febb0563869cf3e44",
-             "minecraft-end-portal-fsh", "0396db4db8afb524d818e27fe16bbf9f39e23020c16a2e894b1f4fd46a4cbf5c"
+             "minecraft-end-portal-fsh", "4e3c87014908533576e9e207d8345c87880f89c484ab4097afc5b5983c3755d9"
      );
 @@ -142,8 +142,7 @@ public final class AdvancedDirectLightingShaderTests {
      private static void testUnderwaterInterfaceSourceContract() throws IOException {
@@ -6308,7 +6308,7 @@ index 0ba487b..f4950bb 100644
 +        if (main < 0 || !source.contains(index) || !source.contains(COLOR) || !source.contains(POSITION)) {
              return null;
          }
-         String uniforms = """
+         String uniforms = String.format(Locale.ROOT, """
 @@ -41,37 +41,18 @@ public final class CloudAppearanceShader {
                      vec4 controls;
                      vec4 rimRadiance;
@@ -6317,7 +6317,7 @@ index 0ba487b..f4950bb 100644
                  } metallumCloudSky;
                  const float metallumCloudOvercastCutoff = %s;
 
-                 """.formatted(SKY_BUFFER_SLOT, Float.toString(OVERCAST_CUTOFF));
+                 """, SKY_BUFFER_SLOT, Float.toString(OVERCAST_CUTOFF));
 -        if (!source.contains(index)) {
 -            if (!source.contains("int index = (gl_VertexIndex / 4) * 3;")) {
 -                return null;
@@ -6386,7 +6386,7 @@ index 0ba487b..f4950bb 100644
 +                        color.rgb = background + contrast;
 +                    }
                  """;
-         return (source.substring(0, main) + """
+         return (source.substring(0, main) + String.format(Locale.ROOT, """
 -                in vec3 metallumCloudLocal;
 -                in vec4 metallumCloudRimRadiance;
 -                flat in vec4 metallumCloudFace;
@@ -6404,7 +6404,7 @@ index 0ba487b..f4950bb 100644
 +                    return metallumMaterialDecodeColor(FogColor);
 +                }
 +
-                 """.formatted(CONTACT_DEPTH_SLOT, CONTACT_DEPTH_TEXTURE, Float.toString(OVERCAST_CUTOFF)) + source.substring(main))
+                 """, CONTACT_DEPTH_SLOT, CONTACT_DEPTH_TEXTURE, Float.toString(OVERCAST_CUTOFF)) + source.substring(main))
                  .replaceFirst("(?m)^#version [^\\r\\n]+", "#version 430 core")
                  .replace(fog, shading);
 diff --git a/src/main/java/com/metallum/mixin/render/CloudRendererAppearanceMixin.java b/src/main/java/com/metallum/mixin/render/CloudRendererAppearanceMixin.java

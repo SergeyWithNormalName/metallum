@@ -26,7 +26,18 @@ public final class GodRayLocalPresetTests {
             throw new AssertionError("Local-ray default or explicit preference failed");
         }
         try {
+            String damaged = "keep=original\nbroken=\\u00G0\n";
+            Files.writeString(config, damaged);
             GodRayLocalPrototypeConfig.setSavedEnabled(!expected);
+            if (!Files.readString(config).equals(damaged) || GodRayLocalPrototypeConfig.savedEnabled() != expected) {
+                throw new AssertionError("Damaged preference changed on disk or in memory");
+            }
+            Files.writeString(config, "keep=original\n");
+            GodRayLocalPrototypeConfig.setSavedEnabled(!expected);
+            String updated = Files.readString(config);
+            if (!updated.contains("keep=original") || !updated.contains("enabled=" + !expected)) {
+                throw new AssertionError("Saving after a repair did not preserve unrelated properties");
+            }
             for (LightingPreset preset : LightingPreset.values()) {
                 if (GodRayLocalPrototypeConfig.requestedFor(preset) == expected
                         || GodRayLocalPrototypeConfig.batchSourcesEnabled() == expected) {

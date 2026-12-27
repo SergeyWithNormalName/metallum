@@ -59,7 +59,9 @@ Put disposable game copies, copied worlds, raw captures and intermediate builds
 under the exported `AGENT_SCRATCH` directory. Write evidence named in the task
 to a separate ignored path such as `run/visual-qa/` before the command returns.
 Run clients in the foreground and wait for all helper processes. The wrapper
-sets `TMPDIR` and `CLANG_MODULE_CACHE_PATH` for the child. For a direct Swift
+sets `TMPDIR` and `CLANG_MODULE_CACHE_PATH` for the child. On macOS, if the checkout
+path contains non-ASCII characters, `TMPDIR` points to the same workspace through
+a temporary ASCII symlink to avoid a Swift driver crash. For a direct Swift
 build use `swiftc -module-cache-path "$CLANG_MODULE_CACHE_PATH" …`, and for
 Clang pass `-fmodules-cache-path="$CLANG_MODULE_CACHE_PATH"` where applicable.
 

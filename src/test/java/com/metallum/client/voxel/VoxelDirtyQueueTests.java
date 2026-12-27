@@ -12,6 +12,7 @@ public final class VoxelDirtyQueueTests {
 
     public static void main(final String[] args) {
         boundedPacking();
+        editsDuringAgedRefill();
         exactLifecycleKey();
         randomizedEquivalence();
         scrollBacklogReproduction(256, 128);
@@ -19,6 +20,25 @@ public final class VoxelDirtyQueueTests {
         scrollBacklogReproduction(3_072, 1_536);
         scrollBacklogReproduction(6_192, 1_008);
         System.out.println("VoxelDirtyQueue exact-discard CPU tests passed");
+    }
+
+    private static void editsDuringAgedRefill() {
+        VoxelDirtyQueue queue = new VoxelDirtyQueue(1024, 8, OptionalLong.empty(), 240);
+        for (int i = 0; i < 768; i++) queue.offer(key(1, 1, i), VoxelDirtyQueue.Priority.NORMAL, 1);
+        queue.advanceTo(300);
+        // Include both a new edit and promotion of an existing refill entry.
+        queue.offer(key(1, 1, 767), VoxelDirtyQueue.Priority.CRITICAL, 1);
+        queue.offer(key(1, 1, 768), VoxelDirtyQueue.Priority.CRITICAL, 1);
+        List<VoxelDirtyQueue.DirtyBrick> processed = new ArrayList<>();
+        queue.packAvailable(64, 0, processed::add);
+        for (int turn = 0; turn < 4; turn++) {
+            queue.packAvailable(64, 1, processed::add);
+        }
+        require(processed.stream().map(VoxelDirtyQueue.DirtyBrick::key).toList().equals(List.of(
+                        key(1, 1, 767), key(1, 1, 0), key(1, 1, 768), key(1, 1, 1))),
+                "a saturated refill must progress alongside edits even with one worker slot");
+        require(queue.size() == 765 && queue.telemetry().processed() == 4,
+                "edit admission must not expand the drain budget or drop work");
     }
 
     private static void boundedPacking() {

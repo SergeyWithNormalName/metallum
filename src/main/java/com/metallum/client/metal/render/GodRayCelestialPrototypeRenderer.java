@@ -4,6 +4,7 @@ import com.metallum.Metallum;
 import com.metallum.client.lighting.EnvironmentDescriptor;
 import com.metallum.client.lighting.GodRayVisibilityDiagnostic;
 import com.metallum.client.lighting.SunShadowFrame;
+import com.metallum.client.lighting.water.WaterCausticsPolicy;
 import com.metallum.client.renderer.style.VisualStyleRuntime;
 import com.metallum.client.metal.render.bridge.MetalNativeBridge;
 import com.metallum.client.metal.render.mtl.MTLBlendFactor;
@@ -130,7 +131,7 @@ final class GodRayCelestialPrototypeRenderer implements AutoCloseable {
         var environment = shadowFrame.environment();
         boolean underwater = environment.medium() == EnvironmentDescriptor.Medium.WATER;
         if (underwater && (VisualStyleRuntime.activeResolvedProfile().water().causticStrength() <= 0.0f
-                || environment.waterSurfaceY() - frameState.currentCameraPosition().y() >= 31.0
+                || environment.waterSurfaceY() - frameState.currentCameraPosition().y() >= WaterCausticsPolicy.FOCUS_END_DEPTH
                 || Math.max(environment.rain(), environment.thunder()) >= 0.98f)) {
             return false;
         }

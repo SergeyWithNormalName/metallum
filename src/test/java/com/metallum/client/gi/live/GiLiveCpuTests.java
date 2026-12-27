@@ -24,6 +24,7 @@ public final class GiLiveCpuTests {
         defaultSchedulerUsesLiveBatchContract();
         nearBurstProtectsSlaWithoutStarvingOuterCascades();
         asynchronousCompletionIsExactBoundedAndRetrySafe();
+        continuationReceiptsRequireTheWholeDisjointGroup();
         drainBudgetDependsOnSourceTicksNotPresentedFrames();
         fullResetPublishesZeroBeforeAnyReadyField();
         incrementalClassesRetainOnlyExactValidCoverage();
@@ -198,11 +199,25 @@ public final class GiLiveCpuTests {
     }
 
     private static void staticQueryBatchFitsLiveAndOrdinaryDiagnosticBudget() {
+        long resident = 32L * 1024 * 1024;
+        long retiring = 16L * 1024 * 1024;
+        require(GiLiveCoordinator.fitsLiveBudgets(resident, retiring)
+                        && !GiLiveCoordinator.fitsLiveBudgets(resident + 1, retiring - 1)
+                        && !GiLiveCoordinator.fitsLiveBudgets(resident, retiring + 1)
+                        && !GiLiveCoordinator.fitsLiveBudgets(resident, Long.MAX_VALUE)
+                        && !GiLiveCoordinator.fitsLiveBudgets(resident, 0)
+                        && !GiLiveCoordinator.fitsLiveBudgets(0, retiring),
+                "resident and retiring G6 memory limits must be checked independently");
         // Allow uncompressed 8-byte references, oversized array headers and owner growth.
         long worstStorage = 16L * 16L * 8L + 32L + 16L * Integer.BYTES + 32L + 32L;
         long charge = GiDirectSourceLayout.STATIC_QUERY_BATCH_ACCOUNTED_BYTES;
         long additionalG3Storage = GiCoarseTopology.CPU_BYTES + 4_833_280L;
-        long completeG3Storage = charge + additionalG3Storage;
+        long nearReadsAndPackets = (64L + 16L + 3L) * Long.BYTES
+                + 3L * 17L * Integer.BYTES + 3L * Long.BYTES + 8L * 32L + 256L
+                + 2L * (4L * 16L * 8L + 16L * 4L + 5L * 32L + 192L);
+        require(GiLiveCoordinator.LIVE_SCHEDULER_GROWTH_BYTES >= nearReadsAndPackets,
+                "live scheduler proof and packet arrays exceed the census");
+        long completeG3Storage = charge + additionalG3Storage + GiLiveCoordinator.LIVE_SCHEDULER_GROWTH_BYTES;
         require(charge >= worstStorage,
                 "G3 batch storage must be charged without assuming compressed references");
         require(GiLiveCoordinator.G2_G3_ACCOUNTED_BYTES == 19_476_392L + completeG3Storage,
@@ -333,6 +348,48 @@ public final class GiLiveCpuTests {
         require(scheduler.telemetry().discarded() == 3L
                         && scheduler.telemetry().staleRejected() == 1L,
                 "late G6 work was double-counted as discarded");
+    }
+
+    private static void continuationReceiptsRequireTheWholeDisjointGroup() {
+        GiLiveEpoch current = epoch(1L, 1L, 1L, 1L, 1L);
+        GiLiveEpoch next = epoch(2L, 2L, 2L, 2L, 2L);
+        var tracker = new GiLiveCompletionTracker();
+        tracker.admit(16, 0, false, 0xffffL, current.version(), 10, 4);
+        require(tracker.canExtend(current, current.version(), 10, 4)
+                        && !tracker.canExtend(next, next.version(), 10, 4)
+                        && !tracker.canExtend(current, next.version(), 10, 4)
+                        && !tracker.canExtend(current, current.version(), 10, 5),
+                "only the same healthy C0 epoch may share a staged packet");
+        expectIllegalArgument(() -> tracker.append(1, 1L), "overlapping continuation");
+        tracker.append(16, 0xffff0000L);
+        require(tracker.canExtend(current, current.version(), 11, 4),
+                "a still-owned packet cannot be retired by an earlier completion");
+        tracker.append(2, 3L << 32);
+        require(!tracker.canExtend(current, current.version(), 11, 4)
+                        && tracker.dispatchCount() == 3 && tracker.batchCount(2) == 2
+                        && tracker.batchMask() == (1L << 34) - 1L,
+                "dispatch ring or exact brick masks changed");
+        expectIllegalArgument(() -> tracker.append(1, Long.MIN_VALUE), "overfilled dispatch ring");
+        require(tracker.classify(current, true, current.version(), 12, 4)
+                        == GiLiveCompletionTracker.State.IN_FLIGHT
+                        && tracker.classify(current, false, current.version(), 12, 4)
+                        == GiLiveCompletionTracker.State.INVALID_COMPLETION
+                        && tracker.classify(current, false, current.version(), 12, 5)
+                        == GiLiveCompletionTracker.State.FAILED_CURRENT
+                        && tracker.classify(current, false, current.version(), 11, 6)
+                        == GiLiveCompletionTracker.State.INVALID_COMPLETION
+                        && tracker.classify(next, false, next.version(), 13, 4)
+                        == GiLiveCompletionTracker.State.STALE_COMPLETION
+                        && tracker.classify(current, false, current.version(), 13, 4)
+                        == GiLiveCompletionTracker.State.COMPLETED_CURRENT,
+                "a missing, failed or stale write must not publish a grouped completion");
+        tracker.clearAccepted();
+        tracker.admit(0, 0, true, 0L, current.version(), 13, 4);
+        require(!tracker.canExtend(current, current.version(), 13, 4), "remap must be exclusive");
+        expectIllegalArgument(() -> tracker.append(1, 1L), "concurrent preparation");
+        tracker.clearAccepted();
+        tracker.admit(1, 1, false, 1L, current.version(), 13, 4);
+        require(!tracker.canExtend(current, current.version(), 13, 4), "outer staging must be exclusive");
     }
 
     private static void asynchronousCompletionIsExactBoundedAndRetrySafe() {

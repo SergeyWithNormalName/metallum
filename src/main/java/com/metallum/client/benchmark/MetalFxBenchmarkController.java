@@ -16,6 +16,7 @@ import com.metallum.client.metalfx.MetalFxUpscaling;
 import com.metallum.client.lighting.AdvancedLight;
 import com.metallum.client.lighting.AdvancedLightRegistry;
 import com.metallum.client.lighting.AdvancedLightingRuntime;
+import com.metallum.client.gi.live.GiLiveCoordinator;
 import com.metallum.client.gi.live.GiLiveLayout;
 import com.metallum.client.gi.live.GiLiveGpuResources;
 import com.metallum.client.gi.live.GiLiveRuntime;
@@ -27,6 +28,8 @@ import com.metallum.client.gi.semantic.GiSemanticTransportFieldView;
 import com.metallum.client.gi.semantic.GiSemanticValidity;
 import com.metallum.client.gi.source.GiDirectSourceLayout;
 import com.metallum.client.gi.source.GiDirectSourceGpuResources;
+import com.metallum.client.gi.source.GiDynamicSourceCollector;
+import com.metallum.client.gi.source.GiEnvironmentSource;
 import com.metallum.client.gi.source.GiStaticSourceSnapshot;
 import com.metallum.client.gi.source.GiStaticSourceState;
 import com.metallum.client.gi.transport.GiTransportRuntime;
@@ -47,6 +50,7 @@ import com.metallum.client.compat.sodium.SodiumTerrainLightPatch;
 import com.metallum.client.compat.sodium.SodiumTerrainStaticShadow;
 import com.mojang.blaze3d.platform.VideoMode;
 import com.mojang.blaze3d.platform.Window;
+import net.minecraft.client.gui.screens.LoadingOverlay;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
@@ -167,6 +171,7 @@ public final class MetalFxBenchmarkController {
     private static final int G6_MATRIX_LATENCY_STATIC_SOURCE = 2;
     private static final int G6_MATRIX_LATENCY_SCROLL = 3;
     private static final int G6_MATRIX_LATENCY_FULL_RESET = 4;
+    private static final int G6_MATRIX_LOCAL_ENVIRONMENT = 5;
     private static final int G6_MATRIX_RECOVERY_TIMEOUT_FRAMES = 180;
     /**
      * A dimension return can finish while late chunk streaming still owns compatible C2 work.
@@ -1030,6 +1035,7 @@ public final class MetalFxBenchmarkController {
     private int g6MatrixStreamTargetOffset;
     private int g6MatrixStreamTargetYOffset;
     private CompletableFuture<Void> g6MatrixResourceReload;
+    private long g6ReloadAwaitingGeneration = -1L;
     private boolean g6MatrixChunkReloadRequested;
     private boolean g6MatrixResourceReloadRequested;
     private String g6MatrixAwaitingRecovery;
@@ -1419,7 +1425,7 @@ public final class MetalFxBenchmarkController {
             }
             this.consecutiveRejectedSourceFrames = 0;
         }
-        String lightingAdmissionFailure = verifyLightingAdmission();
+        String lightingAdmissionFailure = verifyLightingAdmission(minecraft);
         if (lightingAdmissionFailure != null) {
             if (l6Device != null) {
                 l6Device.consumeL6PreparedFrameForPresentedSource(0);
@@ -1485,7 +1491,9 @@ public final class MetalFxBenchmarkController {
             fail(minecraft, "G6 live GI became invalid: " + GiLiveRuntime.invalidReason());
             return;
         }
-        if (GiReceiverRuntime.isFrozenRequested()
+        // A live field can be fully built while an invalid carrier prevents
+        // every terrain draw from sampling it. Report that failure directly.
+        if (GiReceiverRuntime.isRequested()
                 && (GiReceiverRuntime.admission().state()
                 == GiReceiverRuntime.AdmissionState.INVALID
                 || GiReceiverRuntime.admission().carrierSkipCount() != 0L)) {
@@ -4190,7 +4198,7 @@ public final class MetalFxBenchmarkController {
             fail(minecraft, "G6 live GI admission failed: " + GiLiveRuntime.invalidReason());
             return;
         }
-        if (GiReceiverRuntime.isFrozenRequested()
+        if (GiReceiverRuntime.isRequested()
                 && (GiReceiverRuntime.admission().state()
                 == GiReceiverRuntime.AdmissionState.INVALID
                 || GiReceiverRuntime.admission().carrierSkipCount() != 0L)) {
@@ -4345,7 +4353,7 @@ public final class MetalFxBenchmarkController {
         if (this.routeStableFrames >= this.route.stableFrames()
                 && g4SourceReady
                 && !this.routeServerTaskPending.get()) {
-            String lightingAdmissionFailure = verifyLightingAdmission();
+            String lightingAdmissionFailure = verifyLightingAdmission(minecraft);
             if (lightingAdmissionFailure != null) {
                 fail(minecraft, lightingAdmissionFailure);
                 return;
@@ -4396,14 +4404,37 @@ public final class MetalFxBenchmarkController {
      * Makes the renderer's fail-closed behavior explicit to the benchmark.
      * Interactive fallback is safe; using it as a cheaper timing workload is not.
      */
-    private String verifyLightingAdmission() {
+    private String verifyLightingAdmission(final Minecraft minecraft) {
         this.advancedTelemetryRequalificationPending = false;
+        AdvancedLightingRuntime.BenchmarkStatus runtime = AdvancedLightingRuntime.benchmarkStatus();
         BenchmarkLightingAdmission.Decision decision = BenchmarkLightingAdmission.evaluate(
                 this.expectedLightingModel,
                 RendererConfig.lastLoadStatus(),
-                AdvancedLightingRuntime.benchmarkStatus()
+                runtime
         );
         boolean passed = decision.valid();
+        if (this.g6ReloadAwaitingGeneration >= 0L) {
+            if (!passed || decision.generationId() <= this.g6ReloadAwaitingGeneration) {
+                return "G6 resource reload did not present a fresh Advanced generation after the loading overlay";
+            }
+            Metallum.LOGGER.info("METALLUM_BENCHMARK EVENT=GI_G6_RELOAD_ADVANCED status=PASS generation={}",
+                    decision.generationId());
+            this.g6ReloadAwaitingGeneration = -1L;
+        }
+        // During the functional matrix's own pack reload the loading overlay
+        // can be presented between shader preflight and generation activation.
+        // Require a new, fully healthy generation on the very next presentation.
+        if (!passed && this.g6MatrixResourceReload != null && this.advancedAdmissionLogged
+                && this.segmentPhase == SegmentPhase.MEASURE && this.route.g6Matrix() != null
+                && !this.g6MatrixResourceReload.isCompletedExceptionally()
+                && isG6ReloadHandoff(decision, minecraft.gui.overlay() instanceof LoadingOverlay,
+                        runtime.benchmarkBlocker().isEmpty())) {
+            this.g6ReloadAwaitingGeneration = decision.generationId();
+            Metallum.LOGGER.info("METALLUM_BENCHMARK EVENT=GI_G6_RELOAD_ADVANCED status=WAIT "
+                            + "loading_overlay=true previous_generation={} shader_epoch={}",
+                    decision.generationId(), decision.shaderAdmissionEpoch());
+            return null;
+        }
         long nowNanos = System.nanoTime();
         if (passed) {
             boolean requalified = this.advancedTelemetryRequalificationStartedNanos != 0L;
@@ -4481,6 +4512,15 @@ public final class MetalFxBenchmarkController {
                 decision.reason()
         );
         return "benchmark lighting admission failed: " + decision.reason();
+    }
+
+    static boolean isG6ReloadHandoff(
+            BenchmarkLightingAdmission.Decision decision, boolean loadingOverlay, boolean noFrameFailure
+    ) {
+        return loadingOverlay && noFrameFailure && decision.admitted() && !decision.defaultsUsed()
+                && decision.required() == BenchmarkLightingAdmission.RequiredModel.ADVANCED
+                && "advanced".equals(decision.requested()) && "vanilla".equals(decision.resolved())
+                && decision.generationId() >= 0L && decision.l3Active() && decision.l5Active() && decision.l6Active();
     }
 
     private void beginBoundaryCheck(
@@ -4769,7 +4809,7 @@ public final class MetalFxBenchmarkController {
                         || snapshot.buildInFlight()
                         || snapshot.staleRejects() != 0L
                         || snapshot.rejectedCount() != 0L
-                        || snapshot.accountedBytes() > 25_165_824L
+                        || snapshot.accountedBytes() > GiLiveCoordinator.RESIDENT_BUDGET_BYTES
                         || snapshot.fieldGeneration() <= 0L
                         || snapshot.sourceTick() < 0L
                         || !g7Stable
@@ -4801,7 +4841,7 @@ public final class MetalFxBenchmarkController {
                                     + "latest_carrier_safe={} latest_frame_compatible={} "
                                     + "latest_ready_mask={} latest_exact_mask_nonzero={} "
                                     + "latest_field_generation={} latest_source_tick={} "
-                                    + "combined_accounted_bytes={} cap_bytes=25165824 "
+                                    + "combined_accounted_bytes={} cap_bytes={} "
                                     + "block_samples={} block_p95_submits={} "
                                     + "block_p99_submits={} block_sla={} "
                                     + "static_samples={} static_p95_submits={} "
@@ -4830,6 +4870,7 @@ public final class MetalFxBenchmarkController {
                             snapshot.latestTerrainFieldGeneration(),
                             snapshot.latestTerrainSourceTick(),
                             snapshot.accountedBytes(),
+                            GiLiveCoordinator.RESIDENT_BUDGET_BYTES,
                             snapshot.blockSamples(),
                             snapshot.blockP95Submits(),
                             snapshot.blockP99Submits(),
@@ -5769,6 +5810,11 @@ public final class MetalFxBenchmarkController {
             this.l6ProbeEntities.add(probe);
             this.g6MatrixReady = true;
             Metallum.LOGGER.info(
+                    "METALLUM_BENCHMARK EVENT=GI_G6_MATRIX_SOURCES route={} local_emitters_only={} dynamic_emitters={}",
+                    this.route.routeId(), GiEnvironmentSource.localEmittersOnlyRequested(),
+                    GiDynamicSourceCollector.dynamicEmittersRequested()
+            );
+            Metallum.LOGGER.info(
                     "METALLUM_BENCHMARK EVENT=GI_G6_MATRIX_READY route={} "
                             + "held=minecraft:torch entity=minecraft:torch entity_id={} status=PASS",
                     this.route.routeId(), probeId
@@ -5903,15 +5949,28 @@ public final class MetalFxBenchmarkController {
             beginG6MatrixTerrainRecovery(
                     "CHUNK_RELOAD", frame, snapshot, G6_MATRIX_RECEIPT_CHUNK_RELOAD
             );
-        } else if (frame == config.resourceReloadFrame()) {
-            GiLiveRuntime.FinalSnapshot snapshot = requireCleanG6MatrixSnapshot(
-                    minecraft, "RESOURCE_RELOAD"
-            );
+        } else if (frame >= config.resourceReloadFrame() && !this.g6MatrixResourceReloadRequested) {
+            // F3+A can finish before a late chunk publishes its outer lights.
+            // Serialize the next reload behind those writes without moving
+            // the requested frame, recovery deadline or following actions.
+            int requestedFrame = config.resourceReloadFrame();
+            if (g6MatrixPreActionCleanWaitExpired(frame, requestedFrame)) {
+                logG6MatrixPendingRecovery(minecraft, "RESOURCE_RELOAD");
+                fail(minecraft, "G6 matrix action RESOURCE_RELOAD exceeded its bounded pre-action wait");
+                return;
+            }
+            GiLiveRuntime.FinalSnapshot snapshot = cleanG6MatrixSnapshotOrNull();
             if (snapshot == null) return;
+            if (frame > requestedFrame) {
+                Metallum.LOGGER.info("METALLUM_BENCHMARK EVENT=GI_G6_MATRIX_PRE_ACTION_WAIT route={} "
+                                + "action=RESOURCE_RELOAD requested_frame={} measured_frame={} "
+                                + "waited_frames={} ready_mask=7 build_in_flight=false status=PASS",
+                        this.route.routeId(), requestedFrame, frame, frame - requestedFrame);
+            }
             this.g6MatrixResourceReloadRequested = true;
             this.g6MatrixResourceReload = minecraft.reloadResourcePacks();
             beginG6MatrixRecovery(
-                    "RESOURCE_RELOAD", frame, snapshot, G6_MATRIX_LATENCY_FULL_RESET,
+                    "RESOURCE_RELOAD", requestedFrame, snapshot, G6_MATRIX_LATENCY_FULL_RESET,
                     G6_MATRIX_RECEIPT_RESOURCE_RELOAD, false
             );
             captureG6MatrixTerrainRecoveryBaseline(snapshot);
@@ -6353,6 +6412,11 @@ public final class MetalFxBenchmarkController {
         if (action == G6MatrixServerAction.NETHER_RETURN
                 && !restoreG6MatrixSourcesAfterDimension(minecraft)) return;
         logG6MatrixServerAction(action);
+        if (this.g6MatrixRecoveryLatencyClass == G6_MATRIX_LOCAL_ENVIRONMENT) {
+            // The server clock and weather are now visible on the client. Only a
+            // subsequent terrain draw can prove that GI survived the transition.
+            captureG6MatrixTerrainBinding(GiLiveRuntime.finalSnapshot());
+        }
         this.g6MatrixAwaitingClientAction = null;
         this.g6MatrixCompletedServerAction = null;
         this.g6MatrixRecoveryActionVisible = true;
@@ -6453,7 +6517,7 @@ public final class MetalFxBenchmarkController {
 
     private void pollG6MatrixResourceReload(final Minecraft minecraft) {
         CompletableFuture<Void> reload = this.g6MatrixResourceReload;
-        if (reload == null || !reload.isDone()) return;
+        if (reload == null || !reload.isDone() || this.g6ReloadAwaitingGeneration >= 0L) return;
         try {
             reload.join();
         } catch (RuntimeException exception) {
@@ -6525,16 +6589,20 @@ public final class MetalFxBenchmarkController {
     private void captureG6MatrixTerrainRecoveryBaseline(
             final GiLiveRuntime.FinalSnapshot baseline
     ) {
+        captureG6MatrixTerrainBinding(baseline);
+        this.g6MatrixRecoveryDeadline = Math.addExact(
+                this.g6MatrixRecoveryRequestedFrame,
+                G6_MATRIX_TERRAIN_RECOVERY_TIMEOUT_FRAMES
+        );
+    }
+
+    private void captureG6MatrixTerrainBinding(final GiLiveRuntime.FinalSnapshot baseline) {
         this.g6MatrixRecoveryRequiresTerrainBinding = true;
         this.g6MatrixRecoveryTerrainSubmit = baseline.latestTerrainSubmitIndex();
         this.g6MatrixRecoveryTerrainDeviceGeneration =
                 baseline.latestTerrainDeviceGeneration();
         this.g6MatrixRecoveryTerrainFieldGeneration = baseline.latestTerrainFieldGeneration();
         this.g6MatrixRecoveryTerrainSourceTick = baseline.latestTerrainSourceTick();
-        this.g6MatrixRecoveryDeadline = Math.addExact(
-                this.g6MatrixRecoveryRequestedFrame,
-                G6_MATRIX_TERRAIN_RECOVERY_TIMEOUT_FRAMES
-        );
     }
 
     private String g6MatrixRecoveryName(final G6MatrixServerAction action) {
@@ -6574,9 +6642,9 @@ public final class MetalFxBenchmarkController {
             // predeclare that exact attribution instead of waiting on a BLOCK sample that cannot
             // honestly describe this mutation.
             case LAVA_APPLY, LAVA_REMOVE -> G6_MATRIX_LATENCY_STATIC_SOURCE;
-            // Time/weather rotates the global environment input for every G3/G6 brick. It keeps
-            // the full-volume recovery class even though compatible visible history is retained.
-            case DAY, NIGHT, RAIN, CLEAR -> G6_MATRIX_LATENCY_FULL_RESET;
+            // Only the sky-enabled source model injects time and weather into every brick.
+            case DAY, NIGHT, RAIN, CLEAR -> GiEnvironmentSource.localEmittersOnlyRequested()
+                    ? G6_MATRIX_LOCAL_ENVIRONMENT : G6_MATRIX_LATENCY_FULL_RESET;
             case STREAM -> G6_MATRIX_LATENCY_SCROLL;
             case TELEPORT, TELEPORT_RETURN, NETHER_ENTER, NETHER_RETURN ->
                     G6_MATRIX_LATENCY_FULL_RESET;
@@ -6604,7 +6672,7 @@ public final class MetalFxBenchmarkController {
             case G6_MATRIX_LATENCY_BLOCK -> snapshot.blockSamples();
             case G6_MATRIX_LATENCY_STATIC_SOURCE -> snapshot.staticSourceSamples();
             case G6_MATRIX_LATENCY_SCROLL -> snapshot.scrollSamples();
-            case G6_MATRIX_LATENCY_FULL_RESET -> snapshot.fullResetSamples();
+            case G6_MATRIX_LATENCY_FULL_RESET, G6_MATRIX_LOCAL_ENVIRONMENT -> snapshot.fullResetSamples();
             default -> -1L;
         };
     }
@@ -6615,6 +6683,7 @@ public final class MetalFxBenchmarkController {
             case G6_MATRIX_LATENCY_STATIC_SOURCE -> "STATIC_SOURCE";
             case G6_MATRIX_LATENCY_SCROLL -> "SCROLL";
             case G6_MATRIX_LATENCY_FULL_RESET -> "FULL_RESET";
+            case G6_MATRIX_LOCAL_ENVIRONMENT -> "LOCAL_ENVIRONMENT";
             default -> "NONE";
         };
     }
@@ -6627,6 +6696,15 @@ public final class MetalFxBenchmarkController {
     ) {
         return baselineGeneration >= 0L && currentGeneration > baselineGeneration
                 && sampleBefore >= 0L && sampleAfter == sampleBefore + 1L;
+    }
+
+    static boolean g6MatrixLocalEnvironmentStable(
+            long baselineGeneration, long currentGeneration, long resetBefore, long resetAfter
+    ) {
+        // Unrelated source metadata may advance the field. A new global
+        // rebuild, lost generation or missing receipt is a regression here.
+        return baselineGeneration > 0L && currentGeneration >= baselineGeneration
+                && resetBefore >= 0L && resetBefore == resetAfter;
     }
 
     static boolean g6MatrixOrbitStable(
@@ -6763,9 +6841,18 @@ public final class MetalFxBenchmarkController {
         long sampleCount = g6MatrixLatencySamples(
                 snapshot, this.g6MatrixRecoveryLatencyClass
         );
-        boolean requiresMutationEvidence =
+        boolean trackSamples =
                 this.g6MatrixRecoveryLatencyClass != G6_MATRIX_LATENCY_NONE;
-        if (requiresMutationEvidence && !g6MatrixMutationRecovered(
+        if (this.g6MatrixRecoveryLatencyClass == G6_MATRIX_LOCAL_ENVIRONMENT) {
+            if (!this.g6MatrixRecoveryRequiresTerrainBinding
+                    || !g6MatrixLocalEnvironmentStable(
+                            this.g6MatrixRecoveryFieldGeneration, snapshot.fieldGeneration(),
+                            this.g6MatrixRecoverySampleCount, sampleCount)) {
+                fail(minecraft, "G6 local emitter matrix lost stable coverage after "
+                        + this.g6MatrixAwaitingRecovery);
+                return;
+            }
+        } else if (trackSamples && !g6MatrixMutationRecovered(
                 this.g6MatrixRecoveryFieldGeneration, snapshot.fieldGeneration(),
                 this.g6MatrixRecoverySampleCount, sampleCount
         )) return;
@@ -6781,7 +6868,7 @@ public final class MetalFxBenchmarkController {
                     snapshot.latestTerrainFrameCompatible(),
                     snapshot.latestTerrainExactMaskNonzero()
             )) return;
-            if (requiresMutationEvidence) {
+            if (trackSamples) {
                 Metallum.LOGGER.info(
                         "METALLUM_BENCHMARK EVENT=GI_G6_MATRIX_RECOVERY route={} action={} "
                                 + "requested_frame={} measured_frame={} baseline_generation={} "
@@ -7279,6 +7366,7 @@ public final class MetalFxBenchmarkController {
         this.g6MatrixStreamTargetYOffset = 0;
         this.g6MatrixResourceReload = null;
         this.g6MatrixChunkReloadRequested = false;
+        this.g6ReloadAwaitingGeneration = -1L;
         this.g6MatrixResourceReloadRequested = false;
         this.g6MatrixAwaitingRecovery = null;
         this.g6MatrixRecoveryFieldGeneration = -1L;

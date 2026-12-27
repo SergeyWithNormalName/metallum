@@ -26,7 +26,7 @@ final class SodiumNativePreflight implements AutoCloseable {
     private Path cacheDirectory;
     private String currentDigest;
     private static final Pattern ARCHIVE = Pattern.compile(
-            "pso-v2-arm64-[A-Za-z0-9]+-([a-f0-9]{64})-[A-Za-z0-9]+-[0-9]+-[0-9]+[.][0-9]+[.][0-9]+[.]metallib");
+            "pso-v2-arm64-[A-Za-z0-9]+-([a-f0-9]{64})-[A-Za-z0-9]+-[0-9]+-[0-9]+[.][0-9]+[.][0-9]+(?:-part[12])?[.]metallib");
 
     private SodiumNativePreflight(MetalDevice device) {
         this.device = device;
@@ -71,9 +71,8 @@ final class SodiumNativePreflight implements AutoCloseable {
                 }
                 librarySha = digest.digest();
             }
-            digest.update(jarSha);
             cacheDirectory = loader.getGameDir().resolve(".cache/metallum/metal-pso-v1").toAbsolutePath();
-            currentDigest = HexFormat.of().formatHex(digest.digest(librarySha));
+            currentDigest = archiveKey(digest, jarSha, librarySha, device.terrainAuthoredLabPbr());
             return MetalNativeBridge.beginPreflightBinaryArchive(device.metalDeviceHandle(),
                     cacheDirectory.toString(), currentDigest);
         } catch (IOException | NoSuchAlgorithmException | SecurityException unavailable) {
@@ -82,23 +81,34 @@ final class SodiumNativePreflight implements AutoCloseable {
         }
     }
 
-    /** Keep the current build and seven recent rollback archives. Never scan recursively. */
+    static String archiveKey(MessageDigest digest, byte[] jarSha, byte[] librarySha, boolean authoredLabPbr) {
+        // A pack reload can change the LabPBR function constant. Appending the new
+        // fragment variants to a loaded base archive can fail Metal serialization.
+        digest.update(jarSha);
+        digest.update((byte) (authoredLabPbr ? 1 : 0));
+        return HexFormat.of().formatHex(digest.digest(librarySha));
+    }
+
+    /** Keep up to eight archives including the active family's supplemental files. */
     static void trimArchives(Path directory, String active) throws IOException {
         if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) return;
-        record Archive(Path file, FileTime modified) {}
-        var old = new ArrayList<Archive>();
+        record Archive(Path file, FileTime modified, boolean current) {}
+        var archives = new ArrayList<Archive>();
         boolean published = false;
         try (var files = Files.newDirectoryStream(directory, "pso-v2-arm64-*.metallib")) {
             for (Path file : files) {
                 var match = ARCHIVE.matcher(file.getFileName().toString());
                 if (!match.matches() || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
-                if (match.group(1).equals(active)) published = true;
-                else old.add(new Archive(file, Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS)));
+                boolean current = match.group(1).equals(active);
+                published |= current;
+                archives.add(new Archive(file, Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS), current));
             }
         }
-        if (!published || old.size() <= 7) return;
-        old.sort(Comparator.comparing(Archive::modified).reversed().thenComparing(Archive::file));
-        for (int i = 7; i < old.size(); i++) Files.deleteIfExists(old.get(i).file());
+        if (!published || archives.size() <= 8) return;
+        // The same JAR digest can be present for multiple OS builds or GPUs.
+        archives.sort(Comparator.comparing(Archive::current).thenComparing(Archive::modified)
+                .reversed().thenComparing(Archive::file));
+        for (int i = 8; i < archives.size(); i++) Files.deleteIfExists(archives.get(i).file());
     }
 
     @Override

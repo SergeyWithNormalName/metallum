@@ -31,6 +31,7 @@ import com.metallum.client.metal.render.mtl.MTLHazardTrackingMode;
 import com.metallum.client.metal.render.mtl.MTLResourceOptions;
 import com.metallum.client.metal.render.mtl.MTLStorageMode;
 import com.metallum.client.metal.render.mtl.MTLPixelFormat;
+import com.mojang.blaze3d.GpuOutOfMemoryException;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.BlendFunction;
@@ -139,6 +140,15 @@ public final class MetalRuntimeTests {
 
     private static void testPreflightArchiveRetention() {
         try {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] jar = {1}, library = {2};
+            String basic = SodiumNativePreflight.archiveKey(digest, jar, library, false);
+            String authored = SodiumNativePreflight.archiveKey(digest, jar, library, true);
+            require(!basic.equals(authored)
+                            && basic.equals(SodiumNativePreflight.archiveKey(digest, jar, library, false))
+                            && !basic.equals(SodiumNativePreflight.archiveKey(digest, new byte[]{3}, library, false))
+                            && !basic.equals(SodiumNativePreflight.archiveKey(digest, jar, new byte[]{3}, false)),
+                    "Preflight archive must track the JAR, shader library and LabPBR specialization");
             var dir = java.nio.file.Files.createTempDirectory("macluma-pso-");
             var archives = new ArrayList<java.nio.file.Path>();
             for (int i = 0; i < 10; i++) {
@@ -153,11 +163,26 @@ public final class MetalRuntimeTests {
             SodiumNativePreflight.trimArchives(dir, "0".repeat(64));
             for (int i = 0; i < archives.size(); i++) {
                 require(java.nio.file.Files.exists(archives.get(i)) == (i == 0 || i >= 3), "wrong rollback archive retained");
+            }
+            String stem = archives.getFirst().getFileName().toString().replace(".metallib", "");
+            var firstPart = java.nio.file.Files.createFile(dir.resolve(stem + "-part1.metallib"));
+            var secondPart = java.nio.file.Files.createFile(dir.resolve(stem + "-part2.metallib"));
+            var unrelated = java.nio.file.Files.createFile(dir.resolve(stem + "-part3.metallib"));
+            for (var path : List.of(firstPart, secondPart, unrelated)) {
+                java.nio.file.Files.setLastModifiedTime(path, java.nio.file.attribute.FileTime.fromMillis(0));
+            }
+            SodiumNativePreflight.trimArchives(dir, "0".repeat(64));
+            for (int i = 0; i < archives.size(); i++) {
+                require(java.nio.file.Files.exists(archives.get(i)) == (i == 0 || i >= 5),
+                        "supplemental archives exceeded the eight-file cache limit");
                 java.nio.file.Files.deleteIfExists(archives.get(i));
             }
+            java.nio.file.Files.delete(firstPart);
+            java.nio.file.Files.delete(secondPart);
+            java.nio.file.Files.delete(unrelated);
             java.nio.file.Files.delete(foreign);
             java.nio.file.Files.delete(dir);
-        } catch (java.io.IOException failure) {
+        } catch (java.io.IOException | java.security.NoSuchAlgorithmException failure) {
             throw new AssertionError(failure);
         }
     }
@@ -171,6 +196,9 @@ public final class MetalRuntimeTests {
         testDestructionQueueToleratesReentrantRotation();
         testDestructionQueueSpreadsBurst();
         testDestructionQueueClose();
+        testTextureAllocationFailure();
+        testResourceRanges();
+        testMultiDrawRanges();
         testClosedBufferRetainsHandleUntilDeferredRelease();
         testCpuVisibleSodiumIndirectResizeSlice();
         testTexelViewCacheReuseAndInvalidation();
@@ -1225,6 +1253,74 @@ public final class MetalRuntimeTests {
         require(executions[0] == 4, "destruction backlog did not continue on the next frame");
         queue.close();
         require(executions[0] == 5, "close did not drain the remaining destruction backlog");
+    }
+
+    private static void testTextureAllocationFailure() {
+        for (MemorySegment missing : new MemorySegment[]{null, MemorySegment.NULL}) {
+            try {
+                MetalGpuTexture.requireAllocation(missing, "scene", 3024, 1898);
+                throw new AssertionError("Null Metal texture allocation was accepted");
+            } catch (GpuOutOfMemoryException expected) {
+                require(expected.getMessage().contains("scene") && expected.getMessage().contains("3024x1898"),
+                        "Texture allocation failure lost the attempted target");
+            }
+        }
+        MemorySegment handle = MemorySegment.ofAddress(0x51A7E0L);
+        require(MetalGpuTexture.requireAllocation(handle, "fallback", 854, 480) == handle,
+                "Successful fallback allocation changed the texture handle");
+    }
+
+    private static void testResourceRanges() {
+        MetalCommandEncoder.checkBlitRegion(64, 8, 48, 6, 16, 2);
+        MetalCommandEncoder.checkBlitRegion(64, 8, 64, 8, 0, 0);
+        expectIllegalArgument(() -> MetalCommandEncoder.checkBlitRegion(64, 8, -1, 0, 16, 2));
+        expectIllegalArgument(() -> MetalCommandEncoder.checkBlitRegion(64, 8, 0, -1, 16, 2));
+        expectIllegalArgument(() -> MetalCommandEncoder.checkBlitRegion(64, 8, 0, 0, -1, -1));
+        expectIllegalArgument(() -> MetalCommandEncoder.checkBlitRegion(64, 8, Integer.MAX_VALUE, 0, 16, 2));
+        expectIllegalArgument(() -> MetalCommandEncoder.checkBlitRegion(64, 8, 48, 7, 16, 2));
+        MetalCommandEncoder.checkBufferRange(128, 8, 120);
+        MetalCommandEncoder.checkBufferRange(128, 128, 0);
+        expectIllegalArgument(() -> MetalCommandEncoder.checkBufferRange(128, -1, 8));
+        expectIllegalArgument(() -> MetalCommandEncoder.checkBufferRange(128, Long.MAX_VALUE, 8));
+        expectIllegalArgument(() -> MetalCommandEncoder.checkBufferRange(128, 8, Long.MAX_VALUE));
+        expectIllegalArgument(() -> MetalCommandEncoder.checkBufferRange(128, 8, 121));
+        MetalGpuTexture.checkMipRange(4, 0, 4);
+        MetalGpuTexture.checkMipRange(4, 3, 1);
+        expectIllegalArgument(() -> MetalGpuTexture.checkMipRange(4, -1, 1));
+        expectIllegalArgument(() -> MetalGpuTexture.checkMipRange(4, 0, -1));
+        expectIllegalArgument(() -> MetalGpuTexture.checkMipRange(4, 1, 0));
+        expectIllegalArgument(() -> MetalGpuTexture.checkMipRange(4, 1, Integer.MAX_VALUE));
+        expectIllegalArgument(() -> MetalGpuTexture.checkMipRange(4, 3, 2));
+        require(MetalGpuBuffer.checkedAllocationSize(1L, true) == 16L
+                        && MetalGpuBuffer.checkedAllocationSize(16L, true) == 16L
+                        && MetalGpuBuffer.checkedAllocationSize(Integer.MAX_VALUE, false) == 1L << 31,
+                "Buffer alignment or private storage range changed");
+        expectIllegalArgument(() -> MetalGpuBuffer.checkedAllocationSize(Integer.MAX_VALUE, true));
+        expectIllegalArgument(() -> MetalGpuBuffer.checkedAllocationSize(Long.MAX_VALUE, false));
+        expectIllegalArgument(() -> MetalGpuBuffer.checkedAllocationSize(-16L, false));
+    }
+
+    private static void testMultiDrawRanges() {
+        var packed = java.nio.IntBuffer.allocate(16).position(4).limit(10);
+        require(MetalRenderPass.checkedDrawStart(packed, 2, 3) == 4
+                        && MetalRenderPass.checkedDrawStart(packed, 3, 2) == 4
+                        && MetalRenderPass.checkedDrawStart(packed, 6, 1) == 4
+                        && packed.position() == 4 && packed.limit() == 10,
+                "Multi-draw ignored or changed the selected command range");
+        expectIllegalArgument(() -> MetalRenderPass.checkedDrawStart(packed, -1, 1));
+        expectIllegalArgument(() -> MetalRenderPass.checkedDrawStart(packed, 3, 3));
+        expectIllegalArgument(() -> MetalRenderPass.checkedDrawStart(packed, Integer.MAX_VALUE, 2));
+        var direct = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder());
+        var swapped = ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN;
+        require(!MetalRenderPass.nativeDrawParameters(packed)
+                        && MetalRenderPass.nativeDrawParameters(direct.asIntBuffer().asReadOnlyBuffer())
+                        && !MetalRenderPass.nativeDrawParameters(direct.order(swapped).asIntBuffer()),
+                "Only direct native-order draw arrays can cross the Metal bridge");
+        require(MetalRenderPass.requiredIndirectCommandBytes(2, 32L, 16) == 32L
+                        && MetalRenderPass.requiredIndirectCommandBytes(0, 0L, 16) == 0L,
+                "Indirect command length at an exact boundary");
+        expectIllegalArgument(() -> MetalRenderPass.requiredIndirectCommandBytes(2, 31L, 16));
+        expectIllegalArgument(() -> MetalRenderPass.requiredIndirectCommandBytes(Integer.MAX_VALUE, 32L, 16));
     }
 
     private static void testClosedBufferRetainsHandleUntilDeferredRelease() {

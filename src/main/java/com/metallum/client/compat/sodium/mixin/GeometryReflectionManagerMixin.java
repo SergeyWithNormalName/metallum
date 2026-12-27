@@ -221,6 +221,7 @@ abstract class GeometryReflectionManagerMixin implements GeometryReflectionAcces
             if (GeometryReflectionRuntime.sourceActive() && task != null && task.getRenderSection() == section) {
                 long key = section.getPosition().asLong();
                 var owner = (GeometryReflectionAccess.Section)section;
+                owner.metallum$noteTerrainMeshTask(time);
                 var access = (GeometryReflectionAccess.Task)task;
                 if (!section.isDisposed() && this.renderSections.hasSectionConsistent(key)
                         && this.renderSections.getConsistent(key) == section && owner.metallum$geometryWorld() == this.level
@@ -486,6 +487,10 @@ abstract class GeometryReflectionManagerMixin implements GeometryReflectionAcces
                 }
                 continue;
             }
+            // Sodium accepts at most one mesh per section and submit time. A
+            // second task would take ownership of lighting data even if Sodium
+            // discarded its geometry. Leave the page eligible for the next frame.
+            if (((GeometryReflectionAccess.Section)section).metallum$hasTerrainMeshTaskAt(this.frame)) continue;
             if (meshBudget == 0) continue;
             if (ChunkUpdateTypes.isSort(section.getPendingUpdate())) continue;
             if (ordinaryAttempts != null) ordinaryAttempts.add(key);

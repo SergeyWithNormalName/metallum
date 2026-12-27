@@ -31,6 +31,9 @@ audits avoid changing the installed mod, settings or saves.
 - Run `./gradlew check` on the configured development Mac. Some tasks need
   Metal, local game settings and a hash-verified fixture. Run focused tests
   while iterating. A successful package alone says nothing about test results.
+- For normal development deliveries, always install the latest verified
+  26.4 build in `26.4 Metal` unless the user requests otherwise. Keep
+  intermediate candidates and audit runs isolated.
 - `./compile.command` builds **Minecraft 26.4 release** with Sodium
   0.9.4+mc26.4 in isolation and installs in ElyPrismLauncher
   `26.4 Metal/minecraft/mods/`. For an independently verified release JAR

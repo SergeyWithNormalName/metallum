@@ -985,6 +985,12 @@ def verify_java_sources(root: Path) -> None:
     require(render_pass.count("rejectAlternateCompactPositionCarrierDraw(")
             == len(alternate_routes) + 1,
             "G5 alternate draw-route guard count changed unexpectedly")
+    for multi_draw in (
+        "void multiDraw(@NonNull IntBuffer drawParameters",
+        "void multiDraw(@NonNull IntBuffer firstVertices",
+    ):
+        require("draw(" in extract_braced_declaration(render_pass, multi_draw),
+                "non-indexed batch draws must delegate to the guarded draw route")
     compiled_pipeline = text(
         root,
         "src/main/java/com/metallum/client/metal/render/MetalCompiledRenderPipeline.java",

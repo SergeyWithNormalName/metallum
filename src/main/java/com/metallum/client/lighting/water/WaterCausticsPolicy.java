@@ -21,7 +21,8 @@ public final class WaterCausticsPolicy {
     public static final float WATER_IOR = 1.3333333f;
     public static final float ETA = AIR_IOR / WATER_IOR; // 0.75f
     public static final float ETA_SQUARED = ETA * ETA;   // 0.5625f
-    public static final float DEPTH_ATTENUATION_SIGMA = 0.08f;
+    public static final float FOCUS_FADE_DEPTH = 12.0f;
+    public static final float FOCUS_END_DEPTH = 30.0f;
     public static final float CAUSTIC_CONTRAST = 1.25f;
     public static final float CAUSTIC_MEAN_FOCUS = 0.85f;
     public static final float MIN_CAUSTIC_GAIN = 0.45f;
@@ -181,12 +182,13 @@ public final class WaterCausticsPolicy {
         );
     }
 
-    /** Physical exponential depth attenuation: exp(-sigma * depth). */
+    /** Vertical range of focused light, shared with the shaft pass in MetallumWaterWaveCommon.h. */
     public static float evaluateDepthAttenuation(final float depth) {
         if (depth <= 0.0f || Float.isNaN(depth) || Float.isInfinite(depth)) {
             return 0.0f;
         }
-        return (float) Math.exp(-DEPTH_ATTENUATION_SIGMA * depth);
+        float t = Math.clamp((depth - FOCUS_FADE_DEPTH) / (FOCUS_END_DEPTH - FOCUS_FADE_DEPTH), 0.0f, 1.0f);
+        return 1.0f - t * t * (3.0f - 2.0f * t);
     }
 
     /** Evaluates receiver normal orientation factor against incoming refracted light ray. */

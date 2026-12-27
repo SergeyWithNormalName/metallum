@@ -100,8 +100,10 @@ inline float4 resolveTerrainHybridSurface(
     const float2 halfPixel = pixel * float2(extent) / float2(sceneExtent) - 0.5f;
     const int2 base = int2(floor(halfPixel));
     const float2 phase = fract(halfPixel);
-    const float2 fraction = mix(phase, phase * phase * (3.0f - 2.0f * phase),
-            kind == 1u ? smoothstep(5.0f, 24.0f, depth) * 0.78f : 0.0f);
+    // Horizontal shoreline detail benefits from sharpening along X. In Y,
+    // shifting a thin bank between rows must preserve its integrated light.
+    const float2 fraction = float2(mix(phase.x, smoothstep(0.0f, 1.0f, phase.x),
+            kind == 1u ? smoothstep(5.0f, 24.0f, depth) * 0.78f : 0.0f), phase.y);
     const float inverseDepth = 1.0f / depth;
     const float2 slope = float2(dfdx(inverseDepth), dfdy(inverseDepth)) * float2(sceneExtent) / float2(extent);
     // Center the gather on the four clamped taps, independent of the subpixel

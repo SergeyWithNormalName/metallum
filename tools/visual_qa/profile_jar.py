@@ -5,7 +5,10 @@ from pathlib import Path
 import sys
 import zipfile
 
-from room import LIVE, digest
+if __package__:
+    from .room import LIVE, digest
+else:
+    from room import LIVE, digest
 
 
 def metadata(path):
@@ -18,15 +21,21 @@ def metadata(path):
         return description
 
 
-def verify(candidate, mods):
-    description = metadata(candidate)
-    if description.get("id") != "metallum" or description.get("depends", {}).get("minecraft") != "=26.4":
-        raise ValueError("Expected a MacLuma 26.4 release JAR")
+def installed_jars(mods):
     if not mods.is_dir():
         raise ValueError(f"Missing profile mods directory {mods}")
+    return [p for p in sorted(mods.glob("*.jar")) if not p.name.startswith(".")
+            and p.is_file() and metadata(p).get("id") == "metallum"]
+
+
+def verify(candidate, mods):
+    description = metadata(candidate)
+    dependencies = description.get("depends")
+    if (description.get("id") != "metallum" or not isinstance(dependencies, dict)
+            or dependencies.get("minecraft") != "=26.4"):
+        raise ValueError("Expected a MacLuma 26.4 release JAR")
     # The display version and filename can stay the same across local rebuilds.
-    installed = [p for p in sorted(mods.glob("*.jar")) if not p.name.startswith(".")
-                 and metadata(p).get("id") == "metallum"]
+    installed = installed_jars(mods)
     if len(installed) != 1:
         raise ValueError(f"Expected exactly one MacLuma JAR in {mods}, found {[p.name for p in installed]}")
     candidate_hash = digest(candidate)

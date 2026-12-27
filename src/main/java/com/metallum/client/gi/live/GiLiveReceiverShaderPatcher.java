@@ -4,6 +4,7 @@ import com.metallum.client.gi.receiver.GiReceiverBindingAbi;
 import com.metallum.client.gi.receiver.GiReceiverLayout;
 import com.metallum.client.lighting.shader.EnvironmentShadowBindingAbi;
 
+import java.util.Locale;
 import java.util.Objects;
 import com.metallum.client.renderer.GlobalIlluminationMode;
 import java.util.regex.Matcher;
@@ -234,7 +235,7 @@ public final class GiLiveReceiverShaderPatcher {
                     vec4 cameraFractionAndMinTrans;
                 } metallumGiLiveCamera;
                 """;
-        return ("""
+        return String.format(Locale.ROOT, """
                 out vec4 %s;
                 layout(binding = %d) uniform sampler3D %s;
                 layout(binding = %d) uniform sampler3D %s;
@@ -256,7 +257,7 @@ public final class GiLiveReceiverShaderPatcher {
                     uint words[];
                 } metallumGiFineTopologyC2;
                 %s// %s
-                """).formatted(
+                """,
                 GiReceiverBindingAbi.VARYING,
                 GiReceiverLayout.SH_RED_TEXTURE_SLOT, GiReceiverBindingAbi.SH_RED_SAMPLER,
                 GiReceiverLayout.SH_GREEN_TEXTURE_SLOT, GiReceiverBindingAbi.SH_GREEN_SAMPLER,
@@ -335,7 +336,7 @@ public final class GiLiveReceiverShaderPatcher {
                 : "metallumGiLiveCamera.cameraBlockAndFlags.xyz";
         String cameraRelative = reflectionCoexists ? "metallumCameraBlockRel"
                 : "metallumGiLiveCamera.cameraFractionAndMinTrans.xyz + position";
-        return ("""
+        return String.format(Locale.ROOT, """
                     bool metallumGiCarrierSafe = %1$s.receiverState.y == 1u;
                     uint metallumGiPositionCarrier = ((a_Position.x >> 30u) & 3u)
                             | (((a_Position.y >> 30u) & 3u) << 2u);
@@ -402,7 +403,7 @@ public final class GiLiveReceiverShaderPatcher {
                     if (metallumGiBlendedValid) {
                         %5$s = metallumGiBlended;
                     }
-                """).formatted(
+                """,
                 GiReceiverBindingAbi.PARAMS_BLOCK,
                 priorFace,
                 cameraBlock,
@@ -416,7 +417,7 @@ public final class GiLiveReceiverShaderPatcher {
     private static String cascadeSamples() {
         StringBuilder source = new StringBuilder();
         for (int cascade = 0; cascade < 3; cascade++) {
-            source.append(("""
+            source.append(String.format(Locale.ROOT, """
                     if (metallumGiContractReady
                             && (%1$s.receiverState.x & (1u << %2$d)) != 0u
                             && metallumGiFaceCode != 0u) {
@@ -554,7 +555,7 @@ public final class GiLiveReceiverShaderPatcher {
                             }
                         }
                     }
-                    """).formatted(
+                    """,
                     GiReceiverBindingAbi.PARAMS_BLOCK,
                     cascade,
                     GiReceiverBindingAbi.SH_RED_SAMPLER,

@@ -64,6 +64,7 @@ public final class GeometryReflectionMesh {
         }
     }
 
+    /** Convenience for SOLID streams. Cutouts must supply the accepted pass. */
     public static void append(ByteBuffer source, int sx, int sy, int sz, List<float[]> triangles, int cap) {
         append(source, sx, sy, sz, triangles, cap, true, null);
     }
@@ -72,22 +73,17 @@ public final class GeometryReflectionMesh {
             boolean solidPass, List<QuadSource> provenance) {
         ByteBuffer bytes = source.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         if (bytes.remaining() % QUAD_BYTES != 0) throw new IllegalArgumentException("non-quad compact mesh");
+        // Match MetallumTerrainSurface.h. The material byte also carries surface
+        // and emission tags and cannot tell whether this mesh was alpha-tested.
+        float cutoff = solidPass ? 0f : .5f;
         for (int offset = bytes.position(); offset < bytes.limit(); offset += QUAD_BYTES) {
             if (triangles.size() + 2 > cap) throw new IllegalArgumentException("reflection section triangle cap");
             float[][] v = new float[4][];
             for (int i = 0; i < 4; i++) v[i] = vertex(bytes, offset + i * STRIDE, sx, sy, sz);
             int material = Byte.toUnsignedInt(bytes.get(offset + 18));
             if (provenance != null) provenance.add(new QuadSource(solidPass, material));
-            // The two reserved vine tags still draw as ordinary cutouts. Only the
-            // fruit mask emits so associateOverlays can pair it with the base.
+            // Only the fruit mask emits so associateOverlays can pair it with the base.
             boolean vine = material == SurfaceMaterialPolicy.CAVE_VINE_CARRIER;
-            boolean berryCutout = vine || material == SurfaceMaterialPolicy.GLOW_BERRY_CARRIER;
-            float cutoff = berryCutout ? .5f : switch ((material >>> 1) & 3) {
-                case 1 -> .1f;
-                case 2 -> .5f;
-                case 3 -> 1f;
-                default -> 0f;
-            };
             float emission = vine || SurfaceMaterialPolicy.isIceMaterialCarrier(material)
                     ? 0.0f : ((material >>> 3) & 15) / 15f;
             for (int t = 0; t < 2; t++) {

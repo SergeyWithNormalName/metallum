@@ -563,6 +563,7 @@ public func metallum_MTLRenderCommandEncoder_drawPrimitives(
     _ instanceCount: Int,
     _ baseInstance: Int
 ) {
+    guard firstVertex >= 0, vertexCount > 0, instanceCount > 0, baseInstance >= 0 else { return }
     encoder.drawPrimitives(
         type: primitiveType,
         vertexStart: firstVertex,
@@ -585,7 +586,8 @@ public func metallum_MTLRenderCommandEncoder_drawIndexedPrimitives(
     _ baseInstance: Int
 ) {
     let indexStride = indexType == .uint16 ? 2 : 4
-    guard let indexBuffer = MetallumBufferHandleRegistry.shared.resolveForEncoding(indexBufferHandle),
+    guard indexCount > 0, instanceCount > 0, baseInstance >= 0, indexBufferOffset.isMultiple(of: indexStride),
+          let indexBuffer = MetallumBufferHandleRegistry.shared.resolveForEncoding(indexBufferHandle),
           indexBufferRangeIsValid(
               indexBuffer,
               offset: indexBufferOffset,
@@ -619,7 +621,8 @@ public func metallum_MTLRenderCommandEncoder_multiDrawIndexed(
     _ instanceCount: Int,
     _ baseInstance: Int
 ) {
-    guard let indexBuffer = MetallumBufferHandleRegistry.shared.resolveForEncoding(indexBufferHandle) else {
+    guard drawCount > 0, instanceCount > 0, baseInstance >= 0,
+          let indexBuffer = MetallumBufferHandleRegistry.shared.resolveForEncoding(indexBufferHandle) else {
         return
     }
     let indexStride = indexType == .uint16 ? 2 : 4
@@ -627,7 +630,7 @@ public func metallum_MTLRenderCommandEncoder_multiDrawIndexed(
         let indexCount = Int(indexCounts[i])
         if indexCount > 0 {
             let offset = firstIndexOffsets[i]
-            guard indexBufferRangeIsValid(
+            guard offset.isMultiple(of: indexStride), indexBufferRangeIsValid(
                 indexBuffer,
                 offset: offset,
                 count: indexCount,
@@ -649,6 +652,18 @@ public func metallum_MTLRenderCommandEncoder_multiDrawIndexed(
     }
 }
 
+// Check the last complete command before encoding the first one. Raw Java longs
+// can arrive as large unsigned offsets. Narrow only after validating the range.
+private func validIndirectRange(
+    length: Int, offset: UInt64, drawCount: Int, stride: UInt64, commandBytes: UInt64
+) -> Bool {
+    guard drawCount > 0, offset.isMultiple(of: 4), stride.isMultiple(of: 4),
+          stride >= commandBytes, stride <= UInt64(Int.max), offset <= UInt64(length),
+          commandBytes <= UInt64(length) - offset else { return false }
+    let (span, overflow) = UInt64(drawCount - 1).multipliedReportingOverflow(by: stride)
+    return !overflow && span <= UInt64(length) - offset - commandBytes
+}
+
 @_cdecl("metallum_MTLRenderCommandEncoder_drawIndexedPrimitivesIndirect")
 public func metallum_MTLRenderCommandEncoder_drawIndexedPrimitivesIndirect(
     _ encoder: MTLRenderCommandEncoder,
@@ -661,23 +676,20 @@ public func metallum_MTLRenderCommandEncoder_drawIndexedPrimitivesIndirect(
     _ stride: UInt64
 ) {
     guard let indexBuffer = MetallumBufferHandleRegistry.shared.resolveForEncoding(indexBufferHandle),
-          let indirectBuffer = MetallumBufferHandleRegistry.shared.resolveForEncoding(indirectBufferHandle) else {
+          let indirectBuffer = MetallumBufferHandleRegistry.shared.resolveForEncoding(indirectBufferHandle),
+          validIndirectRange(length: indirectBuffer.length, offset: indirectBufferOffset,
+                             drawCount: drawCount, stride: stride, commandBytes: 20) else {
         return
     }
-    var offset = Int(indirectBufferOffset)
-    for _ in 0..<drawCount {
-        guard offset + 20 <= indirectBuffer.length else {
-            break
-        }
+    for i in 0..<drawCount {
         encoder.drawIndexedPrimitives(
             type: primitiveType,
             indexType: indexType,
             indexBuffer: indexBuffer,
             indexBufferOffset: 0,
             indirectBuffer: indirectBuffer,
-            indirectBufferOffset: offset
+            indirectBufferOffset: Int(indirectBufferOffset) + i * Int(stride)
         )
-        offset += Int(stride)
     }
 }
 
@@ -690,20 +702,17 @@ public func metallum_MTLRenderCommandEncoder_drawPrimitivesIndirect(
     _ drawCount: Int,
     _ stride: UInt64
 ) {
-    guard let indirectBuffer = MetallumBufferHandleRegistry.shared.resolveForEncoding(indirectBufferHandle) else {
+    guard let indirectBuffer = MetallumBufferHandleRegistry.shared.resolveForEncoding(indirectBufferHandle),
+          validIndirectRange(length: indirectBuffer.length, offset: indirectBufferOffset,
+                             drawCount: drawCount, stride: stride, commandBytes: 16) else {
         return
     }
-    var offset = Int(indirectBufferOffset)
-    for _ in 0..<drawCount {
-        guard offset + 16 <= indirectBuffer.length else {
-            break
-        }
+    for i in 0..<drawCount {
         encoder.drawPrimitives(
             type: primitiveType,
             indirectBuffer: indirectBuffer,
-            indirectBufferOffset: offset
+            indirectBufferOffset: Int(indirectBufferOffset) + i * Int(stride)
         )
-        offset += Int(stride)
     }
 }
 

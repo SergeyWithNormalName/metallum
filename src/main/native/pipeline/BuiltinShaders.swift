@@ -15,6 +15,11 @@ enum MetallumBuiltinShaderSet: String, CaseIterable {
     case temporalDiagnostics
     case clusterBuild
     case sparseSolid
+    case terrainEntries
+    case terrainOpaque
+    case terrainTranslucent
+    case terrainShadowCaster
+    case terrainSparse
     // L5 is optional and deliberately does not participate in base renderer warm-up.
     // A missing voxel metallib/source must fail context creation, never Vanilla/L3/L4.
     case voxelOccupancy
@@ -29,13 +34,13 @@ enum MetallumBuiltinShaderSet: String, CaseIterable {
     case radianceClipmap
     case reflectionHiZ
 
-    static var startupMandatory: [Self] {
-        allCases.filter {
-            $0 != .clusterBuild && $0 != .sparseSolid && $0 != .voxelOccupancy && $0 != .dynamicVoxelShadow
-                && $0 != .giField && $0 != .radianceClipmap
-                && $0 != .giTransport && $0 != .reflectionHiZ
-        }
-    }
+    static let startupMandatory: [Self] = [
+        .present, .stylePreview, .hdrEffects, .clear, .sodiumLightPatch, .temporalDiagnostics
+    ]
+
+    static let terrain: [Self] = [
+        .terrainEntries, .terrainOpaque, .terrainTranslucent, .terrainShadowCaster, .terrainSparse
+    ]
 
     var sourceFileName: String {
         switch self {
@@ -47,6 +52,11 @@ enum MetallumBuiltinShaderSet: String, CaseIterable {
         case .temporalDiagnostics: "MetallumTemporalDiagnostics.metal"
         case .clusterBuild: "MetallumClusterBuild.metal"
         case .sparseSolid: "MetallumSparseSolid.metal"
+        case .terrainEntries: "MetallumTerrainEntries.metal"
+        case .terrainOpaque: "MetallumTerrainOpaque.metal"
+        case .terrainTranslucent: "MetallumTerrainTranslucent.metal"
+        case .terrainShadowCaster: "MetallumTerrainShadowCaster.metal"
+        case .terrainSparse: "MetallumTerrainSparse.metal"
         case .voxelOccupancy: "MetallumVoxelOccupancy.metal"
         case .dynamicVoxelShadow: "MetallumDynamicVoxelShadow.metal"
         case .giField: "MetallumGiField.metal"
@@ -131,6 +141,19 @@ enum MetallumBuiltinShaderSet: String, CaseIterable {
             ["miss_pack_and_count", "miss_prefix_clusters", "miss_indirect_args",
              "miss_clear_grouped", "miss_scatter_clusters",
              "sparse_solid_live_compose_vs", "sparse_solid_live_compose_fs"]
+        // Only the selected backend's terrain entry points are requested at runtime.
+        case .terrainEntries:
+            ["terrain_vertex_sodium", "terrain_vertex_vanilla", "terrain_vertex_vanilla_packed"]
+        case .terrainOpaque:
+            ["terrain_fragment_opaque", "terrain_tile_lighting_vertex", "terrain_tile_lighting_fragment"]
+        case .terrainTranslucent:
+            ["terrain_fragment_translucent_dual", "terrain_fragment_translucent_reactive",
+             "terrain_fragment_hiz_water", "terrain_fragment_hiz_opaque"]
+        case .terrainShadowCaster:
+            ["terrain_shadow_vertex_sodium", "terrain_shadow_vertex_vanilla",
+             "terrain_shadow_vertex_vanilla_packed", "terrain_shadow_fragment"]
+        case .terrainSparse:
+            ["terrain_sparse_evaluate"]
         case .voxelOccupancy:
             [
                 "metallum_voxel_apply_v1",
@@ -192,6 +215,7 @@ final class MetallumBuiltinShaderState {
     private let lock = NSLock()
     var precompiledLoadAttempted = false
     var precompiledLibrary: MTLLibrary?
+    var precompiledTerrainEntries: Set<String> = []
     var reflectionHiZPipelines: MetallumReflectionHiZPipelines?
     var fallbackLibraries: [MetallumBuiltinShaderSet: MTLLibrary] = [:]
     var mode = MetallumBuiltinShaderLibraryMode.uninitialized
@@ -304,6 +328,7 @@ func loadPrecompiledBuiltinShaderLibrary(device: MTLDevice) -> MTLLibrary? {
             }
             library.label = "Metallum built-in precompiled shaders"
             state.precompiledLibrary = library
+            state.precompiledTerrainEntries = Set(library.functionNames.filter { $0.hasPrefix("terrain_") })
             state.mode = .precompiled
             NSLog(
                 "[metallum] Precompiled Metal library ready in %.3f ms (%d functions)",
@@ -324,8 +349,31 @@ func loadPrecompiledBuiltinShaderLibrary(device: MTLDevice) -> MTLLibrary? {
     }
 }
 
-func metallumResolveNativeTerrainShaders(device: MTLDevice) -> MTLLibrary? {
-    loadPrecompiledBuiltinShaderLibrary(device: device)
+func metallumResolveNativeTerrainShaders(
+    device: MTLDevice, entry: String, pairedEntry: String? = nil
+) -> MTLLibrary? {
+    // Base warm-up can succeed on a library that lacks an optional terrain unit.
+    // Resolve a tile pipeline's vertex and fragment functions together.
+    if let library = loadPrecompiledBuiltinShaderLibrary(device: device) {
+        let state = builtinShaderState(device: device)
+        let available = state.withLock {
+            state.precompiledTerrainEntries.contains(entry)
+                && (pairedEntry.map { state.precompiledTerrainEntries.contains($0) } ?? true)
+        }
+        if available { return library }
+    }
+    guard let source = MetallumBuiltinShaderSet.terrain.first(where: {
+        $0.requiredFunctionNames.contains(entry)
+    }) else {
+        NSLog("[metallum] No terrain shader source registered for %@", entry)
+        return nil
+    }
+    do {
+        return try resolveBuiltinShaderSource(device: device, shaderSet: source)
+    } catch {
+        NSLog("[metallum] Failed to load %@ for %@: %@", source.sourceFileName, entry, String(describing: error))
+        return nil
+    }
 }
 
 func metallumResolveSparseSolidShaders(device: MTLDevice) throws -> MTLLibrary {
@@ -336,10 +384,16 @@ func resolveBuiltinShaderLibrary(
     device: MTLDevice,
     shaderSet: MetallumBuiltinShaderSet
 ) throws -> MTLLibrary {
-    let state = builtinShaderState(device: device)
     if let precompiled = loadPrecompiledBuiltinShaderLibrary(device: device) {
         return precompiled
     }
+    return try resolveBuiltinShaderSource(device: device, shaderSet: shaderSet)
+}
+
+private func resolveBuiltinShaderSource(
+    device: MTLDevice, shaderSet: MetallumBuiltinShaderSet
+) throws -> MTLLibrary {
+    let state = builtinShaderState(device: device)
     return try state.withLock {
         if let cached = state.fallbackLibraries[shaderSet] {
             return cached
@@ -369,7 +423,15 @@ func resolveBuiltinShaderLibrary(
         let start = ProcessInfo.processInfo.systemUptime
         state.sourceCompileCount += 1
         do {
-            let library = try device.makeLibrary(source: source, options: nil)
+            let options: MTLCompileOptions?
+            if MetallumBuiltinShaderSet.terrain.contains(shaderSet) {
+                let terrainOptions = MTLCompileOptions()
+                terrainOptions.languageVersion = .version3_1
+                options = terrainOptions
+            } else {
+                options = nil
+            }
+            let library = try device.makeLibrary(source: source, options: options)
             state.sourceCompileMilliseconds += (ProcessInfo.processInfo.systemUptime - start) * 1_000.0
             library.label = "Metallum built-in \(shaderSet.rawValue) source fallback"
             state.fallbackLibraries[shaderSet] = library

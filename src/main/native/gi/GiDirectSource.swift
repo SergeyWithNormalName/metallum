@@ -336,6 +336,11 @@ final class MetallumGiDirectSourceContextV1 {
     private var inFlightCommandBufferAddress: UInt = 0
     private var inFlightFenceAddress: UInt = 0
     private var inFlightPopulationEpoch: MetallumGiDirectPopulationEpochV1?
+    private var inFlightPreservesNear = false
+    private var inFlightNearBricks: UInt64 = 0
+    private var admittedNearBricks: UInt64 = 0
+    private var groupedNear = false
+    private var groupFailed = false
     private var captureConsumed = false
     private var worldGeneration: UInt64
     private var clipmapGeneration: UInt64 = 0
@@ -484,6 +489,9 @@ final class MetallumGiDirectSourceContextV1 {
         inFlightCommandBufferAddress = 0
         inFlightFenceAddress = 0
         inFlightPopulationEpoch = nil
+        inFlightPreservesNear = false
+        admittedNearBricks = 0
+        groupedNear = false
     }
 
     private func persistentBytes() -> UInt64 {
@@ -601,7 +609,7 @@ final class MetallumGiDirectSourceContextV1 {
             && origins[8] == requestedOrigins.8
         let settled = ready && !buildInFlight
             && populationMatches && currentIdentityMatches
-        let sameCommandProjected = buildInFlight
+        let sameCommandProjected = buildInFlight && !groupedNear
             && commandBuffer.status == .notEnqueued
             && inFlightCommandBufferAddress == objectAddress(commandBuffer)
             && fence.map { inFlightFenceAddress == objectAddress($0) } == true
@@ -615,7 +623,12 @@ final class MetallumGiDirectSourceContextV1 {
                 origin1Z: requestedOrigins.5,
                 origin2X: requestedOrigins.6, origin2Y: requestedOrigins.7,
                 origin2Z: requestedOrigins.8) == true
-        guard schedulerOwned, settled || sameCommandProjected
+        // An unrelated outer write must never grant access to a pending
+        // direct texel. Only the already-complete C0 textures can be reused.
+        let unchangedNear = cascade == 0 && buildInFlight && inFlightPreservesNear
+            && populationMatches && currentIdentityMatches
+            && inFlightPopulationEpoch == populationEpoch
+        guard schedulerOwned, settled || sameCommandProjected || unchangedNear
         else { return nil }
         let selectedOrigin: (Int32, Int32, Int32) = switch cascade {
         case 0: (requestedOrigins.0, requestedOrigins.1, requestedOrigins.2)
@@ -775,8 +788,17 @@ final class MetallumGiDirectSourceContextV1 {
             else { return metallumGiDirectSourceStatusInvalid }
         }
 
+        let nearOnly = admittedPopulationMask0 != 0 && admittedPopulationMask1 == 0
+            && admittedPopulationMask2 == 0 && admittedPopulationMask0.nonzeroBitCount == Int(header.dirtyBrickCount)
+            && objectAddress(commandBuffer.commandQueue) == objectAddress(commandQueue)
+            && fence.map { objectAddress($0.device) == objectAddress(device) } == true
         condition.lock()
-        guard !buildInFlight else {
+        let canAppend = schedulerOwned && nearOnly && !groupFailed && inFlightNearBricks != 0
+            && inFlightPopulationEpoch == admittedPopulationEpoch
+            && admittedNearBricks & admittedPopulationMask0 == 0
+            && inFlightCommandBufferAddress != objectAddress(commandBuffer)
+            && fence.map { objectAddress($0) == inFlightFenceAddress } == true
+        guard !buildInFlight || canAppend else {
             let result = rejectLocked(metallumGiDirectSourceStatusBusy)
             condition.unlock()
             return result
@@ -795,10 +817,21 @@ final class MetallumGiDirectSourceContextV1 {
         }
         let compatibleTopology = fineTopologyWorldGeneration == header.worldGeneration
             && fineTopologyPaletteGeneration == header.paletteGeneration
+        inFlightPreservesNear = ready && schedulerOwned && admittedPopulationMask0 == 0
+            && populationEpoch == admittedPopulationEpoch
         if populationEpoch != admittedPopulationEpoch {
             populationEpoch = admittedPopulationEpoch
             populationMasks = (0, 0, 0)
             populationCompleted = 0
+        }
+        if buildInFlight {
+            groupedNear = true
+        } else {
+            groupFailed = false
+        }
+        if nearOnly && schedulerOwned {
+            inFlightNearBricks |= admittedPopulationMask0
+            admittedNearBricks |= admittedPopulationMask0
         }
         slot.busy = true
         buildInFlight = true
@@ -823,8 +856,12 @@ final class MetallumGiDirectSourceContextV1 {
         attachGpuTiming(pass, commandBuffer: commandBuffer, stage: .giInject)
         guard let encoder = trackedMakeComputeCommandEncoder(commandBuffer, descriptor: pass) else {
             condition.lock()
-            slot.busy = false; buildInFlight = false
-            clearInFlightSourceIdentityLocked()
+            slot.busy = false
+            inFlightNearBricks &= ~admittedPopulationMask0
+            if inFlightNearBricks == 0 {
+                buildInFlight = false
+                clearInFlightSourceIdentityLocked()
+            }
             if !schedulerOwned { pendingDirty = 0 }
             let result = rejectLocked(metallumGiDirectSourceStatusRejected, dirty: UInt64(header.dirtyBrickCount))
             condition.broadcast(); condition.unlock()
@@ -904,11 +941,14 @@ final class MetallumGiDirectSourceContextV1 {
         commandBuffer.addCompletedHandler { [self, slot] completed in
             condition.lock()
             slot.busy = false
-            buildInFlight = false
-            clearInFlightSourceIdentityLocked()
+            inFlightNearBricks &= ~admittedPopulationMask0
+            if inFlightNearBricks == 0 {
+                buildInFlight = false
+                clearInFlightSourceIdentityLocked()
+            }
             if !schedulerOwned { pendingDirty = 0 }
             if completed.status == .completed {
-                ready = true
+                if !buildInFlight && !groupFailed { ready = true }
                 worldGeneration = header.worldGeneration
                 clipmapGeneration = header.clipmapGeneration
                 paletteGeneration = header.paletteGeneration
@@ -935,6 +975,8 @@ final class MetallumGiDirectSourceContextV1 {
                         + new1.nonzeroBitCount + new2.nonzeroBitCount
                 }
             } else {
+                groupFailed = true
+                ready = false
                 // A failed write cannot prove the ring contents. The next batch must clear
                 // both coarse grids before they can authorize retained receiver lighting.
                 fineTopologyWorldGeneration = 0

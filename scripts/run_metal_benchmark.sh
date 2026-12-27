@@ -72,6 +72,7 @@ SETTINGS_SPEC_EXPLICIT=0
 ROUTE_SPEC_EXPLICIT=0
 METALFX_MODE_EXPLICIT=0
 GI_LIVE=0
+GI_MATRIX_SKY=0
 GI_QUALITY=0
 GI_QUALITY_ARM=""
 GI_QUALITY_TIER=""
@@ -151,6 +152,8 @@ Options:
   --gi-live          validate production G6 live GI using the persistent
                      globalIllumination=dynamic renderer setting; defaults to
                      the tracked torch-toggle route and GI-live settings profile
+  --gi-matrix-sky    include celestial and sky GI in the diagnostic G6 matrix.
+                     Requires --gi-live and the tracked G6 matrix route.
   --gi-quality ARM   select the isolated static G7 profile; ARM is on or off.
   --gi-quality-profile native|balanced-1920
                      select the G7 target size (default: native).
@@ -324,6 +327,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --gi-live)
             GI_LIVE=1
+            shift
+            ;;
+        --gi-matrix-sky)
+            GI_MATRIX_SKY=1
             shift
             ;;
         --gi-quality-profile)
@@ -1100,6 +1107,10 @@ case "$route_field_count" in
         ;;
 esac
 
+if [ "$GI_MATRIX_SKY" -eq 1 ]; then
+    [ "$GI_LIVE" -eq 1 ] && [ "$ROUTE_ID" = "hdrtest-gi-g6-matrix-v1" ] \
+        || die "--gi-matrix-sky requires --gi-live and the tracked G6 matrix route"
+fi
 if [ "$ROUTE_ID" = "hdrtest-gi-g6-matrix-v1" ] \
         && [ "$MEASURE_FRAMES_EXPLICIT" -eq 0 ]; then
     MEASURE_FRAMES=3600
@@ -2334,7 +2345,11 @@ launch_minecraft_client() {
     if [ "$FI_VALIDATION" -eq 1 ] || [ "$SPATIAL_PRODUCTION_SMOKE_FI" = "on" ]; then
         fi_diagnostics=true
     fi
-    exec ./gradlew --no-daemon "-Dmetallum.frameInterpolation.experimental=$fi_diagnostics" runClient --console=plain \
+    local launch_properties=("-Dmetallum.frameInterpolation.experimental=$fi_diagnostics")
+    if [ "$GI_MATRIX_SKY" -eq 1 ]; then
+        launch_properties+=("-Dmetallum.gi.local_emitters_only=false")
+    fi
+    exec ./gradlew --no-daemon "${launch_properties[@]}" runClient --console=plain \
         "--args=$client_args"
 }
 set +e
@@ -2726,7 +2741,7 @@ if [ "$RUNTIME_GI_MODE" = "g6_live" ] && [ "$GI_VISUAL_PROBE" -eq 0 ] && [ "$GI_
     [ "$g6_admission_count" -eq 1 ] \
         || die "expected exactly one G6 admission marker (found $g6_admission_count)"
     g6_admission=$(grep -E \
-        'METALLUM_BENCHMARK EVENT=GI_G6_ADMISSION requested=g6_live resolved=g6_live contract=6 state=READY device_generation=[1-9][0-9]* presented_frame=[0-9]+ ready_mask=[1-7] field_generation=[1-9][0-9]* source_tick=[0-9]+ transport_dispatches=[1-9][0-9]* cascade_builds=[1-9][0-9]*/[0-9]+/[0-9]+ invalidations=[0-9]+ bindings=[1-9][0-9]* zero_bindings=[0-9]+ field_bindings=[1-9][0-9]* resident_bytes=[0-9]+ staging_bytes=[0-9]+ java_packet_bytes=[0-9]+ combined_accounted_bytes=[0-9]+ cap_bytes=25165824 dynamic=true vertex_only=true fragment_texture3d=0 stale=0 rejected=0 status=PASS$' \
+        'METALLUM_BENCHMARK EVENT=GI_G6_ADMISSION requested=g6_live resolved=g6_live contract=6 state=READY device_generation=[1-9][0-9]* presented_frame=[0-9]+ ready_mask=[1-7] field_generation=[1-9][0-9]* source_tick=[0-9]+ transport_dispatches=[1-9][0-9]* cascade_builds=[1-9][0-9]*/[0-9]+/[0-9]+ invalidations=[0-9]+ bindings=[1-9][0-9]* zero_bindings=[0-9]+ field_bindings=[1-9][0-9]* resident_bytes=[0-9]+ staging_bytes=[0-9]+ java_packet_bytes=[0-9]+ combined_accounted_bytes=[0-9]+ cap_bytes=33554432 retirement_reserve_bytes=[1-9][0-9]* peak_cap_bytes=50331648 dynamic=true vertex_only=true fragment_texture3d=0 stale=0 rejected=0 status=PASS$' \
         "$MINECRAFT_LOG" || true)
     g6_admission_exact_count=$(printf '%s\n' "$g6_admission" \
         | grep -Fc "$g6_admission_prefix" || true)
@@ -2734,20 +2749,26 @@ if [ "$RUNTIME_GI_MODE" = "g6_live" ] && [ "$GI_VISUAL_PROBE" -eq 0 ] && [ "$GI_
         || die "G6 admission did not prove the exact resolved READY/PASS contract"
     g6_accounted_bytes=$(printf '%s\n' "$g6_admission" \
         | sed -E 's/.* combined_accounted_bytes=([0-9]+) .*/\1/')
-    [ "$g6_accounted_bytes" -le 25165824 ] \
+    g6_retirement_bytes=$(printf '%s\n' "$g6_admission" \
+        | sed -E 's/.* retirement_reserve_bytes=([0-9]+) .*/\1/')
+    [ "$g6_retirement_bytes" -le 50331648 ] && [ "$g6_accounted_bytes" -gt 0 ] \
+        && [ "$g6_accounted_bytes" -le 33554432 ] \
         || die "G6 admission memory census exceeds the diffuse-GI cap"
+    [ "$g6_retirement_bytes" -le "$((50331648 - g6_accounted_bytes))" ] \
+        || die "G6 native retirement reserve exceeds the overlap cap"
     g6_admission_line=$(grep -nF "$g6_admission_prefix" "$MINECRAFT_LOG" | cut -d: -f1)
     [ "$segment_start_line" -lt "$g6_admission_line" ] \
         && [ "$g6_admission_line" -lt "$measure_start_line" ] \
         || die "G6 admission marker is outside the warmup boundary"
-    g6_final='METALLUM_BENCHMARK EVENT=GI_G6_FINAL state=READY device_generation=[1-9][0-9]* admission_emitted=true admission_device_generation=[1-9][0-9]* ready_mask=7 build_in_flight=false field_generation=[1-9][0-9]* source_tick=[0-9]+ stale=0 rejected=0 latest_terrain_device_generation=[1-9][0-9]* latest_terrain_submit=[0-9]+ latest_bind_status=1 latest_carrier_safe=true latest_frame_compatible=true latest_ready_mask=7 latest_exact_mask_nonzero=true latest_field_generation=[1-9][0-9]* latest_source_tick=[0-9]+ combined_accounted_bytes=[0-9]+ cap_bytes=25165824 block_samples=[1-9][0-9]* block_p95_submits=[0-8] block_p99_submits=([0-9]|1[0-6]) block_sla=true static_samples=[0-9]+ static_p95_submits=(-1|[0-9]+) static_p99_submits=(-1|[0-9]+) static_sla=(true|false) scroll_samples=[0-9]+ scroll_p95_submits=(-1|[0-9]+) scroll_p99_submits=(-1|[0-9]+) scroll_sla=(true|false) reset_samples=[0-9]+ reset_p95_submits=(-1|[0-9]+) reset_p99_submits=(-1|[0-9]+) reset_sla=(true|false) queue_queued=[0-9]+ queue_completed=[0-9]+ queue_discarded=[0-9]+ queue_pending=0 queue_in_flight=0 queue_algebra=true measurement_start_bytes=[1-9][0-9]* accounted_delta=0 readback_bytes=0 status=PASS contract=6'
+    g6_final='METALLUM_BENCHMARK EVENT=GI_G6_FINAL state=READY device_generation=[1-9][0-9]* admission_emitted=true admission_device_generation=[1-9][0-9]* ready_mask=7 build_in_flight=false field_generation=[1-9][0-9]* source_tick=[0-9]+ stale=0 rejected=0 latest_terrain_device_generation=[1-9][0-9]* latest_terrain_submit=[0-9]+ latest_bind_status=1 latest_carrier_safe=true latest_frame_compatible=true latest_ready_mask=7 latest_exact_mask_nonzero=true latest_field_generation=[1-9][0-9]* latest_source_tick=[0-9]+ combined_accounted_bytes=[0-9]+ cap_bytes=33554432 block_samples=[1-9][0-9]* block_p95_submits=[0-8] block_p99_submits=([0-9]|1[0-6]) block_sla=true static_samples=[0-9]+ static_p95_submits=(-1|[0-9]+) static_p99_submits=(-1|[0-9]+) static_sla=(true|false) scroll_samples=[0-9]+ scroll_p95_submits=(-1|[0-9]+) scroll_p99_submits=(-1|[0-9]+) scroll_sla=(true|false) reset_samples=[0-9]+ reset_p95_submits=(-1|[0-9]+) reset_p99_submits=(-1|[0-9]+) reset_sla=(true|false) queue_queued=[0-9]+ queue_completed=[0-9]+ queue_discarded=[0-9]+ queue_pending=0 queue_in_flight=0 queue_algebra=true measurement_start_bytes=[1-9][0-9]* accounted_delta=0 readback_bytes=0 status=PASS contract=6'
     g6_final_count=$(grep -Ec "${g6_final}$" "$MINECRAFT_LOG" || true)
     [ "$g6_final_count" -eq 1 ] \
         || die "expected exactly one stable G6 final census (found $g6_final_count)"
     g6_final_marker=$(grep -E "${g6_final}$" "$MINECRAFT_LOG")
     g6_final_accounted_bytes=$(printf '%s\n' "$g6_final_marker" \
         | sed -E 's/.* combined_accounted_bytes=([0-9]+) .*/\1/')
-    [ "$g6_final_accounted_bytes" -le 25165824 ] \
+    [ "$g6_final_accounted_bytes" -eq "$g6_accounted_bytes" ] \
+        && [ "$g6_final_accounted_bytes" -le 33554432 ] \
         || die "G6 final memory census exceeds the diffuse-GI cap"
     validate_g6_optional_sla() {
         local class_name=$1
@@ -3035,6 +3056,16 @@ if [ "$ROUTE_KIND" = "L6_DYNAMIC_SHADOW" ]; then
 fi
 
 if [ "$ROUTE_KIND" = "GI_G6_MATRIX" ]; then
+    matrix_local_only=true
+    matrix_environment_class=LOCAL_ENVIRONMENT
+    if [ "$GI_MATRIX_SKY" -eq 1 ]; then
+        matrix_local_only=false
+        matrix_environment_class=FULL_RESET
+    fi
+    matrix_sources="METALLUM_BENCHMARK EVENT=GI_G6_MATRIX_SOURCES route=$ROUTE_ID local_emitters_only=$matrix_local_only dynamic_emitters=false"
+    [ "$(grep -Ec "$matrix_sources$" "$MINECRAFT_LOG" || true)" -eq 1 ] \
+        && [ "$(grep -Fc 'METALLUM_BENCHMARK EVENT=GI_G6_MATRIX_SOURCES ' "$MINECRAFT_LOG" || true)" -eq 1 ] \
+        || die "G6 matrix source policy differs from the requested route"
     g6_nether_prepare="METALLUM_BENCHMARK EVENT=GI_G6_MATRIX_NETHER_PREPARE route=$ROUTE_ID target=0,96,0 chunk=0,0 full=true forced=true status=PASS"
     g6_nether_prepare_count=$(grep -Ec "${g6_nether_prepare}$" "$MINECRAFT_LOG" || true)
     [ "$g6_nether_prepare_count" -eq 1 ] \
@@ -3200,7 +3231,8 @@ if [ "$ROUTE_KIND" = "GI_G6_MATRIX" ]; then
     )
     matrix_recovery_classes=(
         STATIC_SOURCE STATIC_SOURCE TERRAIN_BIND FULL_RESET
-        FULL_RESET FULL_RESET FULL_RESET FULL_RESET
+        "$matrix_environment_class" "$matrix_environment_class"
+        "$matrix_environment_class" "$matrix_environment_class"
         SCROLL SCROLL SCROLL SCROLL SCROLL SCROLL SCROLL SCROLL
         FULL_RESET FULL_RESET FULL_RESET FULL_RESET
     )
@@ -3221,10 +3253,11 @@ if [ "$ROUTE_KIND" = "GI_G6_MATRIX" ]; then
 "terrain_source_before=[0-9]+ terrain_source_after=[0-9]+ current_source=[0-9]+ "\
 "bind_status=1 carrier_safe=true frame_compatible=true exact_mask_nonzero=true "\
 "ready_mask=7 build_in_flight=false status=PASS$"
-        elif [ "$matrix_recovery_action" = "RESOURCE_RELOAD" ]; then
+        elif [ "$matrix_recovery_action" = "RESOURCE_RELOAD" ] \
+                || [ "$matrix_recovery_class" = "LOCAL_ENVIRONMENT" ]; then
             matrix_recovery_pattern="$matrix_recovery_prefix"\
-"action=RESOURCE_RELOAD requested_frame=$matrix_recovery_request measured_frame=[0-9]+ "\
-"baseline_generation=[1-9][0-9]* field_generation=[1-9][0-9]* latency_class=FULL_RESET "\
+"action=$matrix_recovery_action requested_frame=$matrix_recovery_request measured_frame=[0-9]+ "\
+"baseline_generation=[1-9][0-9]* field_generation=[1-9][0-9]* latency_class=$matrix_recovery_class "\
 "sample_before=[0-9]+ sample_after=[1-9][0-9]* "\
 "terrain_submit_before=[0-9]+ terrain_submit_after=[0-9]+ "\
 "terrain_device_before=[1-9][0-9]* terrain_device_after=[1-9][0-9]* current_device=[1-9][0-9]* "\
@@ -3265,7 +3298,8 @@ if [ "$ROUTE_KIND" = "GI_G6_MATRIX" ]; then
             && [ "$matrix_recovery_frame" -lt "$matrix_next_action_frame" ] \
             || die "G6 matrix recovery $matrix_recovery_action lies outside its recovery window"
         if [ "$matrix_recovery_action" = "CHUNK_RELOAD" ] \
-                || [ "$matrix_recovery_action" = "RESOURCE_RELOAD" ]; then
+                || [ "$matrix_recovery_action" = "RESOURCE_RELOAD" ] \
+                || [ "$matrix_recovery_class" = "LOCAL_ENVIRONMENT" ]; then
             matrix_submit_before=$(printf '%s\n' "$matrix_recovery_marker" \
                 | sed -E 's/.* terrain_submit_before=([0-9]+) .*/\1/')
             matrix_submit_after=$(printf '%s\n' "$matrix_recovery_marker" \
@@ -3300,9 +3334,16 @@ if [ "$ROUTE_KIND" = "GI_G6_MATRIX" ]; then
                 | sed -E 's/.* sample_before=([0-9]+) .*/\1/')
             matrix_sample_after=$(printf '%s\n' "$matrix_recovery_marker" \
                 | sed -E 's/.* sample_after=([0-9]+) .*/\1/')
-            [ "$matrix_generation_after" -gt "$matrix_generation_before" ] \
-                && [ "$matrix_sample_after" -eq "$((matrix_sample_before + 1))" ] \
-                || die "G6 matrix recovery $matrix_recovery_action reused another mutation's evidence"
+            if [ "$matrix_recovery_class" = "LOCAL_ENVIRONMENT" ]; then
+                [ "$matrix_generation_after" -ge "$matrix_generation_before" ] \
+                    && [ "$matrix_sample_after" -eq "$matrix_sample_before" ] \
+                    && [ "$matrix_recovery_frame" -gt "$matrix_action_frame" ] \
+                    || die "G6 matrix local emitters did not survive $matrix_recovery_action"
+            else
+                [ "$matrix_generation_after" -gt "$matrix_generation_before" ] \
+                    && [ "$matrix_sample_after" -eq "$((matrix_sample_before + 1))" ] \
+                    || die "G6 matrix recovery $matrix_recovery_action reused another mutation's evidence"
+            fi
         fi
         matrix_recovery_line=$(grep -nE "$matrix_recovery_pattern" "$MINECRAFT_LOG" \
             | cut -d: -f1)

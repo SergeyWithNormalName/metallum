@@ -92,7 +92,20 @@ bytes. The port registers
 | 1 | UInt32 | Pass. 0 selects SOLID, 1 selects CUTOUT and 2 selects TRANSLUCENT. |
 | 2 | UInt32 | Reflection mode. 0 selects OFF and 3 selects Hybrid in the translucent pass. |
 
-Metal only receives the constants declared by the entry point. Native terrain functions are resolved from the packaged metallib, with no source compiler fallback. The persistent PSO archive key incorporates the JAR and metallib hashes, macOS version/build, architecture, GPU model and registry ID.
+Metal only receives the constants declared by the entry point. Native terrain uses
+the packaged metallib first. If it fails to load or lacks a requested entry,
+Metal compiles the same terrain sources on demand and caches each library per
+device. The build expands
+local headers separately for each translation unit to preserve its feature
+macros. The fallback covers raster, shadows, water Hi-Z, tile lighting and the
+sparse compute evaluator. Run `./gradlew forcedSourceStartupValidation` to
+exercise source extraction and function specialization without the metallib.
+Run `./gradlew partialLibraryStartupValidation` to check a valid base library
+that lacks terrain functions. Both tests leave the packaged library intact.
+
+The persistent PSO archive key incorporates the JAR and metallib hashes, the
+authored LabPBR specialization, macOS version/build, architecture, GPU model
+and registry ID. No archive is opened if the JAR has no metallib.
 
 ### Advanced terrain preflight
 

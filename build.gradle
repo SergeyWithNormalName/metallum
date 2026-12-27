@@ -76,6 +76,9 @@ def macNativeCompilerArguments = [
 	"-target", "arm64-apple-macosx14.0",
 	"-Xlinker", "-install_name",
 	"-Xlinker", "@rpath/libmetallum.dylib",
+	// Share the objc_msgSend stub. With separate GOT slots the linker can
+	// interchange their addresses even when linking the same object twice.
+	"-Xlinker", "-objc_stubs_small",
 	"-file-prefix-map", "${projectDir.absolutePath}=.",
 	"-framework", "Foundation",
 	"-framework", "Metal",
@@ -101,6 +104,20 @@ dependencies {
 	compileOnly "maven.modrinth:modmenu:${project.modmenu_version}"
 }
 
+// Runtime Metal compilation has no search path for local headers. Keep each
+// translation unit separate so that its macros match the precompiled version.
+def metalSourceRoot = layout.projectDirectory.dir("src/main/metal").asFile
+def terrainSourceLine
+terrainSourceLine = { String line, Set<String> included ->
+	def header = line =~ /^\s*#include\s+"(Metallum\w+\.h)"\s*$/
+	if (!header.matches()) return line
+	String name = header.group(1)
+	if (!included.add(name)) return ""
+	new File(metalSourceRoot, name).readLines("UTF-8").collect {
+		terrainSourceLine(it, included)
+	}.join("\n")
+}
+
 processResources {
 	exclude "**/.DS_Store"
 	inputs.property "version", project.version
@@ -112,10 +129,13 @@ processResources {
 		into "natives/macos"
 	}
 	inputs.files(waterWaveCommon, clusterLightingAbi)
+	inputs.files(fileTree(metalSourceRoot) { include "Metallum*.h" })
 	from(macMetalSources.values()) {
 		into "natives/macos/shaders"
-		exclude "MetallumTerrainEntries.metal", "MetallumTerrainOpaque.metal", "MetallumTerrainTranslucent.metal",
-			"MetallumTerrainSparse.metal", "MetallumTerrainShadowCaster.metal"
+		filesMatching("MetallumTerrain*.metal") {
+			def included = new HashSet<String>()
+			filter { String line -> terrainSourceLine(line, included) }
+		}
 		filesMatching("MetallumClusterBuild.metal") {
 			filter { String line ->
 				line == '#include "MetallumClusterLightingAbi.h"'
@@ -159,7 +179,11 @@ tasks.named("check") { dependsOn("nativeSourceContractTest") }
 tasks.register("buildMacNative", Exec) {
 	onlyIf { isMacOs }
 
+	// Swift can embed the original filename length in closure diagnostics even
+	// with -file-prefix-map. Keep those paths independent of the build directory.
+	def swiftSourcePaths = macNativeSources.files.collect { project.relativePath(it) }.sort()
 	inputs.files(macNativeSources)
+	inputs.property("swiftSourcePaths", swiftSourcePaths)
 	inputs.property("compilerArguments", macNativeCompilerArguments)
 	inputs.property("swiftCompilerVersion", swiftCompilerVersion)
 	inputs.property("macOsSdkVersion", macOsSdkVersion)
@@ -173,7 +197,7 @@ tasks.register("buildMacNative", Exec) {
 	commandLine "swiftc",
 		*macNativeCompilerArguments,
 		"-o", macNativeLibrary.get().asFile.absolutePath,
-		*macNativeSources.files.collect { it.absolutePath }
+		*swiftSourcePaths
 }
 
 def macMetalCompileTasks = macMetalSources.collect { name, sourceFile ->
@@ -1420,6 +1444,20 @@ tasks.register("resourceBindingAbiNativeValidation", Exec) {
 		macNativeLibrary.get().asFile.absolutePath
 }
 
+tasks.register("preflightArchiveNativeValidation", Exec) {
+	group = "verification"
+	description = "Checks Metal pipeline archive reuse across partial resource reloads"
+	onlyIf { isAppleSiliconMac }
+	dependsOn(tasks.named("buildMacNative"), tasks.named("compileResourceBindingAbiValidation"))
+	inputs.files(macNativeSources)
+	inputs.file(macNativeLibrary)
+	// Instrumented shaders bypass the production binary archive in SodiumNativePreflight.
+	environment "MTL_DEBUG_LAYER", "1"
+	environment "MTL_SHADER_VALIDATION", "0"
+	commandLine resourceBindingAbiValidationBinary.get().asFile.absolutePath,
+		macNativeLibrary.get().asFile.absolutePath, "--preflight-archive"
+}
+
 tasks.register("compileFrameGraphAbiValidation", Exec) {
 	group = "verification"
 	description = "Compiles the native frame graph ABI validation harness"
@@ -1973,6 +2011,36 @@ tasks.register("forcedSourceStartupValidation", JavaExec) {
 	environment "MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1"
 }
 
+// A valid base library can still lack the optional terrain translation units.
+// Shadow just that resource on the test classpath, leaving the release JAR intact.
+def partialShaderRoot = layout.buildDirectory.dir("verification/partial-shader-library")
+def partialShaderLibrary = partialShaderRoot.map { it.file("natives/macos/metallum.metallib") }
+tasks.register("linkPartialShaderLibrary", Exec) {
+	onlyIf { isAppleSiliconMac }
+	dependsOn(macMetalCompileTasks)
+	def baseShaders = macMetalAirFiles.findAll { name, file -> !name.startsWith("Terrain") }.values()
+	inputs.files(baseShaders)
+	outputs.file(partialShaderLibrary)
+	doFirst { partialShaderLibrary.get().asFile.parentFile.mkdirs() }
+	commandLine "xcrun", "--sdk", "macosx", "metallib",
+		*baseShaders.collect { it.get().asFile.absolutePath },
+		"-o", partialShaderLibrary.get().asFile.absolutePath
+}
+
+tasks.register("partialLibraryStartupValidation", JavaExec) {
+	group = "verification"
+	description = "Validates terrain fallback after the base Metal library loads successfully"
+	onlyIf { isAppleSiliconMac }
+	dependsOn("linkPartialShaderLibrary", "processResources", "testClasses")
+	classpath = files(partialShaderRoot) + sourceSets.test.runtimeClasspath
+	mainClass.set("com.metallum.client.metal.render.ForcedSourceStartupValidation")
+	args partialShaderLibrary.get().asFile.absolutePath
+	jvmArgs "--enable-native-access=ALL-UNNAMED"
+	environment "METALLUM_NATIVE_SHADER_FORCE_SOURCE", "0"
+	environment "MTL_DEBUG_LAYER", "1"
+	environment "MTL_SHADER_VALIDATION", "1"
+}
+
 tasks.register("giG0FixtureContractTest", Exec) {
     group = "verification"
     description = "Validates immutable GI G0 fixture sources, routes, digests and GI_OFF settings"
@@ -2414,6 +2482,7 @@ tasks.named("check") {
 	dependsOn(tasks.named("entityMatrixValidation"))
 	dependsOn(tasks.named("temporalDiagnosticRuntimeValidation"))
 	dependsOn(tasks.named("resourceBindingAbiNativeValidation"))
+	dependsOn(tasks.named("preflightArchiveNativeValidation"))
 	dependsOn(tasks.named("terrainVertexValidation"))
 	dependsOn(tasks.named("sodiumLightLegacyPatchNativeValidation"))
 	dependsOn(tasks.named("staticGeometryHeapValidation"))
@@ -2423,7 +2492,7 @@ tasks.named("check") {
 	dependsOn(tasks.named("hdrValueValidation"))
 	dependsOn(tasks.named("builtinShaderLibraryValidation"))
 	dependsOn(tasks.named("builtinShaderFallbackValidation"))
-	dependsOn(tasks.named("forcedSourceStartupValidation"))
+	dependsOn(tasks.named("forcedSourceStartupValidation"), tasks.named("partialLibraryStartupValidation"))
 	dependsOn(tasks.named("spatialScalingValidation"))
 	dependsOn(tasks.named("temporalScalingValidation"))
 	dependsOn(tasks.named("gpuTimingValidation"))

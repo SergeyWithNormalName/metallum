@@ -54,11 +54,11 @@ public final class GiDirectSourceSourceChainTests {
         String coordinator = Files.readString(Path.of(
                 "src/main/java/com/metallum/client/gi/source/GiDirectSourceCoordinator.java"));
         int success = coordinator.indexOf("if (state == AcceptedBatchState.COMPLETED_CURRENT)");
-        int publish = coordinator.indexOf("this.acceptedBatch.publishTo(", success);
+        int publish = coordinator.indexOf("receipt.publishTo(", success);
         int record = coordinator.indexOf("this.geometryReplay.completeBatch(");
         int retry = coordinator.indexOf("if (state == AcceptedBatchState.FAILED_CURRENT)", success);
         require(success >= 0 && publish > success && record > publish && retry > record
-                        && coordinator.substring(record, retry).contains("this.acceptedBatch.geometryIndependentMask")
+                        && coordinator.substring(record, retry).contains("receipt.geometryIndependentMask")
                         && coordinator.indexOf("this.geometryReplay.completeBatch(", record + 1) < 0,
                 "live replay proofs must follow an exact successful G3 completion");
     }
@@ -245,11 +245,15 @@ public final class GiDirectSourceSourceChainTests {
                         && queue.contains("Preserve the original age/sequence"),
                 "G3 dirty queue does not retain exact accepted ownership");
         require(resources.contains("int pollAcceptedBatchCompletion(")
-                        && resources.contains("rejected == Math.incrementExact(rejectedBaseline)")
-                        && resources.contains("batches == Math.incrementExact(batchesBaseline)")
+                        && resources.contains("rejected - rejectedBaseline == 1L")
+                        && resources.contains("succeeded == count - 1L")
+                        && resources.contains("succeeded == count")
+                        && resources.contains("count > MAX_PENDING_BATCHES")
                         && resources.contains("this.stats.get(LE_INT, 0L) == 1")
-                        && resources.contains("acceptedEpoch.environmentEpoch()"),
-                "G3 native completion poll does not require one exact ready/current receipt");
+                        && resources.contains("queriedFieldMatches(acceptedEpoch)")
+                        && resources.contains("rejected == rejectedBaseline && currentReady")
+                        && resources.contains("this.stats.get(LE_LONG, 48L) == epoch.environmentEpoch()"),
+                "G3 native completion poll does not require all ready/current receipts");
 
         int submitStart = coordinator.indexOf("int status = this.resources.encode(");
         int submitEnd = coordinator.indexOf(
@@ -258,7 +262,8 @@ public final class GiDirectSourceSourceChainTests {
         require(submitStart >= 0 && submitEnd > submitStart,
                 "G3 accepted submit body is missing");
         String submit = coordinator.substring(submitStart, submitEnd);
-        require(submit.contains("this.acceptedBatch.admit(")
+        require(submit.contains("accepted.admit(")
+                        && submit.contains("this.pendingBatches[this.pendingBatchCount++]")
                         && !submit.contains("this.dirtyQueue.completeBatch(")
                         && !submit.contains("submittedBrickStamps["),
                 "G3 submit publishes or drops work before command-buffer completion");
@@ -271,7 +276,7 @@ public final class GiDirectSourceSourceChainTests {
         require(retire.contains("pollAcceptedBatchCompletion(")
                         && retire.contains("AcceptedBatchState.COMPLETED_CURRENT")
                         && retire.contains("this.dirtyQueue.completeBatch(")
-                        && retire.contains("this.acceptedBatch.publishTo(")
+                        && retire.contains("receipt.publishTo(")
                         && retire.contains("AcceptedBatchState.FAILED_CURRENT")
                         && retire.contains("this.dirtyQueue.retryBatch(")
                         && retire.contains("AcceptedBatchState.STALE_COMPLETION")
@@ -297,7 +302,13 @@ public final class GiDirectSourceSourceChainTests {
         String completion = swift.substring(completionStart, encodeEnd);
         require(completion.contains("completed.status == .completed")
                         && completion.contains("buildInFlight = false")
-                        && completion.contains("ready = true")
+                        && completion.contains("inFlightNearBricks &= ~admittedPopulationMask0")
+                        && completion.contains("if !buildInFlight && !groupFailed { ready = true }")
+                        && swift.contains("inFlightPopulationEpoch == admittedPopulationEpoch")
+                        && swift.contains("admittedNearBricks & admittedPopulationMask0 == 0")
+                        && swift.contains("buildInFlight && !groupedNear")
+                        && coordinator.contains("allowAcceptedProjection && this.pendingBatchCount == 1")
+                        && retire.contains("this.geometryReplay.revokeCrossPacketReads(")
                         && completion.contains("batches &+= 1")
                         && completion.contains("rejectedCount &+= 1"),
                 "G3 native completion handler cannot distinguish success from rejection");
@@ -412,6 +423,9 @@ public final class GiDirectSourceSourceChainTests {
                         && source.contains("this.acceptedBatch.matchesSubmission(")
                         && source.contains("this.geometryReplay.finishesInBatch(")
                         && source.contains("this.acceptedBatch.closesEveryGapInCascade(")
+                        && source.contains("allowAcceptedProjection && cascade == 0")
+                        && source.contains("this.acceptedBatch.preservesNear(this.activeEpoch)")
+                        && source.contains("submittedExact && !this.geometryReplay.blocksPublication(cascade)")
                         && source.contains("if (!settled && !projected)"),
                 "G3 live source relaxed the settled gate without exact accepted ownership");
         require(count(live, "liveTransportSourceForSubmit(") == 3
@@ -470,7 +484,10 @@ public final class GiDirectSourceSourceChainTests {
                         "inFlightCommandBufferAddress == objectAddress(commandBuffer)")
                         && snapshot.contains("inFlightFenceAddress == objectAddress($0)")
                         && snapshot.contains("inFlightPopulationEpoch?.matchesCurrentContext(")
-                        && snapshot.contains("guard schedulerOwned, settled || sameCommandProjected"),
+                        && direct.contains("ready && schedulerOwned && admittedPopulationMask0 == 0")
+                        && snapshot.contains("cascade == 0 && buildInFlight && inFlightPreservesNear")
+                        && snapshot.contains("inFlightPopulationEpoch == populationEpoch")
+                        && snapshot.contains("guard schedulerOwned, settled || sameCommandProjected || unchangedNear"),
                 "native G3 snapshot admits another command buffer/header or drops settled gating");
 
         String liveSwift = Files.readString(Path.of("src/main/native/gi/GiLive.swift"));

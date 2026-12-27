@@ -42,10 +42,15 @@ final class NativeLibraryResources {
         tempLib.toFile().deleteOnExit();
         copyRequiredResource(RESOURCE_PATH, tempLib);
 
-        Path tempMetallib = tempDirectory.resolve("metallum.metallib");
-        if (copyOptionalResource(BUILTIN_LIBRARY_RESOURCE_PATH, tempMetallib)) {
-            tempMetallib.toFile().deleteOnExit();
-        }
+        stageOptionalResource(BUILTIN_LIBRARY_RESOURCE_PATH, tempDirectory);
+        // The optional compute path can compile its queue kernels from source.
+        stageOptionalResource("/natives/macos/shaders/MetallumSparseSolid.metal", shaderDirectory);
+        // Native terrain is specialized on demand, after device warmup.
+        stageOptionalResource("/natives/macos/shaders/MetallumTerrainEntries.metal", shaderDirectory);
+        stageOptionalResource("/natives/macos/shaders/MetallumTerrainOpaque.metal", shaderDirectory);
+        stageOptionalResource("/natives/macos/shaders/MetallumTerrainTranslucent.metal", shaderDirectory);
+        stageOptionalResource("/natives/macos/shaders/MetallumTerrainShadowCaster.metal", shaderDirectory);
+        stageOptionalResource("/natives/macos/shaders/MetallumTerrainSparse.metal", shaderDirectory);
         for (String shaderResourcePath : BUILTIN_SHADER_RESOURCE_PATHS) {
             Path shaderPath = shaderDirectory.resolve(Path.of(shaderResourcePath).getFileName());
             copyRequiredResource(shaderResourcePath, shaderPath);
@@ -53,6 +58,13 @@ final class NativeLibraryResources {
         }
 
         return SymbolLookup.libraryLookup(tempLib, Arena.global());
+    }
+
+    private static void stageOptionalResource(String resourcePath, Path directory) throws IOException {
+        Path destination = directory.resolve(Path.of(resourcePath).getFileName());
+        if (copyOptionalResource(resourcePath, destination)) {
+            destination.toFile().deleteOnExit();
+        }
     }
 
     private static void copyRequiredResource(final String resourcePath, final Path destination) throws IOException {

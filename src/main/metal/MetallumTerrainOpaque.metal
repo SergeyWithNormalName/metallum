@@ -21,7 +21,9 @@ constant bool terrainOpaqueSpecularAtlas = terrainOpaqueLabPbr || terrainOpaqueT
 constant bool terrainOpaqueCelestial = !terrainOpaqueAmbientOnly && !terrainOpaqueZeroSky && !terrainOpaqueCapture;
 constant bool terrainOpaqueThirdCascade = terrainOpaqueCelestial && !terrainOpaqueTwoSunCascades;
 constant bool terrainOpaqueHalfField = terrainOpaqueHalfDiffuse && !terrainOpaqueCapture;
-constant bool terrainOpaqueSparseGather = terrainOpaqueSparse && terrainPass == terrainSurfaceSolid;
+constant bool terrainOpaqueTile = terrainOpaqueSparse && (terrainFeatures & (1u << 25)) != 0u;
+constant bool terrainOpaqueSparseGather = terrainOpaqueSparse && !terrainOpaqueTile && terrainPass == terrainSurfaceSolid;
+constant bool terrainOpaqueReceiverPayload = terrainOpaqueTile || terrainOpaqueSparseGather;
 constant bool terrainOpaqueSparsePlane = terrainOpaqueSparse && terrainPass != terrainSurfaceTranslucent;
 constant bool terrainOpaqueWritesReactive = terrainOpaqueReactive && !terrainOpaqueCapture;
 
@@ -29,8 +31,8 @@ struct TerrainOpaqueOutput {
     float4 color [[color(0)]];
     float reactive [[color(1), function_constant(terrainOpaqueWritesReactive)]];
     float4 sparsePosition [[color(2), function_constant(terrainOpaqueSparsePlane)]];
-    float4 sparseNormal [[color(3), function_constant(terrainOpaqueSparseGather)]];
-    float4 sparseAlbedo [[color(4), function_constant(terrainOpaqueSparseGather)]];
+    float4 sparseNormal [[color(3), function_constant(terrainOpaqueReceiverPayload)]];
+    float4 sparseAlbedo [[color(4), function_constant(terrainOpaqueReceiverPayload)]];
     float2 sparseDepthFog [[color(5), function_constant(terrainOpaqueSparseGather)]];
 };
 
@@ -206,6 +208,10 @@ fragment TerrainOpaqueOutput terrain_fragment_opaque(
                 receiver.phase, surface.diffuseAlbedo, dot(in.viewPosition, in.viewPosition),
                 receiver.candidateCount, receiver.activeLights, lighting, halfDiffuseFrame(proxies));
     }
+    // Flame and emissive masks transform the final lit color nonlinearly.
+    // Their lighting must be completed here before that transform.
+    const bool flame = terrainPass == terrainSurfaceCutout && (in.material == 0x3fu || in.material == 0x37u);
+    const bool masked = terrainPass == terrainSurfaceCutout && surface.emissionCode != 0u && (in.material & 128u) != 0u;
     if (fieldLight.usesField) {
         float3 direct = fieldLight.direct;
         if (fieldLight.candidateCount != 0u) {
@@ -216,6 +222,17 @@ fragment TerrainOpaqueOutput terrain_fragment_opaque(
                     direct, halfCapture, terrainPass == terrainSurfaceCutout);
         }
         surface.color.rgb += direct;
+    } else if (terrainOpaqueTile && !flame && !masked) {
+        // All surviving fragments replace the packet, including zero packets
+        // for field hits and self-lit surfaces. Discarded texels leave it intact.
+        if (receiver.candidateCount != 0u && dot(surface.shadingNormal, surface.shadingNormal) != 0.0f) {
+            const float transmission = 1.0f - terrainFogBlend(in, &globals);
+            // Zero skips an empty or completely fogged receiver. The sign
+            // preserves the CUTOUT rules for diagonal shadow receivers.
+            out.sparsePosition = float4(in.viewPosition, terrainPass == terrainSurfaceCutout ? -transmission : transmission);
+            out.sparseNormal = float4(surface.shadingNormal, in.blockLight);
+            out.sparseAlbedo = float4(surface.diffuseAlbedo, localSssWeight);
+        }
     } else if (terrainOpaqueSparseGather) {
         // Sparse receivers with no cluster work leave the cleared MRTs intact.
         // Nonempty misses get their exact contribution from the repair pass.
@@ -241,10 +258,10 @@ fragment TerrainOpaqueOutput terrain_fragment_opaque(
                 terrainPass == terrainSurfaceCutout);
     }
     if (terrainOpaqueLabPbr) applyTerrainAuthoredEmission(surface, environment);
-    if (terrainPass == terrainSurfaceCutout && (in.material == 0x3fu || in.material == 0x37u)) {
+    if (flame) {
         surface.color.rgb = terrainFlameRadiance(surface.unlitAlbedo, in.material == 0x37u,
                 max(in.fogDistance.x, in.fogDistance.y), terrainSurfaceEmissiveScale(environment));
-    } else if (terrainPass == terrainSurfaceCutout && surface.emissionCode != 0u && (in.material & 128u) != 0u) {
+    } else if (masked) {
         surface.color.rgb = terrainMaskRadiance(surface.color.rgb, surface.emissionCode,
                 terrainSurfaceEmissiveScale(environment));
         if (berryWeight > 0.0f) surface.color.rgb = mix(surface.color.rgb, intrinsic, berryWeight);
@@ -255,4 +272,34 @@ fragment TerrainOpaqueOutput terrain_fragment_opaque(
         out.reactive = max(wind, saturate(optics.material.reactiveWeight));
     }
     return out;
+}
+
+// Same render encoder as the receivers. A single triangle reads the final
+// packet through framebuffer fetch. Only scene color is writable.
+vertex float4 terrain_tile_lighting_vertex(uint id [[vertex_id]]) {
+    return float4(id == 1u ? 3.0f : -1.0f, id == 2u ? 3.0f : -1.0f, 0.0f, 1.0f);
+}
+
+fragment float4 terrain_tile_lighting_fragment(
+        float4 pixel [[position]], float4 base [[color(0)]], float4 receiver [[color(2)]],
+        float4 normal [[color(3)]], float4 albedo [[color(4)]],
+        device const float4* worldLights [[buffer(terrainWorldLightsBuffer)]],
+        device const uint4* refs [[buffer(terrainLocalShadowRefsBuffer)]],
+        device const uint2* hits [[buffer(terrainLocalShadowHitsBuffer)]],
+        device const TerrainVoxelProxies& proxies [[buffer(terrainLocalShadowProxiesBuffer)]],
+        constant TerrainLocalShadow& shadow [[buffer(terrainLocalShadowParamsBuffer)]],
+        constant TerrainEnvironment& environment [[buffer(terrainEnvironmentBuffer)]],
+        constant MetallumLightingParamsV1& lighting [[buffer(terrainLightingBuffer)]],
+        device const MetallumGpuLightV1* lights [[buffer(terrainLightsBuffer)]],
+        device const MetallumClusterHeaderV1* headers [[buffer(terrainClusterHeadersBuffer)]],
+        device const ushort* indices [[buffer(terrainClusterIndicesBuffer)]]) {
+    if (receiver.w == 0.0f) return base;
+    // The tile path excludes authored normal maps, so the shading normal
+    // and the geometric normal used to bias the shadow ray coincide.
+    TerrainHalfDiffuseCapture unused{};
+    const float3 direct = evaluateClusteredDirectMode<false, false, true, true>(
+            receiver.xyz, normal.xyz, normal.xyz, albedo.xyz, albedo.w, pixel.xy, normal.w,
+            environment, lighting, lights, headers, indices, worldLights, refs, shadow, proxies, hits,
+            0u, nullptr, float3(0.0f), unused, receiver.w < 0.0f);
+    return float4(base.rgb + direct * abs(receiver.w), base.a);
 }

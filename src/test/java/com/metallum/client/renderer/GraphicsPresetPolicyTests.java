@@ -1,5 +1,6 @@
 package com.metallum.client.renderer;
 
+import com.metallum.client.testutil.IsolatedLoaderConfig;
 import com.metallum.client.lighting.reflection.ReflectionDistance;
 import com.metallum.client.lighting.reflection.ReflectionSetting;
 import com.metallum.client.lighting.reflection.SsrQuality;
@@ -12,30 +13,17 @@ import com.metallum.client.metalfx.MetalFxUpscalingMode;
 import com.metallum.client.metalfx.MetallumDrsController;
 import com.metallum.client.renderer.style.VisualStyle;
 
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.Properties;
 
 /** CPU sentinel and roundtrip tests for quality and adaptive scaling. No native feedback. */
 public final class GraphicsPresetPolicyTests {
-    public static void main(final String[] args) throws IOException {
-        Path directory = Files.createTempDirectory("metallum-quality-policy-roundtrip-");
-        Path rendererFile = directory.resolve("renderer.properties");
-        // setMode drives these real fallback files even in this CPU-only JVM.
-        // Restore them before another JavaExec starts with its own startup shader layout.
-        Map<Path, byte[]> reflectionConfigBefore = new LinkedHashMap<>();
-        for (String name : new String[] {"metallum-reflections.properties", "metallum-frame-rate.properties",
-                "metallum-metalfx.properties", "metallum-metalfx-temporal.properties", "metallum-metalfx-render.properties",
-                "metallum-vertex-reflection.properties", "metallum-water-planar-reflections.properties",
-                "metallum-graphics-quality.properties", "metallum-local-god-rays.properties", ThinSssConfig.FILE_NAME}) {
-            Path path = Path.of("config", name);
-            reflectionConfigBefore.put(path, Files.isRegularFile(path) ? Files.readAllBytes(path) : null);
-        }
+    public static void main(final String[] args) throws Exception {
         GraphicsPresetSelectionStore.resetForTesting();
         int cases = 0;
-        try {
+        try (var fixture = new IsolatedLoaderConfig()) {
+            Path rendererFile = fixture.config().resolve("renderer.properties");
             RendererConfig legacyBalanced = new RendererConfig(true, LightingPreset.BALANCED,
                     false, true, com.metallum.client.renderer.style.VisualStyle.REALISM,
                     GlobalIlluminationMode.OFF, true);
@@ -155,6 +143,13 @@ public final class GraphicsPresetPolicyTests {
                             MetallumDrsController.setScaleDirectForTest(0.90f);
                             GraphicsPreset.apply(preset);
                             RendererConfig selected = RendererConfig.load();
+                            var saved = new Properties();
+                            try (var reader = Files.newBufferedReader(fixture.config().resolve("metallum-frame-rate.properties"))) {
+                                saved.load(reader);
+                            }
+                            String profile = preset == GraphicsPreset.LOW ? "NO_GENERATION" : "BALANCE";
+                            require(profile.equals(saved.getProperty("mode")),
+                                    "Quality did not persist the frame-rate profile for " + preset);
                             LightingPreset expectedQuality = switch (preset) {
                                 case LOW, PERFORMANCE -> LightingPreset.PERFORMANCE;
                                 case MEDIUM, BALANCED -> LightingPreset.BALANCED;
@@ -247,16 +242,7 @@ public final class GraphicsPresetPolicyTests {
                     + " Style, target FPS and diagnostics retained; each tier applies its lighting/GI/reflection/rays policy;"
                     + " adaptive scaler verified.");
         } finally {
-            for (var entry : reflectionConfigBefore.entrySet()) {
-                if (entry.getValue() == null) {
-                    Files.deleteIfExists(entry.getKey());
-                } else {
-                    Files.write(entry.getKey(), entry.getValue());
-                }
-            }
             GraphicsPresetSelectionStore.resetForTesting();
-            Files.deleteIfExists(rendererFile);
-            Files.deleteIfExists(directory);
         }
     }
 

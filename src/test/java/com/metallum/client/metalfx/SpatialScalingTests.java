@@ -1,5 +1,6 @@
 package com.metallum.client.metalfx;
 
+import com.metallum.client.testutil.IsolatedLoaderConfig;
 import com.metallum.client.hdr.HdrOutputMode;
 
 import java.util.Properties;
@@ -8,7 +9,13 @@ public final class SpatialScalingTests {
     private SpatialScalingTests() {
     }
 
-    public static void main(final String[] args) {
+    public static void main(final String[] args) throws Exception {
+        try (var fixture = new IsolatedLoaderConfig()) {
+            runTests();
+        }
+    }
+
+    private static void runTests() {
         testModeParsing();
         testAutoResolution();
         testAutoResizePolicy();

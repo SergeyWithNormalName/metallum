@@ -10,6 +10,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Objects;
 import java.util.Properties;
 
@@ -35,8 +36,13 @@ public final class GodRayLocalPrototypeConfig {
         if (Objects.equals(savedPreference, enabled)) {
             return;
         }
-        save(enabled);
-        savedPreference = enabled;
+        Path path = configPath();
+        try {
+            save(path, enabled);
+            savedPreference = enabled;
+        } catch (IOException | IllegalArgumentException failure) {
+            Metallum.LOGGER.warn("Could not update local God-Rays setting at {}. Keeping the previous preference", path, failure);
+        }
     }
 
     /** Use the cached static-source path when the local-ray option is explicitly enabled. */
@@ -61,24 +67,23 @@ public final class GodRayLocalPrototypeConfig {
         }
     }
 
-    private static void save(final boolean enabled) {
-        Path path = configPath();
+    private static void save(final Path path, final boolean enabled) throws IOException {
         Properties properties = new Properties();
         if (Files.isRegularFile(path)) {
             try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
                 properties.load(reader);
-            } catch (IOException failure) {
-                Metallum.LOGGER.warn("Could not preserve local God-Rays settings at {}", path, failure);
             }
         }
         properties.setProperty("enabled", Boolean.toString(enabled));
+        Files.createDirectories(path.getParent());
+        Path temporary = Files.createTempFile(path.getParent(), "metallum-local-god-rays-", ".tmp");
         try {
-            Files.createDirectories(path.getParent());
-            try (Writer writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
+            try (Writer writer = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
                 properties.store(writer, "Metallum local God Rays");
             }
-        } catch (IOException failure) {
-            Metallum.LOGGER.warn("Could not save local God-Rays setting at {}", path, failure);
+            Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temporary);
         }
     }
 

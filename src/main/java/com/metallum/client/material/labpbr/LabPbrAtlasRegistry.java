@@ -81,6 +81,8 @@ public final class LabPbrAtlasRegistry {
         boolean specularAtlasOwnsContents = false;
         Map<Identifier, Sidecar> loadedNormals = new HashMap<>();
         Map<Identifier, Sidecar> loadedSpeculars = new HashMap<>();
+        // A declaration belongs to a pack. Read it once per reload, including failures.
+        Map<String, Boolean> packFormats = new HashMap<>();
         int mapped = 0;
         Set<Identifier> sssFallbacks = ThinSssConfig.activeForThisRun()
                 ? defaultSssSprites : Set.of();
@@ -92,12 +94,12 @@ public final class LabPbrAtlasRegistry {
                 Identifier baseId = entry.getKey();
                 TextureAtlasSprite base = entry.getValue();
                 Resource baseResource = manager.getResource(textureResourceId(baseId)).orElse(null);
-                Sidecar normal = loadSidecar(manager, baseId, "_n", base, baseResource, packPriority);
+                Sidecar normal = loadSidecar(manager, baseId, "_n", base, baseResource, packPriority, packFormats);
                 if (normal != null) {
                     loadedNormals.put(baseId, normal);
                     ownedNormalContents.add(normal.contents());
                 }
-                Sidecar specular = loadSidecar(manager, baseId, "_s", base, baseResource, packPriority);
+                Sidecar specular = loadSidecar(manager, baseId, "_s", base, baseResource, packPriority, packFormats);
                 if (specular != null) {
                     loadedSpeculars.put(baseId, specular);
                     ownedSpecularContents.add(specular.contents());
@@ -382,14 +384,14 @@ public final class LabPbrAtlasRegistry {
     @Nullable
     private static Sidecar loadSidecar(ResourceManager manager, Identifier baseId, String suffix,
                                        TextureAtlasSprite base, @Nullable Resource baseResource,
-                                       Map<String, Integer> packPriority) {
+                                       Map<String, Integer> packPriority, Map<String, Boolean> packFormats) {
         Identifier mapId = baseId.withPath(baseId.getPath() + suffix);
         Resource resource = manager.getResource(textureResourceId(mapId)).orElse(null);
         if (resource == null || baseResource == null
                 || !LabPbrFormat.hasAtLeastBasePriority(baseResource.sourcePackId(), resource.sourcePackId(),
                 packPriority.getOrDefault(baseResource.sourcePackId(), -1),
                 packPriority.getOrDefault(resource.sourcePackId(), -1))
-                || !acceptsPackFormat(manager, resource.sourcePackId())) return null;
+                || !packFormats.computeIfAbsent(resource.sourcePackId(), id -> acceptsPackFormat(manager, id))) return null;
 
         NativeImage image = null;
         try (InputStream stream = resource.open()) {
@@ -471,11 +473,14 @@ public final class LabPbrAtlasRegistry {
         Identifier propertiesId = Identifier.fromNamespaceAndPath("minecraft", "optifine/texture.properties");
         Resource propertiesResource = manager.getResourceStack(propertiesId).stream()
                 .filter(r -> sourcePackId.equals(r.sourcePackId())).findFirst().orElse(null);
-        if (propertiesResource == null) return true;
+        return propertiesResource == null || readPackFormat(propertiesResource, sourcePackId);
+    }
+
+    static boolean readPackFormat(Resource propertiesResource, String sourcePackId) {
         Properties properties = new Properties();
         try (var reader = propertiesResource.openAsReader()) {
             properties.load(reader);
-        } catch (IOException failure) {
+        } catch (IOException | IllegalArgumentException failure) {
             Metallum.LOGGER.warn("Could not read LabPBR declaration from pack {}", sourcePackId, failure);
             return false;
         }

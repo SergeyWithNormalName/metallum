@@ -197,6 +197,16 @@ public final class GiDirectDirtyQueue {
 
     int drainTo(final GiDirectSourceEpoch expected, final long tick, final int[] destination,
                 final boolean nearReplayPending) {
+        return drainTo(expected, tick, destination, nearReplayPending, 0L);
+    }
+
+    int drainTo(final GiDirectSourceEpoch expected, final long tick, final int[] destination,
+                final boolean nearReplayPending, final long nearGeometry) {
+        return drainTo(expected, tick, destination, nearReplayPending, nearGeometry, false);
+    }
+
+    int drainTo(final GiDirectSourceEpoch expected, final long tick, final int[] destination,
+                final boolean nearReplayPending, final long nearGeometry, final boolean nearOnly) {
         Objects.requireNonNull(destination, "destination");
         advanceTick(tick);
         if (this.epoch == null || !this.epoch.equals(expected)) {
@@ -209,8 +219,12 @@ public final class GiDirectDirtyQueue {
         int unrestricted = nearReplayPending ? Math.ceilDiv(limit, 4) : limit;
         int count = 0;
         for (; count < limit; count++) {
-            int selected = selectNext(tick, count >= unrestricted);
-            if (selected < 0) {
+            boolean preferNear = count >= unrestricted;
+            // Upload blockers before the remaining light-only work. All geometry
+            // in a batch is visible to every direct-light injection in that batch.
+            int selected = preferNear && nearGeometry != 0L ? selectGeometry(tick, nearGeometry) : -1;
+            if (selected < 0) selected = selectNext(tick, preferNear);
+            if (selected < 0 || nearOnly && selected >= GiDirectSourceLayout.BRICKS_PER_CASCADE) {
                 break;
             }
             Pending entry = this.pending[selected];
@@ -317,6 +331,20 @@ public final class GiDirectDirtyQueue {
         return count;
     }
     long fullVolumeRebuildCount() { return this.fullVolumeRebuilds; }
+
+    private int selectGeometry(final long tick, long mask) {
+        int selected = -1;
+        while (mask != 0L) {
+            int brick = Long.numberOfTrailingZeros(mask);
+            mask &= mask - 1L;
+            Pending candidate = this.pending[brick];
+            if (candidate.queued && (selected < 0
+                    || before(candidate, brick, this.pending[selected], selected, tick))) {
+                selected = brick;
+            }
+        }
+        return selected;
+    }
 
     private int selectNext(final long tick, final boolean preferNear) {
         int selected = -1;

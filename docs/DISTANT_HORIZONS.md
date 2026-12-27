@@ -2,7 +2,7 @@
 
 ## Playing
 
-Use [Distant Horizons 3.4.1 for 26.4](https://modrinth.com/mod/distanthorizons/version/6z84fgxm)
+Use Distant Horizons 3.5.0 or [3.4.1 for 26.4](https://modrinth.com/mod/distanthorizons/version/6z84fgxm)
 alongside the [26.4 dependencies](../README.md#compatibility-and-getting-started).
 DH is optional and distributed separately. Keep the rendering engine at
 `AUTO`. The log should report `BLAZE_3D`, even when the API name is
@@ -24,7 +24,7 @@ MacLuma's stepped mesh or **Off** for clear skies. On an existing profile
 where DH has already saved Off, select Fancy once. The mod leaves the
 stored choice alone.
 
-On DH 3.4.1 the [options hook](../src/main/java/com/metallum/mixin/render/DistantCloudOptionsMixin.java)
+On DH 3.4.1 and 3.5.0 the [options hook](../src/main/java/com/metallum/mixin/render/DistantCloudOptionsMixin.java)
 prevents the automatic reset of that option. Other DH startup changes
 still run. The [layer hook](../src/main/java/com/metallum/mixin/render/DistantCloudLayerMixin.java)
 skips registration of DH's Overworld cloud boxes. Other dimension entries
@@ -163,7 +163,16 @@ stale LODs after each transition.
 ## Terrain lighting and water
 
 [DistantHorizonsLighting](../src/main/java/com/metallum/client/metal/render/DistantHorizonsLighting.java)
-adapts known opaque and transparent terrain vertex layouts. The DH 3.4.1
+adapts known opaque and transparent terrain vertex layouts. DH 3.4.1
+passes attributes directly. DH 3.5.0 uses a vertex ID to decode quad
+records. Use the decoded vertex's material, tint, normal index and light
+byte in both terrain passes. Unknown layouts keep DH's lightmap.
+On an upgrade verify the column builder descriptor and the reads of
+`enableAntiAliasing` and `frameIndexMod8` before enabling the optional
+mixins. Check `DH sun receiver active` as well as LOD motion. A working
+depth composite alone does not verify lighting or shared jitter.
+
+The DH 3.4.1
 mesh writer packs sky light into bits 0–3 of the metadata and block light
 into bits 4–7. Its shader names the two texture coordinates in the opposite
 order. Check the writer whenever upgrading. The material byte distinguishes
@@ -184,7 +193,7 @@ direct light while retaining sky and ambient light. A missing or disabled
 map leaves the shadow response unchanged. Check for
 `DH cloud shadows active, shared terrain transmittance`.
 
-For DH 3.4.1, [DistantColumnsMixin](../src/main/java/com/metallum/mixin/render/DistantColumnsMixin.java)
+For DH 3.4.1 and 3.5.0, [DistantColumnsMixin](../src/main/java/com/metallum/mixin/render/DistantColumnsMixin.java)
 copies the top of each column while the worker owns the main 64×64 render
 source. Never retain a pooled source or read adjacent cropped sources as
 full sections. [DistantTerrainHeights](../src/main/java/com/metallum/client/metal/render/DistantTerrainHeights.java)

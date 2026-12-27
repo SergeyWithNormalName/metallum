@@ -317,7 +317,7 @@ static float4 reflectionHitColor(depth2d<float, access::read> depth,
                                  constant ReflectionView &view, float2 uv,
                                  uint2 hitPixel, float hitDistance, WaterScreenDepthPlane plane,
                                  depth2d<float, access::read> lodDepth, constant ReflectionLodProjection &lod,
-                                 bool hasLod) {
+                                 bool hasLod, bool water) {
     float2 extent = float2(depth.get_width(), depth.get_height());
     float2 grid = uv * extent - 0.5f;
     int2 first = int2(floor(grid));
@@ -328,6 +328,8 @@ static float4 reflectionHitColor(depth2d<float, access::read> depth,
     float slope = length(plane.gradient) / max(plane.center, 1.0e-7f);
     float gain = 0.72f * smoothstep(9.0f, 32.0f, hitDistance) * (1.0f - smoothstep(0.002f, 0.012f, slope));
     float2 detail = mix(fraction, smoothstep(0.0f, 1.0f, fraction), gain);
+    // Keep the true vertical footprint of a subpixel shore through jitter.
+    if (water) detail = fraction;
     float3 color = 0.0f;
     float total = 0.0f;
     float coverage = 0.0f;
@@ -360,6 +362,13 @@ static float4 reflectionHitColor(depth2d<float, access::read> depth,
     return float4(radiance, coverage);
 }
 
+// Match terrainFogBlend: the medium is linear, the chunk fade is eased.
+static float waterPathFog(constant ReflectionView &view, float radial, float horizontal) {
+    float2 t = saturate((float2(radial, horizontal) - view.fogRange.xz)
+        / max(view.fogRange.yw - view.fogRange.xz, 1.0e-5f));
+    return saturate(max(t.x, smoothstep(0.0f, 1.0f, t.y)) * view.fogColor.a);
+}
+
 // Retain atmospheric attenuation over the extra reflected path.
 static float extraReflectionFog(constant ReflectionView &view, float3 origin, float3 end) {
     float3 up = view.viewUp.xyz;
@@ -367,11 +376,20 @@ static float extraReflectionFog(constant ReflectionView &view, float3 origin, fl
     float first = length(origin), total = first + length(reflected);
     float horizontalFirst = length(origin - dot(origin, up) * up);
     float horizontalTotal = horizontalFirst + length(reflected - dot(reflected, up) * up);
-    float firstFog = saturate(max((first - view.fogRange.x) / max(view.fogRange.y - view.fogRange.x, 1.0e-5f),
-        (horizontalFirst - view.fogRange.z) / max(view.fogRange.w - view.fogRange.z, 1.0e-5f)) * view.fogColor.a);
-    float totalFog = saturate(max((total - view.fogRange.x) / max(view.fogRange.y - view.fogRange.x, 1.0e-5f),
-        (horizontalTotal - view.fogRange.z) / max(view.fogRange.w - view.fogRange.z, 1.0e-5f)) * view.fogColor.a);
+    float firstFog = waterPathFog(view, first, horizontalFirst);
+    float totalFog = waterPathFog(view, total, horizontalTotal);
     return saturate((totalFog - firstFog) / max(1.0f - firstFog, 1.0e-5f));
+}
+
+// A raster hit already contains the camera-to-object atmosphere. Transfer
+// only the difference in optical paths. Dividing out fog before reapplying
+// it clipped dark colors, and adding the full path over DH fog washed them out.
+static float3 waterRasterColor(constant ReflectionView &view, float3 source, float3 origin, float3 hit) {
+    float3 horizontal = hit - dot(hit, view.viewUp.xyz) * view.viewUp.xyz;
+    float direct = waterPathFog(view, length(hit), length(horizontal));
+    float reflected = extraReflectionFog(view, origin, hit);
+    float correction = (reflected - direct) / max(1.0f - direct, 0.15f);
+    return max(source + (view.fogColor.rgb - source) * correction, 0.0f);
 }
 
 struct ReflectionRay {
@@ -445,17 +463,23 @@ static float lodSourceVisibility(texture2d<float> fog, float2 uv, uint2 extent) 
     return 1.0f - smoothstep(0.0f, 1.0f, fog.sample(linearFog, uv, level(0.0f)).a);
 }
 
+// Half a raster sample along world up, in blocks. Use the source grid,
+// not the reflection target or the display, including under dynamic scaling.
+static float waterFootprintRadius(constant ReflectionView &view, float viewZ, uint2 extent) {
+    float3 up = view.viewUp.xyz;
+    float2 heightPerNdc = float2(dot(view.inverseProjection[0].xyz, up),
+                                 dot(view.inverseProjection[1].xyz, up));
+    return max(1.0e-5f, -viewZ * dot(abs(heightPerNdc), 1.0f / float2(extent)));
+}
+
 // A DH depth sample includes the distant water itself. Its raster position can
 // move by up to half a pixel independently of the full-detail receiver. Check
 // the actual depth texel, not the point on the outgoing ray (which is always
 // above the water). Only the vertical projection of that footprint matters.
 static float lodWaterClearance(constant ReflectionView &view, float3 samplePosition,
                                float receiverHeight, uint2 extent) {
-    float3 up = view.viewUp.xyz;
-    float2 heightPerNdc = float2(dot(view.inverseProjection[0].xyz, up),
-                                 dot(view.inverseProjection[1].xyz, up));
-    float radius = max(1.0e-5f, -samplePosition.z * dot(abs(heightPerNdc), 1.0f / float2(extent)));
-    return smoothstep(radius, 2.0f * radius, dot(samplePosition, up) - receiverHeight);
+    float radius = waterFootprintRadius(view, samplePosition.z, extent);
+    return smoothstep(radius, 2.0f * radius, dot(samplePosition, view.viewUp.xyz) - receiverHeight);
 }
 
 // DH resolves color separately from its jittered depth. At a silhouette
@@ -633,12 +657,12 @@ static float4 traceReflection(depth2d<float, access::read> depth,
                     if (water && distant && !waterLodInterior(lodDepth, lod, cell, extent)) return 0.0f;
                     // Keep the footprint of a full-detail water hit on its own depth layer.
                     float4 sample = reflectionHitColor(depth, scene, view, hitUv, cell, -hit.z, plane,
-                                                       lodDepth, lod, hasLod && (!water || distant));
+                                                       lodDepth, lod, hasLod && (!water || distant), water);
                     // Fade toward the sky only where the footprint crosses clear depth.
                     if (water) confidence *= screenEdgeWeight(hitUv)
                         * mix(0.35f, 1.0f, smoothstep(0.06f, 0.78f, sample.a));
                     float3 color = max((sample.rgb - view.fogColor.rgb * fog) / max(1.0f - fog, 0.15f), 0.0f);
-                    if (water && !distant) color = mix(color, view.fogColor.rgb, extraReflectionFog(view, origin, rayPoint));
+                    if (water && !distant) color = waterRasterColor(view, sample.rgb, origin, hit);
                     hitDistance = rayDistance;
                     return float4(color, confidence);
                 }
@@ -698,7 +722,10 @@ static float4 traceReflection(depth2d<float, access::read> depth,
     confidence *= 1.0f - smoothstep(0.65f, 0.92f, fog);
     if (confidence < 0.01f) return 0.0f;
     hitDistance = along;
-    return float4(float3(scene.read(source).rgb), confidence);
+    float3 color = float3(scene.read(source).rgb);
+    if (water && !(hasLod && depth.read(source) == 0.0f))
+        color = waterRasterColor(view, color, origin, surface);
+    return float4(color, confidence);
 }
 
 // The world pass runs first on every eligible Hybrid water receiver.
@@ -716,8 +743,10 @@ static half4 blendWaterHit(float4 world, float4 screen) {
 // object from the moving eye, not from the water or the snapped directory.
 static float waterScreenHandoff(float2 cameraToHit, float halfWidth) {
     if (halfWidth <= 0.0f) return 0.0f;
-    float extent = max(abs(cameraToHit.x), abs(cameraToHit.y));
-    return smoothstep(halfWidth - 8.0f, halfWidth, extent);
+    // Radial weight keeps objects at equal range consistent across the
+    // corners of the field. Reach full screen weight before any edge scroll.
+    float width = min(halfWidth * 0.5f, 16.0f);
+    return smoothstep(halfWidth - width, halfWidth, length(cameraToHit));
 }
 
 kernel void metallum_reflection_trace(
@@ -1245,40 +1274,57 @@ static float4 projectedWorldHit(constant ReflectionView &view, ReflectionRay ray
     float2 uv = screenPosition(clip);
     if (any(uv < 0.0f) || any(uv >= 1.0f)) return 0.0f;
     float2 extent = float2(depth.get_width(), depth.get_height());
-    uint2 pixel = uint2(uv * extent);
-    float rasterDepth = depth.read(pixel);
-    if (rasterDepth <= 0.0f) return 0.0f;
-    float3 rasterPosition = viewPosition(view, (float2(pixel) + 0.5f) / extent, rasterDepth);
-    // Only the frontmost raster surface at this position can supply radiance.
+    // Integrate the same subpixel footprint as a screen ray. A single
+    // nearest depth toggles between lit sand and shade with camera jitter.
+    // A missing or occluded tap belongs to world shading, never to sky.
+    float2 grid = uv * extent - 0.5f;
+    int2 first = int2(floor(grid));
+    float2 phase = fract(grid);
     float tolerance = clamp(-position.z * 0.0035f, 0.045f, 0.20f);
-    float depthResidual = abs(rasterPosition.z - position.z);
-    if (depthResidual > tolerance) return 0.0f;
-    confidence = 1.0f - smoothstep(tolerance * 0.45f, tolerance, depthResidual);
-
-    float envFog = saturate((length(rasterPosition) - view.fogRange.x)
-        / max(view.fogRange.y - view.fogRange.x, 1.0e-5f));
-    float3 up = view.viewUp.xyz;
-    float cylindrical = length(rasterPosition - dot(rasterPosition, up) * up);
-    float renderFog = saturate((cylindrical - view.fogRange.z)
-        / max(view.fogRange.w - view.fogRange.z, 1.0e-5f));
-    float fog = saturate(max(envFog, renderFog) * view.fogColor.a);
-    if (fog > 0.85f) return 0.0f;
-    float3 color = float3(scene.read(pixel).rgb);
-    color = max((color - view.fogColor.rgb * fog) / (1.0f - fog), 0.0f);
-    color = mix(color, view.fogColor.rgb, extraReflectionFog(view, ray.origin, position));
+    float3 sum = 0.0f;
+    for (uint tap = 0; tap < 4; ++tap) {
+        int2 offset(tap & 1u, tap >> 1u);
+        uint2 pixel = uint2(clamp(first + offset, int2(0), int2(extent) - 1));
+        float z = depth.read(pixel);
+        if (z <= 0.0f) continue;
+        float rasterZ = viewPosition(view, (float2(pixel) + 0.5f) / extent, z).z;
+        float agreement = 1.0f - smoothstep(tolerance * 0.45f, tolerance, abs(rasterZ - position.z));
+        float2 w = select(1.0f - phase, phase, offset != 0);
+        float weight = w.x * w.y * agreement;
+        sum += float3(scene.read(pixel).rgb) * weight;
+        confidence += weight;
+    }
+    if (confidence <= 0.0f) return 0.0f;
+    float3 color = waterRasterColor(view, sum / confidence, ray.origin, position);
+    confidence = min(confidence, 1.0f);
     return float4(color, worldRayCoverage(view, distance));
+}
+
+// When a bank is thinner than a pixel, the camera can see its sunlit top
+// where the reflected ray intersects its shaded side. Prefer the actual
+// face at contact. This changes radiance only, never hit coverage.
+static float bankRasterWeight(constant ReflectionView &view, ReflectionRay ray, float distance, uint2 extent) {
+    float rise = distance * dot(ray.direction, view.viewUp.xyz);
+    float radius = waterFootprintRadius(view, ray.origin.z + distance * ray.direction.z, extent);
+    return smoothstep(radius, 5.0f * radius, rise);
 }
 
 static float4 resolveWorldSurfaceRadiance(
         constant ReflectionView &view, constant ReflectionEnvironment &environment,
-        ReflectionRay ray, ReflectionSurface surface,
+        ReflectionRay ray, ReflectionSurface surface, bool water,
         depth2d<float, access::read> depth, texture2d<half, access::read> scene,
         depth2d<float> shadow0, depth2d<float> shadow1, depth2d<float> shadow2, sampler shadowSampler) {
     if (surface.distance <= 0.0f) return 0.0f;
     float confidence = 0.0f;
     float4 radiance = 0.0f;
     if (view.viewUp.w >= 0.0f) {
-        radiance = projectedWorldHit(view, ray, surface.distance, depth, scene, confidence);
+        bool bank = water && !surface.model && abs(surface.normal.y) < 0.05f;
+        float weight = bank ? bankRasterWeight(view, ray, surface.distance,
+            uint2(depth.get_width(), depth.get_height())) : 1.0f;
+        if (weight > 0.0f) {
+            radiance = projectedWorldHit(view, ray, surface.distance, depth, scene, confidence);
+            confidence *= weight;
+        }
     }
     if (radiance.a <= 0.0f || confidence < 1.0f) {
         float4 shaded = shadeWorldReflection(view, environment, ray, surface,
@@ -1327,7 +1373,7 @@ kernel void metallum_reflection_water_world(
         models, modelTextures, modelSampler, water, 0.0f, false,
         iceReceiver(kind) || kind == glassReceiverKind ? iceReflectionBias : terrainReflectionMinDistance);
     if (surface.distance <= 0.0f) return;
-    float4 radiance = resolveWorldSurfaceRadiance(view, environment, ray, surface,
+    float4 radiance = resolveWorldSurfaceRadiance(view, environment, ray, surface, water,
         depth, scene, shadow0, shadow1, shadow2, shadowSampler);
     if (water && view.viewUp.w >= 0.0f && !surface.model) {
         float3 hit = ray.origin + ray.direction * surface.distance;
@@ -1452,7 +1498,7 @@ kernel void metallum_reflection_world_fallback(
                     models, modelTextures, modelSampler, false, screenHitDistance, resolved.a >= 1.0f,
                     iceReceiver(receiverKind(query)) || receiverKind(query) == glassReceiverKind
                         ? iceReflectionBias : terrainReflectionMinDistance);
-            float4 world = resolveWorldSurfaceRadiance(view, environment, ray, surface,
+            float4 world = resolveWorldSurfaceRadiance(view, environment, ray, surface, false,
                     depth, scene, shadow0, shadow1, shadow2, shadowSampler);
             hit = world.a > 0.0f;
             if (hit) {

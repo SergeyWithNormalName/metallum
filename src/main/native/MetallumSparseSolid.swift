@@ -70,7 +70,7 @@ public func sparseSolidEvaluator(_ device: MTLDevice, _ source: UnsafePointer<CC
             let library = try device.makeLibrary(source: String(cString: source), options: nil)
             function = library.makeFunction(name: "main0")
         } else {
-            let library = metallumResolveNativeTerrainShaders(device: device)
+            let library = metallumResolveNativeTerrainShaders(device: device, entry: "terrain_sparse_evaluate")
             function = library?.makeFunction(name: "terrain_sparse_evaluate")
         }
         guard let function else { return nil }

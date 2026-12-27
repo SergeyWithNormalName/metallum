@@ -78,10 +78,11 @@ uses the lighting preset's grid, independent of the disabled SSR control.
 Resolution changes reuse immutable pipelines on the same device.
 
 In Hybrid, water queries known world geometry first. The field scrolls in
-16-block steps. For on-screen terrain, its last eight blocks of guaranteed
-horizontal reach blend toward reliable SSR color. The blend follows the
-camera and the reflected hit, independent of where the ray first touches
-water. A screen miss keeps the world hit. Screen color never reduces world
+16-block steps. For on-screen terrain, the blend toward reliable SSR
+color is radial around the eye. It spans the outer half of the guaranteed
+horizontal radius, capped at 16 blocks. The default field blends from 48
+to 64 blocks. Equal-distance hits along a diagonal and along an axis
+get the same weight, independent of where the ray first touches water. A screen miss keeps the world hit. Screen color never reduces world
 coverage. Other materials can use SSR first, with world queries on misses,
 incomplete hits and possible foreground model intersections.
 
@@ -106,6 +107,20 @@ then stores signed offsets from the page start in units of 16 bytes. The
 directory owns coverage. All ranges share the page's submission lifetime.
 If any range fails to fit, the allocator returns the whole reservation and
 the missing geometry still follows the unknown-coverage rule.
+
+When a world hit projects onto the screen, four depth-tested samples
+supply its color. Unmatched area uses the shaded world hit. At a vertical
+bank less than a few source pixels above water, prefer the intersected
+side face to a raster sample that can include a sunlit top. The projected
+hit and the water screen ray share bilinear radiance sampling and correct
+only the difference between the direct and reflected fog paths. The final
+water resolve keeps linear vertical weights for narrow shorelines.
+
+For both terrain page capture and mesh snapshots, use the accepted
+Sodium render pass to set triangle coverage. SOLID has no alpha test.
+CUTOUT rejects atlas alpha below 0.5 and continues the same ray, matching
+the terrain raster. Surface and emission tags can repurpose the material
+bits that originally encoded Sodium's cutoff.
 
 During color filtering, only matching depths supply radiance. Coverage
 counts all samples with geometry, including a bank behind thin grass.

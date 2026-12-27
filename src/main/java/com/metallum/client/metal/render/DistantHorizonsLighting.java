@@ -2,7 +2,7 @@ package com.metallum.client.metal.render;
 
 import java.util.regex.Pattern;
 
-/** Small vertex-only adapter for DH 3.4's textured Blaze3D mesh layout. */
+/** Small vertex-only adapter for DH's attribute and decoded-quad Blaze3D layouts. */
 final class DistantHorizonsLighting {
     static final int SLOT = 30;
     static final int HEIGHT_SLOT = 29;
@@ -201,6 +201,14 @@ final class DistantHorizonsLighting {
 
     private DistantHorizonsLighting() {}
 
+    // DH 3.5 fetches the same light byte, tint, material and face from quad
+    // records. Reuse the decoded vertex, never read the records a second time.
+    private static final String QUAD_INPUT = "uint gl_VertexIndex [[vertex_id]]";
+    private static final String QUAD_MULTIPLY = "out.vertexColor *= vertex0.color;";
+    private static final String QUAD_LIGHT = LIGHT.replace("in.vPositionAndMeta.w", "meta")
+            .replace("in.vColor", "vertex0.color")
+            .replace("in.materialNormalTile.x", "vertex0.material");
+
     static boolean isPatched(String source) {
         return source.contains(ARGUMENT);
     }
@@ -212,12 +220,23 @@ final class DistantHorizonsLighting {
                 || isPatched(source)) return source;
 
         // A new DH mesh ABI or SPIRV-Cross layout can still render with the stock lightmap.
-        int input = source.indexOf(INPUT);
-        int color = source.indexOf(MULTIPLY);
+        boolean quad = source.contains(QUAD_INPUT);
+        if (quad) {
+            if (source.contains(INPUT) || !source.contains("DhVertex vertex0 = dh_decodeVertex(")
+                    || !source.contains("float3 vPosition = vertex0.position;")
+                    || !source.contains("uint meta = vertex0.meta;")
+                    || !source.contains("out.vNormalIndex = vertex0.normalIndex;")
+                    || !source.contains("vertex0.material = lastWords.z >> 24u;")) return source;
+        } else if (!source.contains("uint meta = in.vPositionAndMeta.w;")
+                || !source.contains("out.vNormalIndex = in.materialNormalTile.y;")) return source;
+        String argument = quad ? QUAD_INPUT : INPUT;
+        String multiply = quad ? QUAD_MULTIPLY : MULTIPLY;
+        int input = source.indexOf(argument);
+        int color = source.indexOf(multiply);
         var projection = PROJECTION.matcher(source);
         var lightmap = LIGHTMAP_SAMPLE.matcher(source);
-        if (input < 0 || color < input || source.lastIndexOf(INPUT) != input
-                || source.lastIndexOf(MULTIPLY) != color || source.contains("[[buffer(" + SLOT + ")]]")
+        if (input < 0 || color < input || source.lastIndexOf(argument) != input
+                || source.lastIndexOf(multiply) != color || source.contains("[[buffer(" + SLOT + ")]]")
                 || source.contains("[[buffer(" + HEIGHT_SLOT + ")]]")
                 || !source.contains("int3 relOffset = ") || !source.contains(".uCorseCameraPos;")
                 || !source.contains("float vertexYPos = vPosition.y + ")
@@ -225,15 +244,13 @@ final class DistantHorizonsLighting {
                 || source.contains("[[texture(" + CLOUD_SLOT + ")]]")
                 || !projection.find() || projection.start() <= color
                 || !lightmap.find() || lightmap.start() >= color
-                || !source.contains("uint meta = in.vPositionAndMeta.w;")
-                || !source.contains("out.vNormalIndex = in.materialNormalTile.y;")
                 || !source.contains("float skyLight =") || !source.contains("float blockLight =")
                 || !source.contains("out.vertexColor = float4(uLightMap.sample(")
                 || !source.contains(".xyz, 1.0);")
                 || !source.contains("uIsWhiteWorld")) return source;
-        int after = input + INPUT.length();
+        int after = input + argument.length();
         return source.substring(0, after) + ARGUMENT + source.substring(after, color)
-                + LIGHT.replace("SHARED", projection.group(1)).replace("LIGHTMAP_SAMPLER", lightmap.group(1))
-                + source.substring(color + MULTIPLY.length());
+                + (quad ? QUAD_LIGHT : LIGHT).replace("SHARED", projection.group(1)).replace("LIGHTMAP_SAMPLER", lightmap.group(1))
+                + source.substring(color + multiply.length());
     }
 }

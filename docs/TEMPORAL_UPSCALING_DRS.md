@@ -50,6 +50,13 @@ separate depth input for the camera motion calculation only. MetalFX resolves
 directly to display size, then HDR/UI composition consumes that output. The jitter phase count follows the actual render-to-output
 ratio and the scaler receives pixel-space jitter.
 
+Terrain tile lighting uses the exact scene extent for color, depth and
+memoryless receiver planes. The R8 reactive mask may be larger in either
+dimension, provided it covers the scene. The pass writes the active rectangle
+at the origin. Check compatibility before selecting tile shaders so an
+incompatible group can use ordinary terrain lighting. `terrainVertexValidation`
+checks the resolved color, depth and mask at fixed and dynamic scales.
+
 A render-extent change alone preserves the frame history and FI coordinator
 when both frames use Dynamic Temporal with the same display extent and
 generation contract. See `FrameState.transitionResetReasons` and the

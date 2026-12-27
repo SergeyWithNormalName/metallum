@@ -52,6 +52,11 @@ public final class GiDirectSourceCpuTests {
         queueBoundsCoalescingAndStarvation();
         geometryReplayIsCascadeScopedAndSurvivesEpochRollover();
         liveGeometryReplayUsesOnlyCompletedPacketProofs();
+        liveInjectionsFollowTheLatestGeometryPerCascade();
+        nearOcclusionUsesConservativeRayBounds();
+        nearBlockerUpdatesPrecedeLightOnlyWork();
+        groupedNearWritesRetainExactOwnership();
+        groupedReceiptsMustBeCompleteAndCurrent();
         frozenTransportSettlementSurvivesIncrementalReplay();
         try {
             GiScrollAffectedOwnershipCpuTests.main(new String[0]);
@@ -62,6 +67,7 @@ public final class GiDirectSourceCpuTests {
         nearReplaySharesAgedOuterBatches();
         acceptedFailureRetriesAndStaleCompletionCannotPublish();
         sameCommandProjectedSourceSurvivesExactIdentityChurn();
+        liveNearReadsRequireCompletedDisjointTextures();
         rotatedLifetimeCountersCanProveASettledCurrentField();
     }
 
@@ -937,6 +943,167 @@ public final class GiDirectSourceCpuTests {
                 "a changed material epoch preserved stale replay progress");
     }
 
+    private static void liveInjectionsFollowTheLatestGeometryPerCascade() {
+        var first = epoch(1L, 1L);
+        var next = epoch(2L, 1L);
+        var replay = new GiDirectGeometryReplay();
+        replay.reset(first);
+        replay.requireCascade(first, 0, true);
+        replay.requireCascade(first, 1, true);
+        replay.completeBatch(first, new int[]{0, 1, 64}, 3, 0b010, 0b011);
+        replay.completeBatch(first, new int[]{2, 65}, 2, 0, 0);
+        // A new C0 blocker revokes C0 ray results. The ray-free brick and C1 survive.
+        replay.completeBatch(first, new int[]{3, 4, 66}, 3, 0, 0b001);
+        replay.completeBatch(first, new int[]{63, 67}, 2, 0, 0);
+        replay.completeBatch(next, new int[]{5}, 1, 0, 0b001);
+        replay.rotate(next, 0b111);
+        check(replay.begin(next, 0, true) && replay.begin(next, 1, true)
+                        && replay.pendingBrickMask(0) == ~(Long.MIN_VALUE | 0b11010L)
+                        && replay.pendingBrickMask(1) == ~0b1111L,
+                "G3 reused stale occlusion or lost injections made after the last geometry update");
+        replay.reset(first);
+        replay.requireCascade(first, 0, true);
+        replay.completeBatch(first, new int[]{0, 1}, 2, 0, 1);
+        replay.rotate(next, 0b110);
+        check(replay.begin(next, 0, true) && replay.pendingBrickMask(0) == -1L,
+                "G3 carried injections across a different physical grid");
+    }
+
+    private static void nearOcclusionUsesConservativeRayBounds() {
+        for (int a = 0; a < 64; a++) for (int b = 0; b < 64; b++) {
+            int x0 = Math.min(a & 3, b & 3), x1 = Math.max(a & 3, b & 3);
+            int y0 = Math.min((a >> 2) & 3, (b >> 2) & 3), y1 = Math.max((a >> 2) & 3, (b >> 2) & 3);
+            int z0 = Math.min(a >> 4, b >> 4), z1 = Math.max(a >> 4, b >> 4);
+            long expected = 0L;
+            for (int z = z0; z <= z1; z++) for (int y = y0; y <= y1; y++) {
+                for (int x = x0; x <= x1; x++) expected |= 1L << GiDirectSourceLayout.brickId(0, x, y, z);
+            }
+            check(GiDirectSourceGpuResources.PreparedBatch.box(x0, x1, y0, y1, z0, z1) == expected,
+                    "conservative near footprint lost a brick");
+        }
+        try (var arena = Arena.ofConfined()) {
+            var header = arena.allocate(GiDirectSourceGpuResources.HEADER_BYTES, 8);
+            var bricks = arena.allocate(GiDirectSourceGpuResources.BRICK_BYTES, 8);
+            var cells = arena.allocate((long) GiSemanticDirectFieldView.CELLS_PER_BRICK
+                    * GiDirectSourceGpuResources.CELL_BYTES, 8);
+            var sources = arena.allocate(2L * GiDirectSourceGpuResources.SOURCE_BYTES, 8);
+            var packet = new GiDirectSourceGpuResources.PreparedBatch(header, bricks, cells, sources, 1, 2);
+            var f32 = ValueLayout.JAVA_FLOAT.withOrder(ByteOrder.LITTLE_ENDIAN);
+            var i32 = ValueLayout.JAVA_INT.withOrder(ByteOrder.LITTLE_ENDIAN);
+            header.set(f32, 140, 1);
+            check(packet.nearGeometryReads(0, 21) == ((1L << 21) | (1L << 25) | (1L << 29)),
+                    "sky column escaped its near grid");
+            header.set(f32, 108, 1);
+            header.set(f32, 96, -1);
+            header.set(f32, 104, 1);
+            long diagonal = packet.nearGeometryReads(0, 21);
+            check((diagonal & (1L << 52)) != 0 && (diagonal & (1L << 22)) == 0,
+                    "directional signs or sky union lost");
+            header.fill((byte) 0);
+            bricks.set(i32, 16, 1);
+            bricks.set(i32, 20, 1);
+            for (int axis = 0; axis < 3; axis++) {
+                sources.set(f32, GiDirectSourceGpuResources.SOURCE_BYTES + 4L * axis, 8.0f);
+            }
+            check(packet.nearGeometryReads(0, 63) == -1L,
+                    "point-source supercover dropped boundary neighbours");
+            bricks.set(i32, 16, 2);
+            check(packet.nearGeometryReads(0, 0) == -1L, "malformed source span narrowed replay");
+        }
+        var replay = new GiDirectGeometryReplay();
+        var first = epoch(1L, 1L);
+        var next = epoch(2L, 1L);
+        replay.reset(first);
+        replay.completeBatch(first, new int[]{1, 2}, 2, 0, 1, 6L, new long[]{2L, 4L | Long.MIN_VALUE});
+        replay.rotate(next, 0b110, true);
+        replay.requireCascade(next, 0, true);
+        replay.completeBatch(next, new int[]{63}, 1, 0, 1, Long.MIN_VALUE, new long[]{-1L});
+        check(replay.begin(next, 0, true) && replay.pendingBrickMask(0) == ~(2L | Long.MIN_VALUE),
+                "unchanged injection was discarded or the distant blocker did not invalidate its ray");
+        replay.restartNearAfterFailure(next);
+        check(replay.begin(next, 0, true) && replay.pendingBrickMask(0) == -1L,
+                "partial native failure retained unproven occlusion");
+        long[] content = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+        long[] geometry = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+        Arrays.fill(content, 4L);
+        Arrays.fill(geometry, 5L);
+        var accepted = new GiDirectSourceCoordinator.AcceptedBatch();
+        accepted.admit(next, new int[]{1, 66}, 2, content, geometry, content, 10L, 11L, 12L, 0L, 0L);
+        check(accepted.invalidateFailedWrites(content, geometry)
+                        && content[1] == 0 && content[66] == 0 && geometry[1] == 0 && geometry[66] == 0
+                        && content[2] == 4 && geometry[2] == 5,
+                "G3 failed write did not revoke exactly the uncertain stamps");
+    }
+
+    private static void groupedReceiptsMustBeCompleteAndCurrent() {
+        for (int count = 0; count <= 4; count++) {
+            for (int ok = -1; ok <= 4; ok++) for (int errors = -1; errors <= 4; errors++) {
+                for (boolean current : new boolean[]{true, false}) {
+                    int expected = GiDirectSourceGpuResources.STATUS_INVALID;
+                    if (count > 0 && count <= 3 && ok >= 0 && ok + errors == count) {
+                        if (errors == 1) expected = GiDirectSourceGpuResources.STATUS_REJECTED;
+                        if (errors == 0 && current) expected = GiDirectSourceGpuResources.STATUS_OK;
+                    }
+                    int result = GiDirectSourceGpuResources.completedGroupStatus(
+                            count, 12, 34, 12 + ok, 34 + errors, current);
+                    check(expected == result, "G3 group accepted a partial, mixed, stale or regressed receipt");
+                }
+            }
+        }
+    }
+
+    private static void groupedNearWritesRetainExactOwnership() {
+        var epoch = epoch(1L, 1L);
+        var queue = new GiDirectDirtyQueue();
+        queue.rotateEpoch(epoch);
+        for (int i = 0; i < 43; i++) queue.enqueue(epoch, i, 1L);
+        queue.enqueue(epoch, 64, 1L);
+        int[][] packets = new int[GiDirectSourceGpuResources.MAX_PENDING_BATCHES][16];
+        int[] sizes = {16, 16, 11};
+        long seen = 0L;
+        for (int i = 0; i < packets.length; i++) {
+            int count = queue.drainTo(epoch, i + 1, packets[i], true, 0L, i > 0);
+            check(count == sizes[i], "G3 continuation consumed outer work");
+            for (int j = 0; j < count; j++) {
+                long bit = 1L << packets[i][j];
+                check((seen & bit) == 0L, "G3 continuation repeated a write");
+                seen |= bit;
+            }
+        }
+        check(queue.inFlightCount() == 43 && queue.pendingCount() == 1, "G3 group ownership drift");
+        for (int i = 0; i < packets.length; i++) queue.retryBatch(epoch, packets[i], sizes[i], 3L);
+        check(queue.pendingCount() == 44 && queue.inFlightCount() == 0, "G3 failed group lost writes");
+        var replay = new GiDirectGeometryReplay();
+        replay.reset(epoch);
+        replay.requireCascade(epoch, 0, true);
+        replay.completeBatch(epoch, new int[]{1}, 1, 0, 1, 2L, new long[]{2L | Long.MIN_VALUE});
+        int[] second = {2, 63};
+        replay.completeBatch(epoch, second, 2, 0, 1, Long.MIN_VALUE, new long[]{4L, 2L | Long.MIN_VALUE});
+        replay.revokeCrossPacketReads(second, 2, 2L);
+        check(replay.begin(epoch, 0, true) && replay.pendingBrickMask(0) == ~4L,
+                "G3 cross-packet reads retained a dependency in either direction");
+    }
+
+    private static void nearBlockerUpdatesPrecedeLightOnlyWork() {
+        var epoch = epoch(1L, 1L);
+        var queue = new GiDirectDirtyQueue();
+        queue.rotateEpoch(epoch);
+        for (int i = 64; i < 80; i++) queue.enqueue(epoch, i, 0L);
+        long tick = GiDirectDirtyQueue.STARVATION_TICKS;
+        for (int i = 0; i < 16; i++) queue.enqueue(epoch, i, tick);
+        queue.enqueue(epoch, 63, tick);
+        int[] batch = new int[16];
+        check(queue.drainTo(epoch, tick, batch, true, Long.MIN_VALUE | 1L << 14) == 16
+                        && batch[0] == 64 && batch[3] == 67 && batch[4] == 14 && batch[5] == 63
+                        && batch[6] == 0 && batch[15] == 9,
+                "G3 must preserve aged work and prefer queued near geometry during live replay");
+        queue.completeBatch(epoch, batch, 16);
+        check(queue.drainTo(epoch, tick + 1, batch, true, Long.MIN_VALUE) == 16
+                        && batch[0] == 68 && batch[4] == 10 && batch[8] == 15 && batch[9] == 72
+                        && queue.telemetry().algebraIsExact(),
+                "G3 re-admitted a retired blocker or withheld spare slots from older work");
+    }
+
     private static void frozenTransportSettlementSurvivesIncrementalReplay() {
         int count = GiDirectSourceLayout.TOTAL_BRICKS;
         long[] content = new long[count], geometry = new long[count], sources = new long[count];
@@ -1070,6 +1237,7 @@ public final class GiDirectSourceCpuTests {
         long[] submittedKeys = new long[GiDirectSourceLayout.TOTAL_BRICKS];
         desiredStamps[3] = 31L;
         desiredStamps[7] = 37L;
+        desiredGeometryStamps[7] = 29L;
         desiredKeys[3] = 41L;
         desiredKeys[7] = 43L;
         GiDirectSourceCoordinator.AcceptedBatch accepted =
@@ -1107,7 +1275,9 @@ public final class GiDirectSourceCpuTests {
                         accepted.epoch(), accepted.brickIds(), accepted.count())
                         == GiDirectDirtyQueue.CompletionResult.COMPLETED,
                 "successful G3 retry did not retire current ownership");
-        accepted.publishTo(submittedStamps, submittedGeometryStamps, submittedKeys);
+        check(accepted.publishTo(submittedStamps, submittedGeometryStamps, submittedKeys) == 1
+                        && submittedGeometryStamps[7] == 29L,
+                "retry lost the cascade whose geometry changed");
         accepted.clear();
         check(submittedStamps[3] == 31L && submittedStamps[7] == 37L
                         && submittedKeys[3] == 41L && submittedKeys[7] == 43L
@@ -1164,6 +1334,22 @@ public final class GiDirectSourceCpuTests {
         queue.enqueue(second, 0, 40L);
         check(!GiDirectSourceCoordinator.isSettledTransportSource(queue.epochTelemetry()),
                 "pending current G3 work was admitted to G4");
+    }
+
+    private static void liveNearReadsRequireCompletedDisjointTextures() {
+        var accepted = new GiDirectSourceCoordinator.AcceptedBatch();
+        long[] stamps = new long[GiDirectSourceLayout.TOTAL_BRICKS];
+        var current = epoch(1L, 1L);
+        for (int id : new int[]{0, 63, 64, 191}) {
+            accepted.admit(current, new int[]{90, id}, 2, stamps, stamps, stamps, 11, 12, 13, 0, 0);
+            accepted.recordUnchangedNear(false);
+            check(!accepted.preservesNear(current), "unready field authorized a near read");
+            accepted.recordUnchangedNear(true);
+            check(accepted.preservesNear(current) == (id >= 64), "near write misclassified");
+            check(!accepted.preservesNear(epoch(2L, 1L)), "near read crossed field identity");
+            accepted.clear();
+            check(!accepted.preservesNear(current), "retired near proof survived");
+        }
     }
 
     private static void sameCommandProjectedSourceSurvivesExactIdentityChurn() {

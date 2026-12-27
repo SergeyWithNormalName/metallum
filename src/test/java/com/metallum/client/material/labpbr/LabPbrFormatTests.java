@@ -1,7 +1,10 @@
 package com.metallum.client.material.labpbr;
 
 import com.mojang.blaze3d.platform.NativeImage;
+import net.minecraft.server.packs.resources.Resource;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Properties;
 
 /** CPU-only contracts for format admission and the companion-atlas presence marker. */
@@ -31,6 +34,9 @@ public final class LabPbrFormatTests {
         require(!LabPbrFormat.acceptsTextureProperties(declared), "oldPBR sidecars must not be decoded as LabPBR");
         declared.setProperty("format", "lab-pbr/1.2");
         require(!LabPbrFormat.acceptsTextureProperties(declared), "unsupported LabPBR version must be ignored");
+        String declaration = "format=lab-pbr/1.3\n";
+        require(!readPackFormat(declaration + "bad=\\u00G0\n"), "malformed LabPBR declaration was accepted");
+        require(readPackFormat(declaration), "one damaged pack affected another pack's valid maps");
 
         checkPresence(false, false, 0);
         checkPresence(true, false, LabPbrFormat.NORMAL_PRESENT);
@@ -42,6 +48,11 @@ public final class LabPbrFormatTests {
         runMipFixtures();
         testSpriteSourceFilter();
         System.out.println("PASS LabPBR format and atlas presence contracts");
+    }
+
+    private static boolean readPackFormat(String text) {
+        Resource resource = new Resource(null, () -> new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)));
+        return LabPbrAtlasRegistry.readPackFormat(resource, "test-pack");
     }
 
     private static void testSpriteSourceFilter() {

@@ -67,6 +67,7 @@ kernel void test_projected_world_hit(depth2d<float, access::read> depth [[textur
         texture2d<half, access::read> scene [[texture(1)]],
         constant ReflectionView &view [[buffer(0)]], device float4 *result [[buffer(1)]]) {
     ReflectionRay ray = {float3(0.0f), float3(0.0f, 0.0f, -1.0f)};
+    ray.origin.y = view.cameraInField.y;
     float confidence = 0.0f;
     result[0] = projectedWorldHit(view, ray, 40.0f, depth, scene, confidence);
     float occludedConfidence = 1.0f;
@@ -85,6 +86,20 @@ kernel void test_reflection_depth(depth2d<float, access::read> depth [[texture(0
                     reflectionDepth(depth, lodDepth, view, lod, hasLod != 0u, uint2(1u, 0u)),
                     reflectionDepth(depth, lodDepth, view, lod, hasLod != 0u, uint2(2u, 0u)),
                     reflectionDepth(depth, lodDepth, view, lod, false, uint2(0u, 0u)));
+}
+
+kernel void test_bank_footprint(constant ReflectionView &view [[buffer(0)]], device float4 *weights [[buffer(1)]]) {
+    ReflectionRay ray = {float3(0.0f, 0.0f, -20.0f), float3(0.0f, 0.03f, -1.0f)};
+    weights[0] = float4(bankRasterWeight(view, ray, 20.0f, uint2(100, 50)),
+                     bankRasterWeight(view, ray, 20.0f, uint2(100, 200)),
+                     bankRasterWeight(view, ray, 20.0f, uint2(100, 400)),
+                     bankRasterWeight(view, ray, 20.0f, uint2(400, 200)));
+    // Looking straight along an already fogged path must preserve even
+    // the darkest raster values. Compare axial and diagonal handoffs.
+    float3 source(0.04f, 0.08f, 0.12f);
+    float3 color = waterRasterColor(view, source, ray.origin, float3(0, 0, -140));
+    weights[1] = float4(color - source, waterScreenHandoff(float2(56, 0), 64)
+                         - waterScreenHandoff(float2(0.6f, 0.8f) * 56.0f, 64));
 }
 
 kernel void test_water_handoff(device float4 *weights [[buffer(0)]], uint i [[thread_position_in_grid]]) {
@@ -268,14 +283,33 @@ try require(fogValues.x == 0 && fogValues.w == 0 && fogValues.y > 0 && fogValues
     "Reflected fog near/far/finite contract failed: \(fogValues)")
 print("Reflection fog preserves near paths and attenuates the distant reflected segment")
 
+let bankPipeline = try pipeline("test_bank_footprint")
+let bankCommands = queue.makeCommandBuffer()!
+let bankEncoder = bankCommands.makeComputeCommandEncoder()!
+bankEncoder.setComputePipelineState(bankPipeline)
+fogView.withUnsafeBytes { bankEncoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+bankEncoder.setBuffer(buffer, offset: 0, index: 1)
+let bankGrid = MTLSize(width: 1, height: 1, depth: 1)
+bankEncoder.dispatchThreads(bankGrid, threadsPerThreadgroup: bankGrid)
+bankEncoder.endEncoding()
+bankCommands.commit()
+bankCommands.waitUntilCompleted()
+let bankWeights = buffer.contents().load(as: SIMD4<Float>.self)
+let pathError = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)[1]
+try require(simd_length(pathError) < 0.0001, "Water fog or diagonal handoff mismatch: \(pathError)")
+try require(bankCommands.status == .completed && bankWeights.x == 0 && abs(bankWeights.y - 0.5) < 0.001
+    && bankWeights.z == 1 && bankWeights.w == bankWeights.y, "Waterline footprint: \(bankWeights)")
+
 let projectedTest = try pipeline("test_projected_world_hit")
 let projectedColor = SIMD4<Float>(0.125, 0.25, 0.5, 1)
 upload(scene, [SIMD4<Float16>](repeating: SIMD4<Float16>(projectedColor), count: width * height))
-func projectedWorldTest(depthResidual: Float) throws
+func projectedWorldTest(depthResidual: Float, occludeRow: Bool = false) throws
     -> (radiance: SIMD4<Float>, status: SIMD4<Float>) {
     // This projection maps view z=-40 to device depth 0.05/40. The test's
     // residual therefore controls the exact frontmost-depth mismatch in view units.
-    upload(depth, [Float](repeating: 0.05 / (40 + depthResidual), count: width * height))
+    var depths = [Float](repeating: 0.05 / (40 + depthResidual), count: width * height)
+    if occludeRow { depths[(height / 2 + 1) * width + width / 2] = 0.05 / 10 }
+    upload(depth, depths)
     let commands = queue.makeCommandBuffer()!
     let encoder = commands.makeComputeCommandEncoder()!
     encoder.setComputePipelineState(projectedTest)
@@ -309,6 +343,24 @@ let projectedOutsideTolerance = try projectedWorldTest(depthResidual: 1.01 * 0.1
 try require(projectedOutsideTolerance.radiance == .zero && projectedOutsideTolerance.status.z == 0,
     "World-hit reprojection accepted a surface outside its depth tolerance: \(projectedOutsideTolerance)")
 print("World-hit reprojection confidence passed exact, partial, zero-edge, occluded, and offscreen cases")
+
+// Pan a one-texel bank across a pixel center. Even at the midpoint, the
+// irradiance must change continuously and an occluder must not bleed through.
+var bankColors = [SIMD4<Float16>](repeating: SIMD4(0, 0, 0, 1), count: width * height)
+bankColors[(height / 2 + 1) * width + width / 2] = SIMD4(1, 1, 1, 1)
+upload(scene, bankColors)
+for i in 0...16 {
+    let phase = Float(i) / 16
+    view[15].y = phase * 80 / Float(height)
+    let bank = try projectedWorldTest(depthResidual: 0)
+    try require(abs(bank.radiance.x - phase) < 0.001 && bank.status.z > 0.999,
+                "Shoreline radiance jumped at phase \(phase): \(bank)")
+    let hidden = try projectedWorldTest(depthResidual: 0, occludeRow: true)
+    try require(hidden.radiance.x == 0 && abs(hidden.status.z - (1 - phase)) < 0.001,
+                "Foreground color leaked into projected water at phase \(phase): \(hidden)")
+}
+view[15].y = 0
+print("Water reprojection preserves subpixel bank radiance and rejects occluders")
 
 let noFog = texture(.rgba16Float, 1, 1)
 func traceScene(_ z: [Float], _ colors: [SIMD4<Float16>], sourceX: Float = 0.5,

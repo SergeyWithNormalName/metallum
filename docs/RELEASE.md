@@ -1,10 +1,16 @@
 ## MacLuma 1.0.0 for Apple Silicon
 
-**Native Metal rendering for Minecraft Java Edition on Apple Silicon.** Watch lanterns shimmer on ice, explore caves lit by glow berries, and pitch a tent by the lake at dusk. MacLuma adds dynamic lighting, reflections, shadows and MetalFX scaling.
+**Native Metal rendering for Minecraft Java Edition on Apple Silicon.** MacLuma adds dynamic lighting, reflections, shadows and MetalFX scaling.
 
-![Last light at camp](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-camp.png)
+<!-- gallery:start -->
 
-[Last light at camp · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-camp.png)
+A campfire lights the striped tent. A blue soul lantern hangs over the dock at sunset.
+
+![A campfire beside a striped tent and a blue soul lantern on the dock](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-camp.png)
+
+[Firelight and a soul lantern · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-camp.png)
+
+<!-- gallery:end -->
 
 ### Choose one download
 
@@ -17,8 +23,8 @@ Use an **Apple Silicon Mac**, **macOS 14 or later** and **ARM64 Java 25**. Choos
 | 26.2 | [26.2 JAR](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-mc26.2-1.0.0.jar) | 0.19.2+ | [Sodium 0.9.1](https://modrinth.com/mod/sodium/version/2Yom1N68) |
 
 1. Remove older MacLuma or Metallum JARs and Iris from this instance. Put the matching MacLuma JAR and required mods in the client’s `mods` folder.
-2. Launch Minecraft. The first launch can take longer while shaders compile. If you previously used OpenGL or Vulkan, select **Prefer Metal** and restart.
-3. Start with **Medium** and **Natural** in **Options → MacLuma**. Restart after changing quality presets. [Distant Horizons 3.4.1](https://github.com/SergeyWithNormalName/metallum/blob/v1.0.0/docs/DISTANT_HORIZONS.md) is optional on 26.4.
+2. Launch Minecraft. Shader compilation and MetalFX setup can take tens of seconds on first launch. Changing resource packs can trigger another round of shader compilation. If you previously used OpenGL or Vulkan, select **Prefer Metal** and restart.
+3. Start with **Medium** and **Natural** in **Options → MacLuma**. Restart after changing quality presets. On 26.4 you can also install [Distant Horizons 3.4.1 or 3.5.0](https://github.com/SergeyWithNormalName/metallum/blob/v1.0.0/docs/DISTANT_HORIZONS.md).
 
 ### What to try
 
@@ -29,7 +35,9 @@ Use an **Apple Silicon Mac**, **macOS 14 or later** and **ARM64 Java 25**. Choos
 
 ### Known limits
 
-World-space reflections and indirect lighting are experimental. Reflections can lose detail near screen edges. Indirect light can take time to settle after teleporting or flying quickly. To disable it, turn off **Indirect Lighting** and restart. If moving entities leave trails, try **MetalFX Spatial**.
+World-space reflections and indirect lighting are experimental. Reflections can lose detail near screen edges. Indirect light can take a moment to update when you place or remove a light source, fly quickly or teleport. To disable it, turn off **Indirect Lighting** and restart. If moving entities leave trails, try **MetalFX Spatial**.
+
+<!-- gallery:start -->
 
 ### In game
 
@@ -76,6 +84,8 @@ Captured in Minecraft Java 26.4 on an Apple M1 Pro at 2560 × 1440 with the Natu
 [The first lights of winter · 2560 × 1440](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-snow.png)
 
 The stone idol is our tribute to [The Temple of Notch by disco_](https://www.planetminecraft.com/project/the-shrine-of-notch/).
+
+<!-- gallery:end -->
 
 [Report a problem](https://github.com/SergeyWithNormalName/metallum/issues) with your chip, macOS, game and mod versions, settings and a screenshot. Remove personal details from logs before sharing.
 

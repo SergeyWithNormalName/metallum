@@ -3,7 +3,10 @@ package com.metallum.client.hdr;
 import com.metallum.client.compat.sodium.SodiumHdrSemantic;
 
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.resources.Resource;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Properties;
 
@@ -43,6 +46,17 @@ public final class EmissiveTextureRegistryTests {
         require(EmissiveTextureRegistry.DEFAULT_SUFFIX.equals(
                 EmissiveTextureRegistry.suffixFromProperties(unsafe)
         ), "unsafe suffix was accepted");
+
+        String declaration = "suffix.emissive=_glow\n";
+        require("_glow".equals(readSuffix(declaration)), "valid resource declaration was lost");
+        require(EmissiveTextureRegistry.DEFAULT_SUFFIX.equals(readSuffix(declaration + "bad=\\u00G0\n")),
+                "a damaged resource leaked its partially parsed suffix");
+        require("_glow".equals(readSuffix(declaration)), "a damaged namespace affected a later resource");
+    }
+
+    private static String readSuffix(String text) {
+        Resource resource = new Resource(null, () -> new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)));
+        return EmissiveTextureRegistry.readSuffix(resource, "test");
     }
 
     private static void testResourcePriority() {

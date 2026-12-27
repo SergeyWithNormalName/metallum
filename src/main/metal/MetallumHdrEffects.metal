@@ -2027,7 +2027,7 @@ static inline float3 integrateUnderwaterShafts(
   sampler shadowSampler2
 ) {
   float waterDepth = uniforms.waterSurface.z;
-  if (!isfinite(waterDepth) || waterDepth <= 0.0 || waterDepth >= 30.0
+  if (!isfinite(waterDepth) || waterDepth <= 0.0 || metallumWaterLightRangeV1(waterDepth) <= 0.0
       || env.styleWaterOptics1.w <= 0.0) {
     return float3(0.0);
   }
@@ -2053,7 +2053,6 @@ static inline float3 integrateUnderwaterShafts(
     * (1.0 - smoothstep(0.945, 0.998, alignment));
   float gain = 0.50 * saturate(env.styleWaterOptics1.w)
     * smoothstep(0.02, 0.65, waterDepth)
-    * (1.0 - smoothstep(12.0, 30.0, waterDepth))
     * smoothstep(0.035, 0.20, elevation)
     * (1.0 - smoothstep(0.10, 0.95, weather));
   if (gain <= 0.0) {
@@ -2084,7 +2083,7 @@ static inline float3 integrateUnderwaterShafts(
         originView + rayView * surfaceDistance, uniforms, env,
         shadowCascade0, shadowSampler0, shadowCascade1, shadowSampler1, shadowCascade2, shadowSampler2
       );
-      surfaceLight = radiance * (gain * glow * surfaceVisibility * exp(-0.11 * surfaceDistance));
+      surfaceLight = radiance * (gain * metallumWaterLightRangeV1(waterDepth) * glow * surfaceVisibility * exp(-0.11 * surfaceDistance));
     }
   }
   if (phase <= 1.0e-4) {
@@ -2130,7 +2129,10 @@ static inline float3 integrateUnderwaterShafts(
       shadowCascade0, shadowSampler0, shadowCascade1, shadowSampler1, shadowCascade2, shadowSampler2
     );
     float envelope = smoothstep(0.55, 2.65, distance) * smoothstep(0.02, 0.55, depth);
-    float amount = min(visibility, entryVisibility) * focus * envelope;
+    // Fade once at the deeper end. Looking up retains the eye fade, while
+    // looking down cannot reveal shafts below the last lit receiver.
+    float rangeWeight = metallumWaterLightRangeV1(max(waterDepth, depth));
+    float amount = min(visibility, entryVisibility) * focus * envelope * rangeWeight;
     scattering += amount * exp(-absorption * depth - 0.14 * distance);
   }
   return scattering * radiance * (gain * phase * stepLength) + surfaceLight;

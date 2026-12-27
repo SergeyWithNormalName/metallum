@@ -15,10 +15,13 @@ abstract class GeometryReflectionSectionMixin implements GeometryReflectionAcces
     @Shadow private ChunkBuildOutput pendingBuildOutput;
     @Unique private Object metallum$geometryWorld;
     @Unique private long metallum$geometryKey;
+    @Unique private long metallum$terrainMeshSubmitTime = Long.MIN_VALUE;
     @Unique private GeometryReflectionTerrainPagePublisher.BoundsReceipt metallum$acceptedTerrainBounds;
     public void metallum$geometryBind(Object world, long key) {
-        if (this.metallum$geometryWorld != world || this.metallum$geometryKey != key)
+        if (this.metallum$geometryWorld != world || this.metallum$geometryKey != key) {
             this.metallum$acceptedTerrainBounds = null;
+            this.metallum$terrainMeshSubmitTime = Long.MIN_VALUE;
+        }
         this.metallum$geometryWorld = world;
         this.metallum$geometryKey = key;
     }
@@ -37,6 +40,14 @@ abstract class GeometryReflectionSectionMixin implements GeometryReflectionAcces
     @Override
     public long metallum$geometryPositionKey() {
         return ((RenderSection) (Object) this).getPosition().asLong();
+    }
+    @Override
+    public void metallum$noteTerrainMeshTask(int submitTime) {
+        this.metallum$terrainMeshSubmitTime = submitTime;
+    }
+    @Override
+    public boolean metallum$hasTerrainMeshTaskAt(int submitTime) {
+        return this.metallum$terrainMeshSubmitTime == submitTime;
     }
     public boolean metallum$geometryHasPendingMesh() {
         return !this.runningJobs.isEmpty() || this.pendingBuildOutput != null;

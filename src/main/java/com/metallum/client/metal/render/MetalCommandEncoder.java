@@ -74,6 +74,15 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
     private long currentSubmitIndex = MAX_SUBMITS_IN_FLIGHT;
     private long completedSubmitIndex = -1L;
     private final InFlight[] inFlight = new InFlight[MAX_SUBMITS_IN_FLIGHT];
+    private static final boolean JOIN_TERRAIN = SparseSolidMissCapture.JOIN_TERRAIN;
+    private boolean trackingSolid;
+    private boolean solidDrawnOnEncoder;
+    private boolean joiningCutout;
+    // A blit between SOLID and CUTOUT would end the shared render pass.
+    // These mapped snapshots are written once, never lent back to Sodium,
+    // and retired by the same submit semaphore as private snapshots.
+    private final SodiumIndexedIndirectSnapshotArena[] joinedSnapshots =
+            new SodiumIndexedIndirectSnapshotArena[MAX_SUBMITS_IN_FLIGHT];
     // Sodium owns and can replace its shared indirect-command ring while a frame is being
     // assembled. Keep a Metallum-owned private arena per in-flight submit so AGX sees an
     // immutable command range that cannot be changed by a later ring write or resize.
@@ -281,6 +290,10 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
     void endEncoder() {
         if (currentEncoder != null) {
             if (currentEncoder instanceof MTLRenderCommandEncoder renderEncoder) {
+                if (SparseSolidMissCapture.TILED && renderSparseMiss != null) {
+                    // Memoryless receivers must be consumed before any encoder boundary.
+                    renderSparseMiss.resolveTile(renderEncoder, currentSubmitIndex);
+                }
                 renderEncoder.updateFence(fence, MTLRenderStages.VertexAndFragment);
                 if (currentRenderPass != null) {
                     currentRenderPass.invalidateEncoderState();
@@ -292,6 +305,8 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
             currentEncoder = null;
         }
         renderColorAttachment = MemorySegment.NULL;
+        solidDrawnOnEncoder = false;
+        joiningCutout = false;
         renderSparseMiss = null;
         renderSparseMissErase = false;
         renderSemanticAttachment = MemorySegment.NULL;
@@ -576,9 +591,10 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
             if (clearDepthEnabled) this.signedMetalLabFrame.outsideWrite(depthAttachment, "RENDER_AREA_DEPTH_CLEAR");
             detachRefusedSignedMetalLabFrame();
         }
+        boolean tiled = SparseSolidMissCapture.TILED && sparseMiss != null;
         if (currentEncoder instanceof MTLRenderCommandEncoder enc
                 && renderSparseMiss == sparseMiss
-                && renderSparseMissErase == sparseErase
+                && (tiled ? !hasClear : renderSparseMissErase == sparseErase)
                 && MetalPipelineSupport.sameHandle(renderColorAttachment, colorAttachment)
                 && MetalPipelineSupport.sameHandle(renderSemanticAttachment, semanticHandle)
                 && MetalPipelineSupport.sameHandle(renderDepthAttachment, depthAttachment)
@@ -605,6 +621,10 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
                 // encoder. Force the owning pass to rebind its cached state
                 // before its next draw (including scissor and raster modes).
                 currentRenderPass.invalidateEncoderState();
+            }
+            if (tiled && sparseErase && !renderSparseMissErase) {
+                sparseMiss.noteJoinedCutout();
+                renderSparseMissErase = true;
             }
             return enc;
         }
@@ -639,7 +659,7 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
             encoder = sparseMiss.encoder(activeCommandBuffer.handle(), colorAttachment, semanticHandle, depthAttachment,
                     viewportWidth, viewportHeight, loadClearColor ? COLOR_CLEAR : COLOR_LOAD,
                     clearColorRed, clearColorGreen, clearColorBlue, clearColorAlpha,
-                    clearSemantic, loadClearDepth, clearDepthValue, sparseErase);
+                    clearSemantic, loadClearDepth, clearDepthValue, sparseErase, gpuTimingStage.nativeId());
         }
         if (encoder == null && this.signedMetalLabFrame != null && this.signedMetalLabFrame.activeFor(activeCommandBuffer.handle())) {
             if (this.signedMetalLabFrame.targets(colorAttachment)) {
@@ -1272,6 +1292,8 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
     public void writeToBuffer(final GpuBufferSlice destination, final ByteBuffer data) {
         MetalGpuBuffer buffer = (MetalGpuBuffer) destination.buffer();
         int length = data.remaining();
+        checkBufferSlice(destination, length);
+        if (length == 0) return;
 
         if (buffer.isDynamic()) {
             orphanWrite(buffer, destination.offset(), data);
@@ -1302,22 +1324,26 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
             );
         }
         MemorySegment old = buffer.nativeHandle();
+        ByteBuffer previous = buffer.currentStorage();
         MemorySegment fresh = acquireDynamicBacking(size, buffer.resourceOptions());
-        ByteBuffer freshStorage = MetalNativeBridge.nativeByteBufferView(
-                MetalNativeBridge.metallum_get_buffer_contents(fresh), size).order(ByteOrder.nativeOrder());
-
-        copyPreservedDynamicRanges(buffer.currentStorage(), freshStorage, offset, dataLength, buffer.size());
-
-        ByteBuffer dst = freshStorage.duplicate().order(ByteOrder.nativeOrder());
-        dst.position(Math.toIntExact(offset));
-        dst.put(data.duplicate());
-        buffer.swapBacking(fresh, freshStorage);
+        try {
+            ByteBuffer freshStorage = MetalNativeBridge.nativeByteBufferView(
+                    MetalNativeBridge.metallum_get_buffer_contents(fresh), size).order(ByteOrder.nativeOrder());
+            copyPreservedDynamicRanges(previous, freshStorage, offset, dataLength, buffer.size());
+            freshStorage.put(Math.toIntExact(offset), data, data.position(), dataLength);
+            buffer.swapBacking(fresh, freshStorage);
+        } catch (RuntimeException | Error failure) {
+            // This candidate never reached the buffer or any command encoder.
+            // Do not return an unmappable allocation to the pool.
+            MetalNativeBridge.metallum_release_object(fresh);
+            throw failure;
+        }
+        recycleDynamicBacking(old, size);
         if (this.workloadTelemetry != null) {
             // Prefix preservation + payload + suffix preservation write every
             // logical byte exactly once; backing alignment padding is untouched.
             this.workloadTelemetry.recordCpuToShared(buffer.size());
         }
-        recycleDynamicBacking(old, size);
     }
 
     private MemorySegment acquireDynamicBacking(final long size, final long resourceOptions) {
@@ -1373,6 +1399,9 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
 
     @Override
     public void copyToBuffer(final GpuBufferSlice source, final GpuBufferSlice target) {
+        checkBufferSlice(source, source.length());
+        checkBufferSlice(target, source.length());
+        if (source.length() == 0L) return;
         MetalGpuBuffer sourceBuffer = (MetalGpuBuffer) source.buffer();
         MetalGpuBuffer targetBuffer = (MetalGpuBuffer) target.buffer();
         MTLBlitCommandEncoder blit = blitCommandEncoder();
@@ -1396,13 +1425,15 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
             final int width,
             final int height
     ) {
+        checkTextureRegion(destination, mipLevel, depthOrLayer, destX, destY, width, height);
+        if (width == 0 || height == 0) return;
         MetalGpuTexture metalDst = (MetalGpuTexture) destination;
-        flushPendingClearForWrite(metalDst);
-
         int pixelSize = metalDst.pixelSize();
-        int rowBytes = width * pixelSize;
-        int bytesPerImage = rowBytes * height;
-        GpuBufferSlice slice = transientMemory.uploadStaging(source.duplicate().limit(bytesPerImage), pixelSize, GpuBuffer.USAGE_COPY_SRC);
+        int rowBytes = Math.multiplyExact(width, pixelSize);
+        int bytesPerImage = Math.multiplyExact(rowBytes, height);
+        ByteBuffer pixels = textureUploadSource(source, bytesPerImage);
+        flushPendingClearForWrite(metalDst);
+        GpuBufferSlice slice = transientMemory.uploadStaging(pixels, pixelSize, GpuBuffer.USAGE_COPY_SRC);
 
         MTLBlitCommandEncoder blit = blitCommandEncoder();
         blit.copyFromBufferToTexture(
@@ -1420,6 +1451,44 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
         );
     }
 
+    static ByteBuffer textureUploadSource(ByteBuffer source, int byteCount) {
+        // The upload starts at position(), and limit() may exclude trailing storage.
+        if (byteCount < 0 || byteCount > source.remaining()) {
+            throw new IllegalArgumentException("Texture upload needs " + byteCount
+                    + " bytes, but only " + source.remaining() + " remain");
+        }
+        return source.slice(source.position(), byteCount);
+    }
+
+    // The frontend can accept negative origins and overflowing end coordinates.
+    // Reject them before consuming a pending clear or sending unsigned offsets to Swift.
+    static void checkBlitRegion(int columns, int rows, int x, int y, int width, int height) {
+        if (x < 0 || y < 0 || width < 0 || height < 0
+                || x > columns || y > rows || width > columns - x || height > rows - y) {
+            throw new IllegalArgumentException("Copy region outside " + columns + "x" + rows
+                    + ": " + x + "," + y + " + " + width + "x" + height);
+        }
+    }
+
+    private static void checkTextureRegion(GpuTexture texture, int mip, int layer, int x, int y, int width, int height) {
+        MetalGpuTexture.checkMipRange(texture.getMipLevels(), mip, 1);
+        if (layer < 0 || layer >= texture.getDepthOrLayers()) {
+            throw new IllegalArgumentException("Invalid texture layer " + layer);
+        }
+        checkBlitRegion(Math.max(1, texture.getWidth(mip)), Math.max(1, texture.getHeight(mip)), x, y, width, height);
+    }
+
+    static void checkBufferRange(long capacity, long offset, long length) {
+        if (offset < 0 || length < 0 || offset > capacity || length > capacity - offset) {
+            throw new IllegalArgumentException("Buffer copy range " + offset + "+" + length + " exceeds " + capacity);
+        }
+    }
+
+    private static void checkBufferSlice(GpuBufferSlice slice, long length) {
+        checkBufferRange(slice.buffer().size(), slice.offset(), slice.length());
+        checkBufferRange(slice.length(), 0, length);
+    }
+
     @Override
     public void copyBufferToTexture(
             final @NonNull GpuBufferSlice source,
@@ -1435,13 +1504,18 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
             final int mipLevel,
             final int arrayLayer
     ) {
+        checkBlitRegion(sourceWidth, sourceHeight, sourceX, sourceY, copyWidth, copyHeight);
+        checkTextureRegion(destination, mipLevel, arrayLayer, destinationX, destinationY, copyWidth, copyHeight);
+        if (copyWidth == 0 || copyHeight == 0) return;
+        int texelSize = destination.getFormat().blockSize();
+        long rowBytes = (long) sourceWidth * texelSize;
+        long imageBytes = Math.multiplyExact(rowBytes, sourceHeight);
+        // Padding after the last copied pixel is not part of the required source slice.
+        long skipBytes = (long) sourceY * rowBytes + (long) sourceX * texelSize;
+        checkBufferSlice(source, skipBytes + (copyHeight - 1L) * rowBytes + (long) copyWidth * texelSize);
+
         MetalGpuTexture metalDst = (MetalGpuTexture) destination;
         flushPendingClearForWrite(metalDst);
-
-        int texelSize = destination.getFormat().blockSize();
-        long skipBytes = (sourceX + (long) sourceY * sourceWidth) * texelSize;
-        long rowBytes = (long) sourceWidth * texelSize;
-
         MTLBlitCommandEncoder blit = blitCommandEncoder();
         blit.copyFromBufferToTexture(
                 ((MetalGpuBuffer) source.buffer()).nativeHandle(),
@@ -1454,7 +1528,7 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
                 copyWidth,
                 copyHeight,
                 rowBytes,
-                rowBytes * sourceHeight
+                imageBytes
         );
     }
 
@@ -1511,12 +1585,17 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
             final int width,
             final int height
     ) {
+        checkTextureRegion(source, mipLevel, 0, x, y, width, height);
+        int rowBytes = Math.multiplyExact(width, source.getFormat().blockSize());
+        int bytesPerImage = Math.multiplyExact(rowBytes, height);
+        checkBufferRange(destination.size(), offset, bytesPerImage);
+        if (bytesPerImage == 0) {
+            if (callback != null) queueForDestroy(callback);
+            return;
+        }
         MetalGpuTexture texture = (MetalGpuTexture) source;
         prepareTextureForRead(texture);
         MetalGpuBuffer buffer = (MetalGpuBuffer) destination;
-        int bytesPerPixel = texture.pixelSize();
-        int rowBytes = width * bytesPerPixel;
-        int bytesPerImage = rowBytes * height;
 
         MTLBlitCommandEncoder blit = blitCommandEncoder();
         blit.copyFromTextureToBuffer(
@@ -1547,6 +1626,9 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
             final int width,
             final int height
     ) {
+        checkTextureRegion(source, mipLevel, 0, sourceX, sourceY, width, height);
+        checkTextureRegion(destination, mipLevel, 0, destX, destY, width, height);
+        if (width == 0 || height == 0) return;
         MetalGpuTexture srcTexture = (MetalGpuTexture) source;
         MetalGpuTexture dstTexture = (MetalGpuTexture) destination;
         prepareTextureForRead(srcTexture);
@@ -1637,12 +1719,58 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
         return snapshot;
     }
 
+    /** Called once before Sodium snapshots each complete layer, including offscreen passes. */
+    public void prepareSodiumTerrainLayer(boolean solid, boolean cutout) {
+        if (!JOIN_TERRAIN) return;
+        // Tile lighting manages its own shared encoder. Ordinary terrain can
+        // still join when this group is ineligible for the tile path.
+        boolean scene = (solid || cutout) && !SparseSolidMissCapture.active()
+                && device.isAdvancedLightingWorldPassActive()
+                && !HalfDiffuseRenderer.capturing() && !SunShadowRenderer.isRendering()
+                && !PlanarReflectionRenderer.isRendering() && WaterReducedReflectionRenderer.activeTarget() == null
+                && !com.metallum.client.metal.render.bridge.SignedMetalLabNative.requested();
+        joiningCutout = scene && cutout && solidDrawnOnEncoder && currentEncoder instanceof MTLRenderCommandEncoder;
+        trackingSolid = scene && solid;
+        solidDrawnOnEncoder = false;
+    }
+
+    void preparedSodiumDrawEncoded() {
+        if (!JOIN_TERRAIN) return;
+        if (trackingSolid) solidDrawnOnEncoder = true;
+        if (joiningCutout) {
+            // endEncoder clears this flag on every intervening pass boundary.
+            com.metallum.client.benchmark.TerrainBatchVolume.recordTerrainJoin();
+            joiningCutout = false;
+        }
+    }
+
+    boolean ownsJoinedSnapshot(MetalGpuBuffer buffer) {
+        if (!JOIN_TERRAIN) return false;
+        var ring = joinedSnapshots[(int) (currentSubmitIndex % MAX_SUBMITS_IN_FLIGHT)];
+        return ring != null && ring.submitIndex == currentSubmitIndex && ring.buffers.contains(buffer);
+    }
+
     public GpuBufferSlice snapshotSodiumIndexedIndirectCommands(
             final long sourceAddress,
             final int byteLength
     ) {
         if (sourceAddress == org.lwjgl.system.MemoryUtil.NULL || byteLength <= 0) {
             throw new IllegalArgumentException("Sodium indexed-indirect snapshot cannot be empty");
+        }
+        if (joiningCutout
+                || (SparseSolidMissCapture.TILED && renderSparseMiss != null && SparseSolidMissCapture.active())) {
+            int slot = (int) (currentSubmitIndex % MAX_SUBMITS_IN_FLIGHT);
+            if (joinedSnapshots[slot] == null) joinedSnapshots[slot] = new SodiumIndexedIndirectSnapshotArena(true);
+            var arena = joinedSnapshots[slot];
+            var snapshot = arena.allocate(device, currentSubmitIndex, byteLength);
+            var target = ((MetalGpuBuffer) snapshot.buffer()).sliceStorage(snapshot.offset(), byteLength);
+            org.lwjgl.system.MemoryUtil.memCopy(sourceAddress, org.lwjgl.system.MemoryUtil.memAddress(target), byteLength);
+            if (this.workloadTelemetry != null) {
+                com.metallum.client.benchmark.TerrainBatchVolume.recordJoinedSnapshot(sourceAddress, byteLength,
+                        snapshot.offset() + byteLength, snapshot.buffer().size(), arena.currentBufferIndex != 0);
+                this.workloadTelemetry.recordCpuToShared(byteLength);
+            }
+            return snapshot;
         }
         SodiumIndexedIndirectSnapshotArena arena = sodiumIndexedIndirectSnapshots[
                 (int) (currentSubmitIndex % MAX_SUBMITS_IN_FLIGHT)
@@ -1706,6 +1834,9 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
         if (commandBuffer != null) {
             commandBuffer.close();
             commandBuffer = null;
+        }
+        for (var snapshots : joinedSnapshots) {
+            if (snapshots != null) snapshots.close();
         }
         for (SodiumIndexedIndirectSnapshotArena arena : sodiumIndexedIndirectSnapshots) {
             arena.close();
@@ -2224,11 +2355,23 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
      * been waited before reuse by {@link MetalCommandEncoder#submit()}.
      */
     private static final class SodiumIndexedIndirectSnapshotArena {
-        private static final long MINIMUM_BUFFER_BYTES = 512L * 1024L;
+        // One mapped arena covers only joined snapshots. Keep the original
+        // 1 MiB first allocation for the private all-layer arena.
+        private static final long MAPPED_INITIAL_BYTES = 64L * 1024L;
+        private static final long PRIVATE_INITIAL_BYTES = 1024L * 1024L;
         private final List<MetalGpuBuffer> buffers = new ArrayList<>();
+        private final boolean mapped;
         private long submitIndex = Long.MIN_VALUE;
         private int currentBufferIndex;
         private long cursor;
+
+        SodiumIndexedIndirectSnapshotArena() {
+            this(false);
+        }
+
+        SodiumIndexedIndirectSnapshotArena(boolean mapped) {
+            this.mapped = mapped;
+        }
 
         GpuBufferSlice allocate(
                 final MetalDevice device,
@@ -2256,16 +2399,14 @@ public final class MetalCommandEncoder implements CommandEncoderBackend {
             if (currentBufferIndex < buffers.size()) {
                 return buffers.get(currentBufferIndex);
             }
-            long previousSize = buffers.isEmpty()
-                    ? MINIMUM_BUFFER_BYTES
-                    : buffers.get(buffers.size() - 1).size();
-            long capacity = Math.max(MINIMUM_BUFFER_BYTES, minimumSize);
-            if (previousSize <= Long.MAX_VALUE / 2L) {
-                capacity = Math.max(capacity, previousSize * 2L);
+            long capacity = Math.max(mapped ? MAPPED_INITIAL_BYTES : PRIVATE_INITIAL_BYTES, minimumSize);
+            if (!buffers.isEmpty()) {
+                long previous = buffers.getLast().size();
+                if (previous <= Long.MAX_VALUE / 2L) capacity = Math.max(capacity, previous * 2L);
             }
             MetalGpuBuffer created = new MetalGpuBuffer(
                     device,
-                    GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_INDEX,
+                    GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_INDEX | (mapped ? GpuBuffer.USAGE_MAP_WRITE : 0),
                     capacity
             );
             buffers.add(created);

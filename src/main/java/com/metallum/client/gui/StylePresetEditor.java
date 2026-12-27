@@ -1071,7 +1071,8 @@ final class StylePresetEditor {
                 session.commit();
             }
         } catch (IOException exception) {
-            fileError(exception);
+            notifyStatus(Component.translatable("metallum.presets.apply_error"), true);
+            Metallum.LOGGER.warn("Failed to apply visual style", exception);
             return false;
         }
         pausePreviewOverrides();

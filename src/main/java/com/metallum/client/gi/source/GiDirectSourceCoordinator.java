@@ -47,6 +47,9 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
         @Nullable private GiDirectSourceEpoch epoch;
         private int count;
         private int geometryIndependentMask;
+        private final long[] nearGeometryReads = new long[GiDirectSourceLayout.MAX_DRAIN_PER_FRAME];
+        private long changedNearGeometry;
+        private boolean unchangedNear;
         private long sourceTick;
         private long commandBufferAddress;
         private long fenceAddress;
@@ -120,20 +123,27 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
             return AcceptedBatchState.INVALID_COMPLETION;
         }
 
-        void publishTo(final long[] submittedBrickStamps, final long[] submittedGeometryStamps,
-                       final long[] submittedSourceKeys) {
+        /** Cascades where this completed batch replaced the geometry used by earlier rays. */
+        int publishTo(final long[] submittedBrickStamps, final long[] submittedGeometryStamps,
+                      final long[] submittedSourceKeys) {
             if (this.epoch == null
                     || submittedBrickStamps.length != GiDirectSourceLayout.TOTAL_BRICKS
                     || submittedGeometryStamps.length != GiDirectSourceLayout.TOTAL_BRICKS
                     || submittedSourceKeys.length != GiDirectSourceLayout.TOTAL_BRICKS) {
                 throw new IllegalStateException("G3 accepted batch cannot be published");
             }
+            int changedGeometry = 0;
             for (int index = 0; index < this.count; index++) {
                 int brickId = this.brickIds[index];
+                if (submittedGeometryStamps[brickId] != this.geometryStamps[index]) {
+                    changedGeometry |= 1 << GiDirectSourceLayout.cascadeForBrickId(brickId);
+                    if (brickId < GiDirectSourceLayout.BRICKS_PER_CASCADE) this.changedNearGeometry |= 1L << brickId;
+                }
                 submittedBrickStamps[brickId] = this.brickStamps[index];
                 submittedGeometryStamps[brickId] = this.geometryStamps[index];
                 submittedSourceKeys[brickId] = this.sourceKeys[index];
             }
+            return changedGeometry;
         }
 
         boolean pending() { return this.epoch != null; }
@@ -145,6 +155,48 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
         long fenceAddress() { return this.fenceAddress; }
         long batchesBaseline() { return this.batchesBaseline; }
         long rejectedBaseline() { return this.rejectedBaseline; }
+
+        // An unsuccessful command buffer can leave part of an old texture
+        // overwritten. Its pre-submit stamps cannot authorize a later rollover.
+        boolean invalidateFailedWrites(long[] publishedContent, long[] publishedGeometry) {
+            if (!pending()) throw new IllegalStateException("Missing failed G3 batch");
+            boolean near = false;
+            for (int i = 0; i < count; i++) {
+                int id = brickIds[i];
+                publishedContent[id] = 0L;
+                publishedGeometry[id] = 0L;
+                near |= id < GiDirectSourceLayout.BRICKS_PER_CASCADE;
+            }
+            return near;
+        }
+
+        void recordLiveDependencies(GiDirectSourceGpuResources.PreparedBatch batch) {
+            this.geometryIndependentMask = batch.geometryIndependentMask();
+            for (int i = 0; i < count; i++) {
+                if (brickIds[i] >= GiDirectSourceLayout.BRICKS_PER_CASCADE) continue;
+                nearGeometryReads[i] = (geometryIndependentMask & (1 << i)) != 0
+                        ? 0L : batch.nearGeometryReads(i, brickIds[i]);
+            }
+        }
+
+        void recordUnchangedNear(final boolean currentFieldReady) {
+            this.unchangedNear = currentFieldReady && pending();
+            for (int i = 0; i < this.count && this.unchangedNear; i++) {
+                if (this.brickIds[i] < GiDirectSourceLayout.BRICKS_PER_CASCADE) this.unchangedNear = false;
+            }
+        }
+
+        boolean nearOnly() {
+            if (!pending()) return false;
+            for (int i = 0; i < count; i++) {
+                if (brickIds[i] >= GiDirectSourceLayout.BRICKS_PER_CASCADE) return false;
+            }
+            return true;
+        }
+
+        boolean preservesNear(final GiDirectSourceEpoch active) {
+            return this.unchangedNear && active.equals(this.epoch);
+        }
 
         boolean matchesSubmission(
                 final long expectedCommandBufferAddress,
@@ -204,6 +256,8 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
             this.epoch = null;
             this.count = 0;
             this.geometryIndependentMask = 0;
+            this.changedNearGeometry = 0L;
+            this.unchangedNear = false;
             this.sourceTick = 0L;
             this.commandBufferAddress = 0L;
             this.fenceAddress = 0L;
@@ -361,7 +415,9 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
     private final boolean interactiveFrozenPreparationRetry;
     private final int[] drainedBricks = new int[GiDirectSourceLayout.MAX_DRAIN_PER_FRAME];
     private final long[] completionBaselines = new long[2];
-    private final AcceptedBatch acceptedBatch = new AcceptedBatch();
+    private final AcceptedBatch[] pendingBatches = new AcceptedBatch[GiDirectSourceGpuResources.MAX_PENDING_BATCHES];
+    private final AcceptedBatch acceptedBatch;
+    private int pendingBatchCount;
     private final GiDirectGeometryReplay geometryReplay = new GiDirectGeometryReplay();
     private final AdvancedLight[] sourceScratch =
             new AdvancedLight[GiDirectSourceLayout.MAX_STATIC_SOURCES_PER_BRICK];
@@ -445,6 +501,10 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
     ) {
         this.frozenTransportRequested = frozenTransportRequested;
         this.interactiveFrozenPreparationRetry = interactiveFrozenPreparationRetry;
+        for (int i = 0; i < this.pendingBatches.length; i++) {
+            this.pendingBatches[i] = new AcceptedBatch();
+        }
+        this.acceptedBatch = this.pendingBatches[0];
         this.resources = GiDirectSourceGpuResources.create(
                 device, commandQueue, 1L,
                 Objects.requireNonNull(deferredRelease, "deferredRelease")
@@ -484,6 +544,11 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
         Objects.requireNonNull(environmentDescriptor, "environmentDescriptor");
         Objects.requireNonNull(registry, "registry");
         int retirementStatus = retireAcceptedBatch();
+        if (retirementStatus == GiDirectSourceGpuResources.STATUS_BUSY
+                && continuationEligible(commandBuffer, fence, field, registry, dynamicSources, tick)) {
+            return drainCurrent(commandBuffer, fence, field, registry, dynamicSources, tick,
+                    Objects.requireNonNull(this.activeEpoch), true);
+        }
         if (retirementStatus != GiDirectSourceGpuResources.STATUS_OK) {
             return retirementStatus;
         }
@@ -743,7 +808,10 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
             }
             this.activeEpoch = nextEpoch;
             if (structuralReset) this.geometryReplay.reset(nextEpoch);
-            else this.geometryReplay.rotate(nextEpoch, replayPreservableMask);
+            else this.geometryReplay.rotate(nextEpoch, replayPreservableMask,
+                    this.activeOrigins[0] == this.nextOrigins[0]
+                            && this.activeOrigins[1] == this.nextOrigins[1]
+                            && this.activeOrigins[2] == this.nextOrigins[2]);
             this.consecutiveAsyncCompletionFailures = 0;
             this.activeNearOriginX = this.nextOrigins[0];
             this.activeNearOriginY = this.nextOrigins[1];
@@ -818,6 +886,43 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
         startReadyGeometryReplays(nextEpoch, tick);
         updateEstablishedFullVolume();
 
+        return drainCurrent(commandBuffer, fence, field, registry, dynamicSources, tick, nextEpoch, false);
+    }
+
+    private boolean continuationEligible(
+            MemorySegment commandBuffer, MemorySegment fence, GiSemanticDirectFieldView field,
+            AdvancedLightRegistry registry, @Nullable GiDynamicSourceSnapshot dynamic, long tick
+    ) {
+        // Never project a different command buffer's results. This path only
+        // adds primary near writes for a single immutable, still-current plan.
+        if (this.frozenTransportRequested || this.liveSourceObservationBlocked
+                || dynamic == null || this.activeDynamicSources == null
+                || this.pendingBatchCount <= 0 || this.pendingBatchCount >= this.pendingBatches.length
+                || tick <= this.liveDrainTick || (this.geometryReplay.requiredCascadeMask() & 1L) == 0L
+                || !this.acceptedBatch.nearOnly() || this.dirtyQueue.pendingCount() == 0
+                || fence.address() == 0L || fence.address() != this.acceptedBatch.fenceAddress()
+                || this.staticState == null || this.observedStaticState == null
+                || this.activeEpoch == null || !this.activeEpoch.equals(this.acceptedBatch.epoch())
+                || !matchesEpoch(this.activeEpoch, field.world(), field, this.staticState,
+                        this.logicalStaticSourceEpoch, this.logicalEnvironmentEpoch)
+                || !dynamic.epoch().world().equals(this.staticState.world())
+                || dynamicSourceIdentityChanged(this.activeDynamicSourceEpoch, this.activeDynamicSourceHash, dynamic)
+                || !registry.staticSourceIdentityMatchesForGi(
+                        this.staticState.world(), this.staticState.registryEpoch())) return false;
+        for (int i = 0; i < this.pendingBatchCount; i++) {
+            if (this.pendingBatches[i].commandBufferAddress() == commandBuffer.address()) return false;
+        }
+        for (int i = 0; i < this.activeOrigins.length; i++) {
+            if (this.activeOrigins[i] != field.originComponent(i)) return false;
+        }
+        return this.dirtyQueue.outstandingInCascade(0) > this.dirtyQueue.inFlightCount();
+    }
+
+    private int drainCurrent(
+            MemorySegment commandBuffer, MemorySegment fence, GiSemanticDirectFieldView field,
+            AdvancedLightRegistry registry, @Nullable GiDynamicSourceSnapshot dynamicSources, long tick,
+            GiDirectSourceEpoch nextEpoch, boolean continuation
+    ) {
         if (dynamicSources != null) {
             if (this.liveDrainTick != tick) {
                 this.liveDrainTick = tick;
@@ -828,8 +933,28 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
                         ? STATUS_NO_WORK : telemetryStatus;
             }
         }
+        boolean nearReplay = dynamicSources != null && this.geometryReplay.blocksPublication(0);
+        long nearGeometry = 0L;
+        if (nearReplay) {
+            for (int brick = 0; brick < GiDirectSourceLayout.BRICKS_PER_CASCADE; brick++) {
+                if (this.desiredGeometryStamps[brick] != this.submittedGeometryStamps[brick]) {
+                    nearGeometry |= 1L << brick;
+                }
+            }
+        }
         int count = this.dirtyQueue.drainTo(nextEpoch, tick, this.drainedBricks,
-                dynamicSources != null && this.geometryReplay.blocksPublication(0));
+                nearReplay, nearGeometry, continuation);
+        if (continuation) {
+            if (count == 0) return GiDirectSourceGpuResources.STATUS_BUSY;
+            for (int i = 0; i < count; i++) {
+                int id = this.drainedBricks[i];
+                if (field.brickContentStamp(id) != this.desiredBrickStamps[id]
+                        || field.brickGeometryStamp(id) != this.desiredGeometryStamps[id]) {
+                    this.dirtyQueue.retryBatch(nextEpoch, this.drainedBricks, count, tick);
+                    return GiDirectSourceGpuResources.STATUS_BUSY;
+                }
+            }
+        }
         if (count == 0) {
             int telemetryStatus = this.resources.publishScheduler(this.dirtyQueue);
             if (telemetryStatus != GiDirectSourceGpuResources.STATUS_OK) {
@@ -869,17 +994,20 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
             this.observedStaticState = null;
             return STATUS_INPUT_NOT_READY;
         }
-        this.resources.captureCompletionBaselines(this.completionBaselines);
+        boolean currentFieldReady = !continuation && this.resources.captureCompletionBaselines(
+                this.completionBaselines, nextEpoch);
         int status = this.resources.encode(commandBuffer, fence, batch);
         if (status == GiDirectSourceGpuResources.STATUS_OK) {
-            this.acceptedBatch.admit(
+            AcceptedBatch accepted = this.pendingBatches[this.pendingBatchCount++];
+            accepted.admit(
                     nextEpoch, this.drainedBricks, count,
                     this.desiredBrickStamps, this.desiredGeometryStamps, this.desiredSourceKeys, tick,
                     commandBuffer.address(), fence.address(),
                     this.completionBaselines[0], this.completionBaselines[1]
             );
             if (dynamicSources != null) {
-                this.acceptedBatch.geometryIndependentMask = batch.geometryIndependentMask();
+                accepted.recordLiveDependencies(batch);
+                accepted.recordUnchangedNear(currentFieldReady);
             }
         } else {
             this.dirtyQueue.retryBatch(nextEpoch, this.drainedBricks, count, tick);
@@ -888,7 +1016,12 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
         return telemetryStatus == GiDirectSourceGpuResources.STATUS_OK ? status : telemetryStatus;
     }
 
-    /** Retires one accepted asynchronous write before any newer input identity can be observed. */
+    private void clearPendingBatches() {
+        for (int i = 0; i < this.pendingBatchCount; i++) this.pendingBatches[i].clear();
+        this.pendingBatchCount = 0;
+    }
+
+    /** Retires all accepted writes before any newer input identity can be observed. */
     private int retireAcceptedBatch() {
         if (!this.acceptedBatch.pending()) {
             return GiDirectSourceGpuResources.STATUS_OK;
@@ -899,7 +1032,7 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
         }
         int nativeStatus = currentResources.pollAcceptedBatchCompletion(
                 this.acceptedBatch.epoch(),
-                this.acceptedBatch.batchesBaseline(), this.acceptedBatch.rejectedBaseline()
+                this.acceptedBatch.batchesBaseline(), this.acceptedBatch.rejectedBaseline(), this.pendingBatchCount
         );
         AcceptedBatchState state = this.acceptedBatch.classify(this.activeEpoch, nativeStatus);
         if (state == AcceptedBatchState.IN_FLIGHT) {
@@ -908,39 +1041,53 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
         if (state == AcceptedBatchState.STALE_COMPLETION) {
             // Rotation already discarded the old queue ownership. Never copy its stamps/keys
             // into the current identity and never let its success counters publish readiness.
-            this.acceptedBatch.clear();
+            clearPendingBatches();
             this.consecutiveAsyncCompletionFailures = 0;
             return GiDirectSourceGpuResources.STATUS_OK;
         }
         if (state == AcceptedBatchState.COMPLETED_CURRENT) {
-            GiDirectDirtyQueue.CompletionResult completed = this.dirtyQueue.completeBatch(
-                    this.acceptedBatch.epoch(), this.acceptedBatch.brickIds(),
-                    this.acceptedBatch.count()
-            );
-            if (completed != GiDirectDirtyQueue.CompletionResult.COMPLETED) {
-                this.acceptedBatch.clear();
-                return STATUS_ASYNC_COMPLETION_FAILED;
+            long changedNear = 0L;
+            for (int i = 0; i < this.pendingBatchCount; i++) {
+                AcceptedBatch receipt = this.pendingBatches[i];
+                GiDirectDirtyQueue.CompletionResult completed = this.dirtyQueue.completeBatch(
+                        receipt.epoch(), receipt.brickIds(), receipt.count());
+                if (completed != GiDirectDirtyQueue.CompletionResult.COMPLETED) {
+                    clearPendingBatches();
+                    return STATUS_ASYNC_COMPLETION_FAILED;
+                }
+                int changedGeometry = receipt.publishTo(
+                        this.submittedBrickStamps, this.submittedGeometryStamps, this.submittedSourceKeys);
+                this.geometryReplay.completeBatch(
+                        receipt.epoch(), receipt.brickIds(), receipt.count(),
+                        receipt.geometryIndependentMask, changedGeometry, receipt.changedNearGeometry,
+                        this.activeDynamicSources == null ? null : receipt.nearGeometryReads);
+                if (changedNear != 0L) {
+                    this.geometryReplay.revokeCrossPacketReads(receipt.brickIds(), receipt.count(), changedNear);
+                }
+                changedNear |= receipt.changedNearGeometry;
             }
-            this.acceptedBatch.publishTo(
-                    this.submittedBrickStamps, this.submittedGeometryStamps, this.submittedSourceKeys
-            );
-            this.geometryReplay.completeBatch(
-                    this.acceptedBatch.epoch(), this.acceptedBatch.brickIds(), this.acceptedBatch.count(),
-                    this.acceptedBatch.geometryIndependentMask
-            );
-            this.acceptedBatch.clear();
+            clearPendingBatches();
             this.consecutiveAsyncCompletionFailures = 0;
             return currentResources.publishScheduler(this.dirtyQueue);
         }
         if (state == AcceptedBatchState.FAILED_CURRENT) {
-            GiDirectDirtyQueue.CompletionResult retried = this.dirtyQueue.retryBatch(
-                    this.acceptedBatch.epoch(), this.acceptedBatch.brickIds(),
-                    this.acceptedBatch.count(), this.acceptedBatch.sourceTick()
-            );
-            this.acceptedBatch.clear();
-            if (retried != GiDirectDirtyQueue.CompletionResult.COMPLETED) {
-                return STATUS_ASYNC_COMPLETION_FAILED;
+            // A failed command may have written only part of its packet. Since
+            // the aggregate receipt cannot identify it, retry the whole group.
+            for (int i = 0; i < this.pendingBatchCount; i++) {
+                AcceptedBatch receipt = this.pendingBatches[i];
+                GiDirectDirtyQueue.CompletionResult retried = this.dirtyQueue.retryBatch(
+                        receipt.epoch(), receipt.brickIds(), receipt.count(),
+                        Math.max(this.liveDrainTick, receipt.sourceTick()));
+                if (this.activeDynamicSources != null && receipt.invalidateFailedWrites(
+                        this.submittedBrickStamps, this.submittedGeometryStamps)) {
+                    this.geometryReplay.restartNearAfterFailure(receipt.epoch());
+                }
+                if (retried != GiDirectDirtyQueue.CompletionResult.COMPLETED) {
+                    clearPendingBatches();
+                    return STATUS_ASYNC_COMPLETION_FAILED;
+                }
             }
+            clearPendingBatches();
             if (this.activeDynamicSources != null) {
                 // A failed native write invalidates the entire C1/C2 fine topology.
                 // The next encode clears both grids, including bricks outside the
@@ -959,7 +1106,7 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
                     ? STATUS_ASYNC_COMPLETION_FAILED
                     : GiDirectSourceGpuResources.STATUS_OK;
         }
-        this.acceptedBatch.clear();
+        clearPendingBatches();
         return STATUS_ASYNC_COMPLETION_FAILED;
     }
 
@@ -1151,9 +1298,15 @@ public final class GiDirectSourceCoordinator implements AutoCloseable {
                 break;
             }
         }
+        // G3 owns separate textures per cascade. An outer-only batch cannot
+        // write the previously completed near textures. Require the same epoch
+        // on both sides of admission and the normal exact stamp/replay proof.
+        boolean unaffectedNear = allowAcceptedProjection && cascade == 0
+                && this.acceptedBatch.preservesNear(this.activeEpoch)
+                && this.dirtyQueue.inFlightCount() == this.acceptedBatch.count();
         boolean settled = submittedExact && !this.geometryReplay.blocksPublication(cascade)
-                && this.resources.fieldMatches(this.activeEpoch);
-        boolean projected = allowAcceptedProjection
+                && (unaffectedNear || this.resources.fieldMatches(this.activeEpoch));
+        boolean projected = allowAcceptedProjection && this.pendingBatchCount == 1
                 && this.acceptedBatch.pending()
                 && this.acceptedBatch.epoch().equals(this.activeEpoch)
                 && this.dirtyQueue.inFlightCount() == this.acceptedBatch.count()

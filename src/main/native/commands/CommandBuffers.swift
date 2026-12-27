@@ -527,7 +527,8 @@ public func metallum_create_buffer(
     _ options: MTLResourceOptions
 ) -> UnsafeMutableRawPointer? {
     return autoreleasepool {
-        guard let buffer = device.makeBuffer(length: length, options: options) else {
+        guard length > 0, length <= device.maxBufferLength,
+              let buffer = device.makeBuffer(length: length, options: options) else {
             return nil
         }
         trackBufferAllocation(buffer)
@@ -542,6 +543,7 @@ public func metallum_create_static_geometry_buffer(
     _ length: Int
 ) -> UnsafeMutableRawPointer? {
     return autoreleasepool {
+        guard length > 0, length <= device.maxBufferLength else { return nil }
         guard let buffer = MetallumStaticGeometryHeapRegistry.shared.makeBuffer(
             device: device,
             length: length
@@ -569,6 +571,13 @@ public func metallum_create_texture_2d(
     _ labelPtr: UnsafePointer<CChar>?
 ) -> UnsafeMutableRawPointer? {
     return autoreleasepool {
+        // Negative FFM arguments arrive as large UInt64 values. Check the device
+        // limits advertised by MetalDevice before narrowing or building a descriptor.
+        guard pixelFormat != .invalid, width > 0, height > 0, width <= 16_384, height <= 16_384,
+              depthOrLayers > 0, depthOrLayers <= 2_048,
+              cubeCompatible == 0 || (width == height && depthOrLayers.isMultiple(of: 6)),
+              mipLevels > 0, mipLevels <= UInt64(UInt64.bitWidth - max(width, height).leadingZeroBitCount)
+        else { return nil }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: pixelFormat,
             width: Int(width),
@@ -589,7 +598,7 @@ public func metallum_create_texture_2d(
             descriptor.arrayLength = Int(depthOrLayers)
         }
 
-        descriptor.mipmapLevelCount = max(Int(mipLevels), 1)
+        descriptor.mipmapLevelCount = Int(mipLevels)
         descriptor.usage = usage
         descriptor.storageMode = storageMode
         descriptor.hazardTrackingMode = trackedHazards != 0 ? .tracked : .untracked
@@ -605,20 +614,15 @@ public func metallum_create_texture_2d(
 @_cdecl("metallum_create_texture_view")
 public func metallum_create_texture_view(_ texture: MTLTexture, _ baseMipLevel: UInt64, _ mipLevelCount: UInt64) -> UnsafeMutableRawPointer? {
     return autoreleasepool {
-        guard mipLevelCount > 0 else {
-            return nil
-        }
-
-        let baseLevel = Int(baseMipLevel)
-        let levelCount = Int(mipLevelCount)
-        guard baseLevel < texture.mipmapLevelCount, baseLevel + levelCount <= texture.mipmapLevelCount else {
+        let levels = UInt64(texture.mipmapLevelCount)
+        guard mipLevelCount > 0, baseMipLevel < levels, mipLevelCount <= levels - baseMipLevel else {
             return nil
         }
 
         let view = texture.__newTextureView(
             with: texture.pixelFormat,
             textureType: texture.textureType,
-            levels: NSRange(location: baseLevel, length: levelCount),
+            levels: NSRange(location: Int(baseMipLevel), length: Int(mipLevelCount)),
             slices: NSRange(location: 0, length: textureSliceCount(texture))
         )
 
@@ -638,8 +642,9 @@ public func metallum_create_buffer_texture_view(
     return autoreleasepool {
         guard
             pixelFormat != .invalid,
-            width > 0,
-            bytesPerRow > 0
+            height == 1, width > 0, width <= bytesPerRow,
+            offset <= UInt64(buffer.length),
+            bytesPerRow <= UInt64(buffer.length) - offset
         else {
             return nil
         }
@@ -647,10 +652,6 @@ public func metallum_create_buffer_texture_view(
         let nativeOffset = Int(offset)
         let nativeWidth = Int(width)
         let nativeBytesPerRow = Int(bytesPerRow)
-        guard nativeOffset >= 0, nativeWidth > 0, nativeBytesPerRow > 0, nativeOffset <= buffer.length, nativeBytesPerRow <= buffer.length - nativeOffset else {
-            return nil
-        }
-
         let alignment = buffer.device.minimumLinearTextureAlignment(for: pixelFormat)
         guard alignment > 0, nativeOffset % alignment == 0 else {
             return nil

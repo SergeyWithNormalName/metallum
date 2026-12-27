@@ -90,10 +90,12 @@ public func metallum_create_terrain_shader_function_v1(
     _ reflectionMode: UInt32
 ) -> UnsafeMutableRawPointer? {
     autoreleasepool {
-        guard let entryPtr, pass <= 2,
-              let library = loadPrecompiledBuiltinShaderLibrary(device: device) else { return nil }
+        guard let entryPtr, pass <= 2 else { return nil }
         let entry = String(cString: entryPtr)
-        guard entry.hasPrefix("terrain_"), let function = library.makeFunction(name: entry) else { return nil }
+        guard entry.hasPrefix("terrain_"),
+              let library = metallumResolveNativeTerrainShaders(device: device, entry: entry),
+              let function = library.makeFunction(name: entry) else { return nil }
+        if function.functionConstantsDictionary.isEmpty { return retainedPointer(function) }
         let constants = MTLFunctionConstantValues()
         for constant in function.functionConstantsDictionary.values {
             guard constant.type == .uint else {
@@ -325,18 +327,20 @@ public func metallum_MTLRenderPipelineDescriptor_setBlendState(
 // Scoped to the render-thread preflight. Driver callbacks are joined before the scope ends.
 private final class MetallumPreflightArchive {
     let device: MTLDevice
-    let archive: MTLBinaryArchive
+    // A driver may accept new functions in an archive read from disk, then fail
+    // serialization with "expecting 'fragment' stage". Keep readers immutable.
+    let readers: [MTLBinaryArchive]
     let url: URL
+    var additions: MTLBinaryArchive?
     var hits = 0
     var misses = 0
     var failures = 0
     var dirty = false
-    let loadedFromDisk: Bool
-    init(device: MTLDevice, archive: MTLBinaryArchive, url: URL, loadedFromDisk: Bool) {
+
+    init(device: MTLDevice, readers: [MTLBinaryArchive], url: URL) {
         self.device = device
-        self.archive = archive
+        self.readers = readers
         self.url = url
-        self.loadedFromDisk = loadedFromDisk
     }
 }
 private var metallumPreflightArchive: MetallumPreflightArchive?
@@ -359,22 +363,37 @@ public func metallum_preflight_binary_archive_begin_v1(
     let architecture = "x86_64"
     #endif
     let model = device.name.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(64)
-    let filename = "pso-v2-\(architecture)-\(osBuild)-\(identity)-\(model)-\(device.registryID)-\(os.majorVersion).\(os.minorVersion).\(os.patchVersion).metallib"
-    let url = directory.appendingPathComponent(filename)
+    let stem = "pso-v2-\(architecture)-\(osBuild)-\(identity)-\(model)-\(device.registryID)-\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
     do {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let desc = MTLBinaryArchiveDescriptor()
-        desc.url = FileManager.default.fileExists(atPath: url.path) ? url : nil
-        let archive: MTLBinaryArchive
-        do {
-            archive = try device.makeBinaryArchive(descriptor: desc)
-        } catch {
-            NSLog("[metallum] Preflight archive unreadable, rebuilding: %@", String(describing: error))
-            desc.url = nil
-            archive = try device.makeBinaryArchive(descriptor: desc)
+        // Keep the cold-start archive and at most two sets of later misses.
+        // When both supplements are full replace only the older supplement.
+        var readers: [MTLBinaryArchive] = []
+        var available: URL?
+        var oldest: (url: URL, date: Date)?
+        for suffix in ["", "-part1", "-part2"] {
+            let url = directory.appendingPathComponent(stem + suffix + ".metallib")
+            if FileManager.default.fileExists(atPath: url.path) {
+                let desc = MTLBinaryArchiveDescriptor()
+                desc.url = url
+                do {
+                    readers.append(try device.makeBinaryArchive(descriptor: desc))
+                    if !suffix.isEmpty {
+                        let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        if oldest == nil || date < (oldest?.date ?? .distantFuture) {
+                            oldest = (url, date)
+                        }
+                    }
+                    continue
+                } catch {
+                    NSLog("[metallum] Preflight archive unreadable, rebuilding: %@", String(describing: error))
+                }
+            }
+            if available == nil { available = url }
         }
-        metallumPreflightArchive = MetallumPreflightArchive(device: device, archive: archive, url: url, loadedFromDisk: desc.url != nil)
-        NSLog("[metallum] Preflight binary archive opened existing=%d", desc.url == nil ? 0 : 1)
+        guard let target = available ?? oldest?.url else { return }
+        metallumPreflightArchive = MetallumPreflightArchive(device: device, readers: readers, url: target)
+        NSLog("[metallum] Preflight binary archive opened existing=%d", readers.isEmpty ? 0 : 1)
     } catch {
         NSLog("[metallum] Preflight archive unavailable: %@", String(describing: error))
     }
@@ -385,10 +404,10 @@ public func metallum_preflight_binary_archive_end_v1(_ device: MTLDevice) {
     guard let state = metallumPreflightArchive, state.device.registryID == device.registryID else { return }
     metallumPreflightArchive = nil
     do {
-        if state.dirty {
+        if state.dirty, let additions = state.additions {
             let temp = state.url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".tmp")
             defer { try? FileManager.default.removeItem(at: temp) }
-            try state.archive.serialize(to: temp)
+            try additions.serialize(to: temp)
             if rename(temp.path, state.url.path) != 0 {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
@@ -402,8 +421,8 @@ public func metallum_preflight_binary_archive_end_v1(_ device: MTLDevice) {
 
 private func metallumArchiveProbe(_ device: MTLDevice, _ descriptor: MTLRenderPipelineDescriptor) -> MTLRenderPipelineState? {
     guard let state = metallumPreflightArchive, state.device.registryID == device.registryID else { return nil }
-    if state.loadedFromDisk {
-        descriptor.binaryArchives = [state.archive]
+    if !state.readers.isEmpty {
+        descriptor.binaryArchives = state.readers
         if let (pipeline, _) = try? device.makeRenderPipelineState(
             descriptor: descriptor, options: .failOnBinaryArchiveMiss
         ) {
@@ -414,8 +433,13 @@ private func metallumArchiveProbe(_ device: MTLDevice, _ descriptor: MTLRenderPi
     }
     state.misses += 1
     do {
-        try state.archive.addRenderPipelineFunctions(descriptor: descriptor)
-        descriptor.binaryArchives = [state.archive]
+        // An all-hit preflight does not create or write any archive.
+        if state.additions == nil {
+            state.additions = try device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor())
+        }
+        guard let additions = state.additions else { return nil }
+        try additions.addRenderPipelineFunctions(descriptor: descriptor)
+        descriptor.binaryArchives = [additions]
         state.dirty = true
     } catch {
         state.failures += 1

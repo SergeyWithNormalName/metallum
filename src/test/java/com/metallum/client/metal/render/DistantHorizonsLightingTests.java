@@ -41,6 +41,25 @@ final class DistantHorizonsLightingTests {
         nightWater();
         endLighting();
         for (String path : new String[]{"opaque_terrain", "transparent_terrain"}) {
+            String quad = INPUT.replace("Vertex in [[stage_in]]", "uint gl_VertexIndex [[vertex_id]]")
+                    .replace("uint meta = in.vPositionAndMeta.w;", """
+                            DhVertex vertex0 = dh_decodeVertex(param);
+                            float3 vPosition = vertex0.position;
+                            uint meta = vertex0.meta;
+                            vertex0.material = lastWords.z >> 24u;
+                            """)
+                    .replace("in.materialNormalTile.y", "vertex0.normalIndex")
+                    .replace("in.vColor", "vertex0.color");
+            String decoded = DistantHorizonsLighting.adapt(DH, path, 1, quad);
+            require(DistantHorizonsLighting.isPatched(decoded) && !decoded.contains("in.v") && !decoded.contains("in.materialNormalTile")
+                    && decoded.contains("vertex0.material == 12u") && decoded.contains("float(meta & 15u)")
+                    && decoded.contains("float4 tintColor = vertex0.color;"));
+            require(DistantHorizonsLighting.adapt(DH, path, 1, decoded).equals(decoded));
+            for (String field : new String[]{"vertex0.material", "vertex0.normalIndex", "vertex0.meta",
+                    "vertex0.position", "vertex0.color", "dh_decodeVertex", "vertex_id"}) {
+                String unknown = quad.replace(field, "unknown");
+                require(DistantHorizonsLighting.adapt(DH, path, 1, unknown).equals(unknown));
+            }
             String patched = DistantHorizonsLighting.adapt(DH, path, 1, INPUT);
             require(DistantHorizonsLighting.isPatched(patched));
             require(patched.contains("if (lodFace.w >= 0.0f)"));
