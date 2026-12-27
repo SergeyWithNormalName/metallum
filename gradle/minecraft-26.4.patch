@@ -1557,9 +1557,9 @@ index 91c76fc5..33c6c898 100644
 -import com.mojang.renderpearl.api.pipeline.ShaderSource;
 +import com.mojang.blaze3d.pipeline.ShaderSource;
  import net.minecraft.resources.Identifier;
+ import org.lwjgl.system.MemoryUtil;
  import org.lwjgl.util.shaderc.ShadercIncludeResult;
- 
-@@ -40,6 +40,9 @@ public final class ClassicFragmentShader {
+@@ -49,6 +49,9 @@ public final class ClassicFragmentShader {
      public static String inlineColor(final String source) {
          Matcher helper = COLOR_HELPER.matcher(source);
          if (!helper.find() || !source.contains(CALL)) return source;
@@ -5969,6 +5969,17 @@ index 596125dd..a64efc9b 100644
                          && !source.contains("getClampToEdge(FilterMode.NEAREST, true)"),
                  "normal and specular atlases must retain their baseline per-atlas samplers for both SSS states");
      }
+diff --git a/src/test/java/com/metallum/client/metal/render/ClassicFragmentIncludeTests.java b/src/test/java/com/metallum/client/metal/render/ClassicFragmentIncludeTests.java
+--- a/src/test/java/com/metallum/client/metal/render/ClassicFragmentIncludeTests.java
++++ b/src/test/java/com/metallum/client/metal/render/ClassicFragmentIncludeTests.java
+@@ -3,6 +3,6 @@
+ import com.metallum.client.hdr.ClassicFragmentShader;
+ import com.mojang.renderpearl.api.pipeline.ShaderType;
+-import com.mojang.renderpearl.api.pipeline.ShaderSource;
++import com.mojang.blaze3d.pipeline.ShaderSource;
+ import net.minecraft.resources.Identifier;
+ import org.lwjgl.system.MemoryStack;
+ import org.lwjgl.util.shaderc.ShadercIncludeResult;
 diff --git a/src/test/java/com/metallum/client/metal/render/GeometryReflectionShaderTests.java b/src/test/java/com/metallum/client/metal/render/GeometryReflectionShaderTests.java
 index 92c38103..5bb401f0 100644
 --- a/src/test/java/com/metallum/client/metal/render/GeometryReflectionShaderTests.java

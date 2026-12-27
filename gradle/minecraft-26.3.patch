@@ -10,7 +10,7 @@ index 6c8dc6a2..e0d1335c 100644
  	runs {
  		client {
  			client()
-@@ -777,15 +776,6 @@ tasks.register("benchmarkWindowContractUnitTest", JavaExec) {
+@@ -848,15 +847,14 @@ tasks.register("benchmarkWindowContractUnitTest", JavaExec) {
  	mainClass.set("com.metallum.client.benchmark.BenchmarkWindowContractTests")
  }
  
@@ -23,10 +23,18 @@ index 6c8dc6a2..e0d1335c 100644
 -	environment "METALLUM_BENCHMARK", "1"
 -}
 -
++tasks.register("classicFragmentIncludeUnitTest", JavaExec) {
++	group = "verification"
++	description = "Compiles terrain with a length-delimited shaderc include"
++	dependsOn(tasks.named("testClasses"))
++	classpath = sourceSets.test.runtimeClasspath
++	mainClass.set("com.metallum.client.metal.render.ClassicFragmentIncludeTests")
++}
++
  tasks.register("sodiumLightSidecarUnitTest", JavaExec) {
  	group = "verification"
  	description = "Runs exhaustive Sodium compact-light sidecar packing and MSL patch tests"
-@@ -2075,7 +2065,7 @@ tasks.register("giG5ReceiverContractTest", Exec) {
+@@ -2205,7 +2203,7 @@ tasks.register("giG5ReceiverContractTest", Exec) {
  		"src/main/java/com/metallum/client/metal/render/MetalCrossShaderCompiler.java",
  		"src/main/java/com/metallum/client/metal/render/MetalCompiledRenderPipeline.java",
  		"src/main/java/com/metallum/client/metal/render/MetalDevice.java",
@@ -35,11 +43,12 @@ index 6c8dc6a2..e0d1335c 100644
  		"src/main/java/com/metallum/client/metal/render/MetalRenderPass.java",
  		"src/main/java/com/metallum/client/compat/sodium/SodiumIndexedIndirectBatcher.java",
  		"src/main/java/com/metallum/client/metal/render/bridge/MetalNativeBridge.java",
-@@ -2331,7 +2321,6 @@ tasks.named("check") {
+@@ -2462,7 +2460,7 @@ tasks.named("check") {
  	dependsOn(tasks.named("torchEpochTelemetryUnitTest"))
  	dependsOn(tasks.named("l6DynamicShadowTelemetryUnitTest"))
  	dependsOn(tasks.named("benchmarkWindowContractUnitTest"))
 -	dependsOn(tasks.named("nativeFullscreenBenchmarkUnitTest"))
++	dependsOn(tasks.named("classicFragmentIncludeUnitTest"))
  	dependsOn(tasks.named("sodiumLightSidecarUnitTest"))
  	dependsOn(tasks.named("sodiumRelightPlanUnitTest"))
  	dependsOn(tasks.named("sodiumRelightOracleUnitTest"))
@@ -635,11 +644,12 @@ diff --git a/src/main/java/com/metallum/client/hdr/ClassicFragmentShader.java b/
 new file mode 100644
 --- /dev/null
 +++ b/src/main/java/com/metallum/client/hdr/ClassicFragmentShader.java
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,63 @@
 +package com.metallum.client.hdr;
 +
 +import com.mojang.renderpearl.api.pipeline.ShaderSource;
 +import net.minecraft.resources.Identifier;
++import org.lwjgl.system.MemoryUtil;
 +import org.lwjgl.util.shaderc.ShadercIncludeResult;
 +
 +import java.util.regex.Matcher;
@@ -667,11 +677,19 @@ new file mode 100644
 +        }
 +        // Material and HDR patches need to decode each texture tap before terrain filtering.
 +        ShaderSource.CachedIncludeSource sampling = includes.getInclude(TEXTURE_SAMPLING);
-+        if (sampling == null) return prepared;
++        if (sampling == null || sampling.includeResultPtr() == MemoryUtil.NULL) return prepared;
++        ShadercIncludeResult result = ShadercIncludeResult.create(sampling.includeResultPtr());
++        long length = result.content_length();
++        // An empty source name denotes an include error. Leave it for the compiler to report.
++        if (result.source_name_length() == 0 || length <= 0 || length > Integer.MAX_VALUE) return prepared;
++        // CachedIncludeSource stores bytes without a terminator. Both LWJGL content accessors
++        // scan for NUL, so read the pointer and decode only the bytes owned by this include.
++        long content = MemoryUtil.memGetAddress(result.address() + ShadercIncludeResult.CONTENT);
++        if (content == MemoryUtil.NULL) return prepared;
 +        String body = prepared.replace(SAMPLING_INCLUDE, "");
 +        Matcher main = MAIN.matcher(body);
 +        if (!main.find()) return prepared;
-+        String samplingSource = ShadercIncludeResult.create(sampling.includeResultPtr()).contentString();
++        String samplingSource = MemoryUtil.memUTF8(content, (int) length);
 +        return body.substring(0, main.start()) + samplingSource + "\n" + body.substring(main.start());
 +    }
 +
@@ -8268,6 +8286,75 @@ index 22771aa..2479f1b 100644
      }
  
      private static String digest(final String source) {
+diff --git a/src/test/java/com/metallum/client/metal/render/ClassicFragmentIncludeTests.java b/src/test/java/com/metallum/client/metal/render/ClassicFragmentIncludeTests.java
+new file mode 100644
+--- /dev/null
++++ b/src/test/java/com/metallum/client/metal/render/ClassicFragmentIncludeTests.java
+@@ -0,0 +1,64 @@
++package com.metallum.client.metal.render;
++
++import com.metallum.client.hdr.ClassicFragmentShader;
++import com.mojang.renderpearl.api.pipeline.ShaderType;
++import com.mojang.renderpearl.api.pipeline.ShaderSource;
++import net.minecraft.resources.Identifier;
++import org.lwjgl.system.MemoryStack;
++import org.lwjgl.util.shaderc.ShadercIncludeResult;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++
++public final class ClassicFragmentIncludeTests {
++    private ClassicFragmentIncludeTests() {}
++
++    public static void main(final String[] args) throws Exception {
++        String terrain = read("core/terrain.fsh");
++        String sampling = read("include/texture_sampling.glsl") + "\n// свет\n";
++        String clean = prepare(terrain, sampling, "");
++        String bounded = prepare(terrain, sampling, "=");
++        if (!clean.contains(sampling) || !bounded.equals(clean)) {
++            throw new AssertionError("The fragment must include exactly the declared UTF-8 bytes");
++        }
++        try (var compiler = new TestShaderCompiler();
++             var module = compiler.compileSpirv("bounded_terrain", bounded, ShaderType.FRAGMENT)) {
++            // The actual game fragment must compile with a non-terminated include.
++        }
++        String deferred = ClassicFragmentShader.inlineColor(terrain);
++        if (!ClassicFragmentShader.prepare(terrain, new BorrowedSource(null)).equals(deferred)
++                || !ClassicFragmentShader.prepare(terrain, new BorrowedSource(new ShaderSource.CachedIncludeSource(0))).equals(deferred)) {
++            throw new AssertionError("Missing includes must be left for the shader compiler");
++        }
++        try (var error = ShaderSource.CachedIncludeSource.createError("missing include")) {
++            if (!ClassicFragmentShader.prepare(terrain, new BorrowedSource(error)).equals(deferred)) {
++                throw new AssertionError("An include resolution error is not GLSL");
++            }
++        }
++        System.out.println("Classic terrain fragment respects shaderc include lengths and errors");
++    }
++
++    private static String prepare(final String fragment, final String text, final String trailing) {
++        try (MemoryStack stack = MemoryStack.stackPush()) {
++            // Store a sentinel in the same allocation, beyond shaderc's content_length.
++            var bytes = stack.UTF8(text + trailing).limit(text.getBytes(StandardCharsets.UTF_8).length);
++            var result = ShadercIncludeResult.calloc(stack)
++                    .source_name(stack.UTF8("minecraft:texture_sampling.glsl", false)).content(bytes);
++            var include = new ShaderSource.CachedIncludeSource(result.address());
++            return ClassicFragmentShader.prepare(fragment, new BorrowedSource(include));
++        }
++    }
++
++    private static String read(final String path) throws IOException {
++        try (var in = ClassicFragmentIncludeTests.class.getResourceAsStream("/assets/minecraft/shaders/" + path)) {
++            if (in == null) throw new IOException("Missing test shader " + path);
++            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
++        }
++    }
++
++    private record BorrowedSource(ShaderSource.CachedIncludeSource include) implements ShaderSource {
++        @Override public String getShader(Identifier id, ShaderType type) { return null; }
++        @Override public CachedIncludeSource getInclude(Identifier id) { return include; }
++        @Override public void close() { } // The enclosing scope owns the include.
++    }
++}
 diff --git a/src/test/java/com/metallum/client/metal/render/GeometryReflectionShaderTests.java b/src/test/java/com/metallum/client/metal/render/GeometryReflectionShaderTests.java
 index f680435d..6fd92e91 100644
 --- a/src/test/java/com/metallum/client/metal/render/GeometryReflectionShaderTests.java
