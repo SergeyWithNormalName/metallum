@@ -174,6 +174,18 @@ public final class StyleParameterRegistry {
                 .availability(ignored -> localRaysAvailability.get())
                 .build());
 
+        specs.add(StyleParameterSpec.slider("heat_haze_strength")
+                .category(StyleCategory.BASIC)
+                .section("metallum.presets.section.basic_effects")
+                .nameKey("metallum.options.heat_haze.name")
+                .tooltipKey("metallum.options.heat_haze.tooltip")
+                .range(0.0f, 1.0f, 0.01f)
+                .formatter(percentFormatter)
+                .getter(d -> d.profile().heatHazeStrength())
+                .setter(StyleDraft::withHeatHazeStrength)
+                .defaultValue(d -> d.parentProfile().heatHazeStrength())
+                .build());
+
         specs.add(StyleParameterSpec.slider("plant_sway_strength")
                 .category(StyleCategory.BASIC)
                 .section("metallum.presets.section.basic_effects")

@@ -1,18 +1,16 @@
 package com.metallum.client.renderer;
 
-/** Live heat distortion above fire and lava. Shares the cached renderer settings. */
+import com.metallum.client.renderer.style.VisualStyleRuntime;
+
+/** Heat distortion is an appearance parameter, independent of the graphics preset. */
 public final class HeatHazeConfig {
     private HeatHazeConfig() {}
 
+    public static float strength() {
+        return VisualStyleRuntime.activeResolvedProfile().heatHazeStrength();
+    }
+
     public static boolean enabled() {
-        return RendererConfig.load().heatHaze();
-    }
-
-    public static void setEnabled(final boolean enabled) {
-        RendererConfig.load().withHeatHaze(enabled).save();
-    }
-
-    static boolean defaultFor(final LightingPreset preset) {
-        return preset != LightingPreset.PERFORMANCE;
+        return strength() > 0.0f;
     }
 }

@@ -183,7 +183,7 @@ public record VisualStyleDefinition(
                 base.emissiveStrength(),
                 base.rainWetnessStrength(),
                 base.clouds(),
-                base.localGodRayStrength(), base.plantSwayStrength()
+                base.localGodRayStrength(), base.plantSwayStrength(), base.heatHazeStrength()
         );
     }
 

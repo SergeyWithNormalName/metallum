@@ -277,7 +277,7 @@ public record StyleDraft(
                 parent.profile().emissiveStrength(),
                 parent.profile().rainWetnessStrength(),
                 parent.profile().clouds(),
-                parent.profile().localGodRayStrength(), parent.profile().plantSwayStrength()
+                parent.profile().localGodRayStrength(), parent.profile().plantSwayStrength(), parent.profile().heatHazeStrength()
         );
         VisualStyleDefinition.PostProcess post = new VisualStyleDefinition.PostProcess(
                 preset.hdrStrength(),
@@ -410,7 +410,7 @@ public record StyleDraft(
                 profile.giDiffuseStrength(), profile.thinSssStrength(),
                 profile.blocklightColor(), profile.blocklightIntensity(),
                 profile.giBounceSaturation(), profile.emissiveStrength(), profile.rainWetnessStrength(),
-                profile.clouds(), profile.localGodRayStrength(), profile.plantSwayStrength()),
+                profile.clouds(), profile.localGodRayStrength(), profile.plantSwayStrength(), profile.heatHazeStrength()),
                 waterDraft);
     }
 
@@ -420,12 +420,16 @@ public record StyleDraft(
                 profile.giDiffuseStrength(), profile.thinSssStrength(),
                 profile.blocklightColor(), profile.blocklightIntensity(),
                 profile.giBounceSaturation(), profile.emissiveStrength(), profile.rainWetnessStrength(),
-                profile.clouds(), profile.localGodRayStrength(), profile.plantSwayStrength()),
+                profile.clouds(), profile.localGodRayStrength(), profile.plantSwayStrength(), profile.heatHazeStrength()),
                 waterDraft);
     }
 
     public StyleDraft withClouds(final CloudStyleProfile clouds) {
         return withProfile(profile.withClouds(clouds), waterDraft);
+    }
+
+    public StyleDraft withHeatHazeStrength(final float strength) {
+        return withProfile(profile.withHeatHazeStrength(strength), waterDraft);
     }
 
     public StyleDraft withPlantSwayStrength(final float strength) {
@@ -463,7 +467,7 @@ public record StyleDraft(
                 profile.giDiffuseStrength(), profile.thinSssStrength(),
                 profile.blocklightColor(), profile.blocklightIntensity(),
                 profile.giBounceSaturation(), profile.emissiveStrength(), profile.rainWetnessStrength(),
-                profile.clouds(), profile.localGodRayStrength(), profile.plantSwayStrength()),
+                profile.clouds(), profile.localGodRayStrength(), profile.plantSwayStrength(), profile.heatHazeStrength()),
                 nextWater);
     }
 
@@ -474,7 +478,7 @@ public record StyleDraft(
                 Math.clamp(thinSssStyleStrength, 0.0f, VisualStyleProfile.MAX_EFFECT_STRENGTH),
                 profile.blocklightColor(), profile.blocklightIntensity(),
                 profile.giBounceSaturation(), profile.emissiveStrength(), profile.rainWetnessStrength(),
-                profile.clouds(), profile.localGodRayStrength(), profile.plantSwayStrength()),
+                profile.clouds(), profile.localGodRayStrength(), profile.plantSwayStrength(), profile.heatHazeStrength()),
                 waterDraft);
     }
 

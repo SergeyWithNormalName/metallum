@@ -31,7 +31,7 @@ public final class GraphicsPresetPolicyTests {
                             == GraphicsPreset.CUSTOM,
                     "Legacy mixed settings must display Custom");
             RendererConfig lowTierConfig = legacyBalanced.withLightingPreset(LightingPreset.PERFORMANCE)
-                    .withCelestialGodRays(true).withDynamicShadows(false).withHeatHaze(false);
+                    .withCelestialGodRays(true).withDynamicShadows(false);
             require(GraphicsPreset.detect(lowTierConfig, ReflectionSetting.OFF, false) == GraphicsPreset.LOW
                             && GraphicsPreset.detect(lowTierConfig, ReflectionSetting.WATER_SSR, false) == GraphicsPreset.CUSTOM
                             && GraphicsPreset.detect(lowTierConfig.withDynamicShadows(true),
@@ -44,26 +44,15 @@ public final class GraphicsPresetPolicyTests {
             oldLow.setProperty("lightingPreset", "performance");
             require(!RendererConfig.from(oldLow).dynamicShadows(),
                     "Existing Low profiles without an explicit preference must default to dynamic shadows off");
-            require(!RendererConfig.from(oldLow).heatHaze(),
-                    "Old Low profiles must start with heat haze off");
+            oldLow.setProperty("heatHaze", "false");
+            var migrated = RendererConfig.from(oldLow);
             oldLow.setProperty("heatHaze", "true");
-            require(RendererConfig.from(oldLow).heatHaze()
-                            && GraphicsPreset.detect(lowTierConfig.withHeatHaze(true), ReflectionSetting.OFF, false)
-                                    == GraphicsPreset.CUSTOM,
-                    "An explicit Low heat haze opt-in must be honored as Custom");
+            require(migrated.equals(RendererConfig.from(oldLow)) && migrated.lightingPreset() == LightingPreset.PERFORMANCE,
+                    "Retired heat haze setting must not change the graphics preset");
             oldLow.setProperty("dynamicShadows", "true");
             require(RendererConfig.from(oldLow).dynamicShadows(),
                     "An explicit dynamic shadow preference must remain available on Low");
             RendererConfig medium = legacyBalanced;
-            RendererConfig withoutHaze = medium.withHeatHaze(false);
-            require(medium.heatHaze()
-                            && GraphicsPreset.detect(withoutHaze, ReflectionSetting.ALL, false)
-                                    == GraphicsPreset.CUSTOM
-                            && withoutHaze.withLightingPreset(LightingPreset.HIGH)
-                                    .withVisualStyle(VisualStyle.NATURAL).withDynamicShadows(false)
-                                    .withCelestialGodRays(false).save(rendererFile)
-                            && !RendererConfig.load(rendererFile).heatHaze(),
-                    "Lighting and style edits must preserve a manual heat haze setting on disk");
             RendererConfig withoutDynamicShadows = medium.withDynamicShadows(false);
             require(medium.dynamicShadows()
                             && GraphicsPreset.detect(withoutDynamicShadows, ReflectionSetting.ALL, false)
@@ -162,8 +151,7 @@ public final class GraphicsPresetPolicyTests {
                             require(selected.equals(before.withImprovedLighting(true)
                                             .withLightingPreset(expectedQuality).withGlobalIllumination(expectedGi)
                                             .withCelestialGodRays(true)
-                                            .withDynamicShadows(preset != GraphicsPreset.LOW)
-                                            .withHeatHaze(preset != GraphicsPreset.LOW)),
+                                            .withDynamicShadows(preset != GraphicsPreset.LOW)),
                                     "Quality click missed settings or changed unrelated preferences");
                             GodRaysMode expectedRays = switch (preset) {
                                 case LOW, MEDIUM, HIGH -> GodRaysMode.SUN;

@@ -18,7 +18,8 @@ public record VisualStyleProfile(
         float rainWetnessStrength,
         CloudStyleProfile clouds,
         float localGodRayStrength,
-        float plantSwayStrength
+        float plantSwayStrength,
+        float heatHazeStrength
 ) {
     public static final float DEFAULT_EFFECT_STRENGTH = 1.0f;
     public static final float MAX_EFFECT_STRENGTH = 1.25f;
@@ -34,6 +35,7 @@ public record VisualStyleProfile(
     public static final float MAX_PLANT_SWAY = 2.0f;
 
     public VisualStyleProfile {
+        requireBounded(heatHazeStrength, 0.0f, 1.0f, "heatHazeStrength");
         requireBounded(plantSwayStrength, 0.0f, MAX_PLANT_SWAY, "plantSwayStrength");
         Objects.requireNonNull(celestialLighting, "celestialLighting");
         Objects.requireNonNull(atmosphere, "atmosphere");
@@ -115,20 +117,27 @@ public record VisualStyleProfile(
             CloudStyleProfile clouds, float localGodRayStrength) {
         this(celestialLighting, atmosphere, water, giDiffuseStrength, thinSssStrength, blocklightColor,
                 blocklightIntensity, giBounceSaturation, emissiveStrength, rainWetnessStrength, clouds,
-                localGodRayStrength, DEFAULT_PLANT_SWAY);
+                localGodRayStrength, DEFAULT_PLANT_SWAY, DEFAULT_EFFECT_STRENGTH);
+    }
+
+    public VisualStyleProfile withHeatHazeStrength(float value) {
+        return new VisualStyleProfile(celestialLighting, atmosphere, water, giDiffuseStrength, thinSssStrength,
+                blocklightColor, blocklightIntensity, giBounceSaturation, emissiveStrength, rainWetnessStrength,
+                clouds, localGodRayStrength, plantSwayStrength,
+                Math.clamp(Float.isFinite(value) ? value : DEFAULT_EFFECT_STRENGTH, 0.0f, 1.0f));
     }
 
     public VisualStyleProfile withPlantSwayStrength(float value) {
         return new VisualStyleProfile(celestialLighting, atmosphere, water, giDiffuseStrength, thinSssStrength,
                 blocklightColor, blocklightIntensity, giBounceSaturation, emissiveStrength, rainWetnessStrength,
                 clouds, localGodRayStrength, Math.clamp(Float.isFinite(value) ? value : DEFAULT_PLANT_SWAY,
-                        0.0f, MAX_PLANT_SWAY));
+                        0.0f, MAX_PLANT_SWAY), heatHazeStrength);
     }
 
     public VisualStyleProfile withClouds(final CloudStyleProfile nextClouds) {
         return new VisualStyleProfile(celestialLighting, atmosphere, water, giDiffuseStrength, thinSssStrength,
                 blocklightColor, blocklightIntensity, giBounceSaturation, emissiveStrength,
-                rainWetnessStrength, nextClouds, localGodRayStrength, plantSwayStrength);
+                rainWetnessStrength, nextClouds, localGodRayStrength, plantSwayStrength, heatHazeStrength);
     }
 
     public VisualStyleProfile withLocalGodRayStrength(final float nextLocalGodRayStrength) {
@@ -136,7 +145,7 @@ public record VisualStyleProfile(
                 blocklightColor, blocklightIntensity, giBounceSaturation, emissiveStrength,
                 rainWetnessStrength, clouds,
                 Math.clamp(Float.isFinite(nextLocalGodRayStrength) ? nextLocalGodRayStrength : DEFAULT_LOCAL_GOD_RAY_STRENGTH,
-                        0.0f, MAX_LOCAL_GOD_RAY_STRENGTH), plantSwayStrength);
+                        0.0f, MAX_LOCAL_GOD_RAY_STRENGTH), plantSwayStrength, heatHazeStrength);
     }
 
     public VisualStyleProfile withExtendedLighting(
@@ -158,7 +167,7 @@ public record VisualStyleProfile(
                 Math.clamp(nextEmissiveStrength, 0.0f, MAX_EMISSIVE_STRENGTH),
                 Math.clamp(nextRainWetnessStrength, 0.0f, MAX_RAIN_WETNESS_STRENGTH),
                 clouds,
-                localGodRayStrength, plantSwayStrength
+                localGodRayStrength, plantSwayStrength, heatHazeStrength
         );
     }
 

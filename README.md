@@ -7,15 +7,26 @@
 [Download MacLuma](https://github.com/SergeyWithNormalName/metallum/releases/latest) ·
 [Installation](#compatibility-and-getting-started) · [Screenshots](docs/RELEASE.md#in-game) · [Release notes](docs/RELEASE.md)
 
-Watch sunlight filter through the trees, see a campfire light up the shore,
-and follow its reflection across the water. MacLuma replaces Minecraft's
-graphics backend and integrates with Sodium's terrain renderer. Choose a
-visual style independently of your quality preset.
+MacLuma is a fork of [Metallum by Kokodio](https://github.com/kokodio/metallum), which brought native Metal rendering to Minecraft Java Edition. I reworked the renderer to bring richer lighting and reflections to Apple Silicon Macs while keeping frame rates playable.
 
 [![Lanterns on a bridge in the cherry grove](docs/images/cherry-grove.jpg)](docs/RELEASE.md#in-game)
 
 Unofficial community mod for Minecraft. Independently developed and unaffiliated
 with Mojang or Microsoft.
+
+## What you’ll see
+
+Light passes through stained glass and spills onto the floor. Rain leaves puddles
+that reflect nearby lanterns. Underwater, shafts of sunlight reach the seabed.
+Hybrid reflections can show objects outside your field of view.
+
+Choose from four quality presets, then adjust the look independently in the
+style editor. MacLuma supports LabPBR resource packs, HDR on compatible displays
+and dynamic MetalFX upscaling.
+
+[See my M1 Pro frame rates and settings](docs/RELEASE.md#performance-on-my-mac) ·
+[Report an issue](https://github.com/SergeyWithNormalName/metallum/issues) ·
+[Contribute](https://github.com/SergeyWithNormalName/metallum/pulls)
 
 ## Rendering features
 
@@ -85,8 +96,9 @@ are available on 26.2.
    Advanced controls retain the output resolution, target and optional FPS cap
    across preset changes. Changing the scaler or minimum manually shows Custom.
    **Options → MacLuma** opens the detailed settings. Restart after changing
-   quality presets. **Heat Haze** is on by default from Medium upwards and
-   can be toggled without restarting.
+   quality presets. Adjust **Heat Haze** under **Visual Style → General**
+   without restarting. Its strength is saved with the style and stays the
+   same when you switch quality presets.
    On first launch, Dynamic Temporal prepares MetalFX on the loading screen.
    Shader compilation and MetalFX setup can each take tens of seconds.
    Changing resource packs can also pause the game while Metal compiles

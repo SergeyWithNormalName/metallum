@@ -15,7 +15,6 @@ import com.metallum.client.metalfx.OverlaySettings;
 import com.metallum.client.renderer.GlobalIlluminationMode;
 import com.metallum.client.renderer.GodRaysMode;
 import com.metallum.client.renderer.GraphicsPreset;
-import com.metallum.client.renderer.HeatHazeConfig;
 import com.metallum.client.renderer.LightingPreset;
 import com.metallum.client.renderer.RendererConfig;
 import com.metallum.client.renderer.style.AppearancePreset;
@@ -47,8 +46,6 @@ public final class MetallumSettingsOptions {
         ((SettingsDraft.BooleanOption) draft.getOption(id("global_illumination")))
                 .stagePresetValue(quality.gi().isDynamic());
         setDraftEnum(draft, "thin_material_sss", quality.thinSssMode());
-        ((SettingsDraft.BooleanOption) draft.getOption(id("heat_haze")))
-                .stagePresetValue(quality.heatHaze());
         ReflectionOptions.stage(draft, quality);
         setDraftEnum(draft, "god_rays", quality.rays());
         setDraftEnum(draft, "metalfx_upscaling", quality.scaler());
@@ -74,8 +71,6 @@ public final class MetallumSettingsOptions {
                         != quality.dynamicShadows()
                 || ((SettingsDraft.EnumOption<?>) draft.getOption(id("thin_material_sss"))).getValidatedValue()
                         != quality.thinSssMode()
-                || ((SettingsDraft.BooleanOption) draft.getOption(id("heat_haze"))).getValidatedValue()
-                        != quality.heatHaze()
                 || !ReflectionOptions.matches(draft, quality)
                 || ((SettingsDraft.EnumOption<?>) draft.getOption(id("god_rays"))).getValidatedValue()
                         != quality.rays()
@@ -214,13 +209,6 @@ public final class MetallumSettingsOptions {
                             .setElementNameProvider(mode -> Component.translatable(mode.translationKey()))
                             .setDefaultValue(GraphicsPreset.MEDIUM.quality().thinSssMode())
                             .setBinding(ThinSssConfig::setRequestedMode, ThinSssConfig::requestedMode)
-                            .resynchronizeBindingsOnApply()
-                    )
-                    .addOption(builder.createBooleanOption(id("heat_haze"))
-                            .setName(Component.translatable("metallum.options.heat_haze.name"))
-                            .setTooltip(Component.translatable("metallum.options.heat_haze.tooltip"))
-                            .setDefaultValue(GraphicsPreset.MEDIUM.quality().heatHaze())
-                            .setBinding(HeatHazeConfig::setEnabled, HeatHazeConfig::enabled)
                             .resynchronizeBindingsOnApply()
                     )
                     .addOption(ReflectionOptions.technology(builder))

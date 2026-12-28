@@ -1,12 +1,46 @@
 ## MacLuma 1.0.0 for Apple Silicon
 
-Follow the lanterns across a frozen inlet, watch sunlight reach the seabed, or place a torch and see its light spill onto the walls. MacLuma brings native Metal rendering to Minecraft Java Edition on Apple Silicon, with dynamic lighting, reflections, HDR and MetalFX scaling.
+MacLuma is a fork of [Metallum by Kokodio](https://github.com/kokodio/metallum), which brought native Metal rendering to Minecraft Java Edition. I reworked the renderer to bring richer lighting and reflections to Apple Silicon Macs while keeping frame rates playable.
 
 <!-- gallery:start -->
 
 [![Floating candles beneath a bridge in a cherry grove](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-cherry.png)](https://github.com/SergeyWithNormalName/metallum/releases/download/v1.0.0/macluma-cherry.png)
 
 <!-- gallery:end -->
+
+### What’s included
+
+- RGB lighting from blocks, items in your hand and moving light sources
+- Dynamic sun and moon shadows, plus voxel shadows from local lights
+- Volumetric rays from the sun and local light sources
+- Hybrid reflections on water, ice, wet surfaces and metals, including objects outside the camera’s view
+- Indirect lighting and colored light passing through stained glass
+- Underwater light shafts and rippling patterns of sunlight on the seabed
+- Rain puddles, swaying plants and heat shimmer above fire and lava
+- HDR output on compatible displays and support for LabPBR resource packs
+- Dynamic MetalFX upscaling to help maintain your target frame rate
+- Four quality presets and a separate style editor with built-in looks and custom presets
+- Sodium integration on all three versions, with optional Distant Horizons support on 26.4
+
+And plenty of little details to discover :)
+
+### Performance on my Mac
+
+These are the frame rates I saw while playing Minecraft 26.4 on an **M1 Pro with 16 GB of unified memory**. I allocated 7 GiB to Java and used a **3024 × 1898** output resolution.
+
+**Sodium 0.9.4** · Render distance 6 chunks · Simulation distance 12 chunks
+
+**Distant Horizons** · LOD distance 32 chunks · Medium quality · Low CPU load
+
+| Quality | FPS | MetalFX mode | Render scale |
+| --- | ---: | --- | ---: |
+| Low | ~60 | Spatial | 70% |
+| Low | 90–100 | Spatial | 50% |
+| Medium | 50–70 | Temporal | 40% |
+| High | 40–60 | Temporal | 40% |
+| Ultra | 30–40 | Temporal | 40% |
+
+The percentages refer to the internal render scale. FPS varies with the scene, hardware and settings.
 
 ### Choose one download
 
@@ -22,18 +56,13 @@ You’ll need an **Apple Silicon Mac**, **macOS 14 or later** and **ARM64 Java 2
 2. Put the matching MacLuma JAR and required mods in the client’s `mods` folder. Launch Minecraft with **Prefer Metal** selected. Restart if you changed graphics backends.
 3. Open **Options → MacLuma**. Try **Medium** quality and the **Natural** style first. Restart after changing quality presets. First launch and resource pack changes can take tens of seconds while shaders compile.
 
-[Distant Horizons 3.4.1 and 3.5.0](https://github.com/SergeyWithNormalName/metallum/blob/v1.0.0/docs/DISTANT_HORIZONS.md) are optional on 26.4. With the Natural style, distant water now accounts for depth and viewing angle, keeping deep seafloors from showing through at the horizon.
-
-### What to try
-
-- **Walk from daylight into a cave.** High and Ultra enable indirect lighting. Watch the color from nearby lights spread across stone.
-- **Fly along a shoreline.** Hybrid reflections combine visible detail with world geometry. Try the same view at sunset and after dark.
-- **Stand under the trees.** Adjust light shafts with God Rays and choose which light sources shine through leaves. Heat Haze adds shimmer over fire, lit campfires and exposed lava from Medium up.
-- **Find your preferred look.** Change visual style independently of quality. MetalFX scales the scene while the interface stays sharp. HDR highlights require an EDR display.
+[Distant Horizons 3.4.1 and 3.5.0](https://github.com/SergeyWithNormalName/metallum/blob/v1.0.0/docs/DISTANT_HORIZONS.md) are optional on 26.4.
 
 ### Known limits
 
-World-space reflections and indirect lighting are experimental. Reflections can lose detail near screen edges. Indirect light can take a moment to catch up after edits, fast flight or teleportation. To disable it, turn off **Indirect Lighting** and restart. If moving entities leave trails, try **MetalFX Spatial**.
+**Iris is incompatible with MacLuma.** Other third-party mods may be untested or unstable.
+
+World-space reflections and indirect lighting are experimental. Reflections can lose detail near screen edges. Indirect light can take a moment to catch up after block changes, fast flight or teleportation. If moving entities leave trails, try **MetalFX Spatial**.
 
 <!-- gallery:start -->
 
@@ -65,6 +94,10 @@ Captured in Minecraft Java 26.4 on an Apple M1 Pro during development. Several s
 
 <!-- gallery:end -->
 
-[Report a problem](https://github.com/SergeyWithNormalName/metallum/issues) with your chip, macOS, game and mod versions, settings and a screenshot. Remove personal details from logs before sharing.
+### Feedback
 
-MacLuma is a community fork of [Metallum by Kokodio](https://github.com/kokodio/metallum). Unofficial Minecraft mod, unaffiliated with Mojang or Microsoft.
+I’d love to hear how MacLuma runs on your Mac. [Bug reports](https://github.com/SergeyWithNormalName/metallum/issues), [pull requests](https://github.com/SergeyWithNormalName/metallum/pulls) and honest feedback are all welcome.
+
+For bug reports, please include your chip, macOS version, game and mod versions, graphics settings and a screenshot. Remove personal details from logs before sharing.
+
+MacLuma is an unofficial community fork of Metallum. It is not affiliated with Mojang or Microsoft.

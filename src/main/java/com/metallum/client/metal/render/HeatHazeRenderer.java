@@ -115,6 +115,7 @@ final class HeatHazeRenderer {
     }
 
     private int project(ByteBuffer packet, FrameState frame, int width, int height, float time) {
+        float strength = HeatHazeConfig.strength();
         var transforms = frame.currentTransforms();
         for (int n = 0; n < 16; n++) elements[n] = (float) transforms.view().element(n);
         view.set(elements);
@@ -153,7 +154,7 @@ final class HeatHazeRenderer {
             packet.position(packet.position() + 32);
             packet.putFloat(time).putFloat((seed & 1023) / 1024f)
                     .putFloat(Math.min(3.2f, height * (lava ? 0.00105f : 0.00165f)))
-                    .putFloat(fade * (lava ? 0.55f : 0.83f));
+                    .putFloat(strength * fade * (lava ? 0.55f : 0.83f));
             count++;
         }
         left = Math.max(0, left);

@@ -77,7 +77,7 @@ public final class StyleEditorArchitectureTests {
                         StyleCategory.COLOR_POST,
                         StyleCategory.DIMENSIONS)),
                 "Expected all 7 implemented engine parameter categories to be visible");
-        require(registry.byCategory(StyleCategory.BASIC).size() == 9, "Expected 9 General parameters");
+        require(registry.byCategory(StyleCategory.BASIC).size() == 10, "Expected 10 General parameters");
         require(registry.byCategory(StyleCategory.CELESTIAL).size() == 17, "Expected 17 Celestial parameters");
         require(registry.byCategory(StyleCategory.ATMOSPHERE).size() == 12, "Expected 12 Atmosphere parameters");
         require(registry.byCategory(StyleCategory.WATER).size() == 15, "Expected 15 Water parameters");
@@ -137,6 +137,11 @@ public final class StyleEditorArchitectureTests {
 
         StyleParameterSpec<?> hdrSpec = findSpec(registry, "hdr_strength");
         StyleParameterSpec<?> raysSpec = findSpec(registry, "god_ray_intensity");
+        StyleParameterSpec<Float> haze = (StyleParameterSpec<Float>) findSpec(registry, "heat_haze_strength");
+        require(haze.get(realismDraft) == 1.0f && haze.get(haze.set(realismDraft, 0f)) == 0f
+                        && haze.get(haze.set(realismDraft, 0.4f).withPlantSwayStrength(0f)
+                                .withLocalGodRayStrength(0.5f)) == 0.4f,
+                "Heat haze must preserve its default, zero and intermediate values across style edits");
         StyleParameterSpec<Float> sway = (StyleParameterSpec<Float>) findSpec(registry, "plant_sway_strength");
         require(sway.get(realismDraft) == 1.0f && sway.get(sway.set(realismDraft, 0f)) == 0f
                         && sway.get(sway.set(realismDraft, 2f).withLocalGodRayStrength(0.5f)) == 2f,
@@ -274,7 +279,7 @@ public final class StyleEditorArchitectureTests {
             // Save 6 more user presets (> 3 old slot limit!)
             for (int i = 1; i <= 6; i++) {
                 StyleDraft customDraft = StyleDraft.defaultsFor(VisualStyle.REALISM, "Custom Look " + i)
-                        .withPlantSwayStrength(i * 0.25f).withHdrStrength(1.0f + i * 0.1f);
+                        .withHeatHazeStrength(i * 0.125f).withPlantSwayStrength(i * 0.25f).withHdrStrength(1.0f + i * 0.1f);
                 repo.saveNew(customDraft.toDefinition(), null);
             }
             List<PresetEntry> all = repo.listAll();
@@ -289,6 +294,7 @@ public final class StyleEditorArchitectureTests {
 
             String json = repo.exportJson(renamed.definition(), renamed.parentDefinition());
             VisualStyleDefinition imported = repo.importJson(json);
+            require(imported.profile().heatHazeStrength() == 0.375f, "Preset lost heat haze on save or import");
             require(imported.profile().plantSwayStrength() == 0.75f, "Preset lost plant sway on save or import");
             require(imported.name().equals(renamed.name()) && imported.profile().equals(renamed.definition().profile()),
                     "Clipboard JSON export/import must round-trip identically");

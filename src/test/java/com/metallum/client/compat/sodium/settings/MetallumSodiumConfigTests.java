@@ -20,7 +20,6 @@ import com.metallum.client.metalfx.OverlaySettings;
 import com.metallum.client.metalfx.ResolutionOverlayMode;
 import com.metallum.client.renderer.GlobalIlluminationMode;
 import com.metallum.client.renderer.GraphicsPreset;
-import com.metallum.client.renderer.HeatHazeConfig;
 import com.metallum.client.renderer.RendererConfig;
 import com.metallum.client.renderer.LightingPreset;
 import com.metallum.client.renderer.GodRaysMode;
@@ -118,11 +117,6 @@ public final class MetallumSodiumConfigTests {
                         && dynamicShadows.getApplyHook() != null,
                 "Dynamic shadows must be a live toggle that refreshes the preset label");
 
-        require(findOption(pages, idField, "heat_haze") instanceof BooleanOption heatHaze
-                        && (heatHaze.getFlags() == null || heatHaze.getFlags().isEmpty())
-                        && heatHaze.getApplyHook() != null,
-                "Heat haze must be a live toggle that refreshes the preset label");
-
         // Group 1: Summary / Quick Settings
         OptionGroup summary = quickPage.groups().getFirst();
         require(summary.options().size() == 2,
@@ -143,8 +137,8 @@ public final class MetallumSodiumConfigTests {
                 "Celestial God Rays must remain off in the renderer defaults");
         require(findOptionOrNull(pages, idField, "local_god_rays") == null,
                 "The unified God Rays selector replaces the separate local toggle");
-        require(page.groups().get(0).options().size() == 21,
-                "Graphics must expose lighting, heat haze, reflection, smoothness/resolution, and overlay controls");
+        require(page.groups().get(0).options().size() == 20,
+                "Graphics must expose lighting, reflection, smoothness/resolution, and overlay controls");
         require(page.groups().get(1).options().size() == 1
                         && findOptionOrNull(pages, idField, "style_visual_style") == null,
                 "Style tab must expose only the appearance presets editor entrypoint");
@@ -390,9 +384,6 @@ public final class MetallumSodiumConfigTests {
         var rays = (com.metallum.client.gui.SettingsDraft.EnumOption<GodRaysMode>)
                 draft.getOption(Identifier.parse("metallum:god_rays"));
         var thin = (SettingsDraft.EnumOption<ThinSssMode>) draft.getOption(Identifier.parse("metallum:thin_material_sss"));
-        var haze = (SettingsDraft.BooleanOption) draft.getOption(Identifier.parse("metallum:heat_haze"));
-        require(!haze.getValidatedValue() && haze.defaultValue() && !HeatHazeConfig.enabled(),
-                "Low disables heat haze while Medium defaults to on");
         require(thin.getValidatedValue() == ThinSssMode.OFF && thin.defaultValue() == ThinSssMode.SUN,
                 "Low disables SSS and the default Medium preset uses sunlight");
         var cycle = MetallumSettingsScreen.class.getDeclaredMethod("cycleEnum",
@@ -418,19 +409,6 @@ public final class MetallumSodiumConfigTests {
         stage.invoke(null, draft, GraphicsPreset.MEDIUM);
         require(rays.getValidatedValue() == GodRaysMode.SUN && GodRaysMode.detect() == GodRaysMode.OFF,
                 "Selecting Medium must preview the rays without saving until Apply");
-        require(haze.getValidatedValue() && !HeatHazeConfig.enabled(),
-                "Previewing Medium must leave heat haze disabled until Apply");
-        haze.modifyValue(false);
-        require(preview.invoke(null, draft, GraphicsPreset.MEDIUM) == GraphicsPreset.CUSTOM,
-                "A manual heat haze override must preview Custom");
-        draft.applyAllOptions();
-        require(!HeatHazeConfig.enabled() && GraphicsPreset.detect() == GraphicsPreset.CUSTOM,
-                "The manual heat haze override must win even when equal to the previous value");
-        quality.modifyValue(GraphicsPreset.LOW);
-        stage.invoke(null, draft, GraphicsPreset.LOW);
-        draft.applyAllOptions();
-        quality.modifyValue(GraphicsPreset.MEDIUM);
-        stage.invoke(null, draft, GraphicsPreset.MEDIUM);
         require(thin.getValidatedValue() == ThinSssMode.SUN && ThinSssConfig.requestedMode() == ThinSssMode.OFF,
                 "Medium stages SSS without committing it");
         thin.modifyValue(ThinSssMode.OFF);
@@ -450,8 +428,6 @@ public final class MetallumSodiumConfigTests {
         quality.modifyValue(GraphicsPreset.MEDIUM);
         stage.invoke(null, draft, GraphicsPreset.MEDIUM);
         draft.applyAllOptions();
-        require(HeatHazeConfig.enabled() && haze.getValidatedValue(),
-                "Reapplying Medium must restore live heat haze");
         require(GodRaysMode.detect() == GodRaysMode.SUN && GraphicsPreset.detect() == GraphicsPreset.MEDIUM,
                 "Reapplying Medium must restore the full named preset");
         thin.modifyValue(ThinSssMode.ALL);
@@ -979,8 +955,7 @@ public final class MetallumSodiumConfigTests {
                         ? GlobalIlluminationMode.OFF : GlobalIlluminationMode.DYNAMIC;
                 RendererConfig expected = sentinel.withLightingPreset(expectedBudget).withGlobalIllumination(expectedGi)
                         .withCelestialGodRays(true)
-                        .withDynamicShadows(value != QuickGraphicsPreset.LOW)
-                        .withHeatHaze(value != QuickGraphicsPreset.LOW);
+                        .withDynamicShadows(value != QuickGraphicsPreset.LOW);
                 require(updated.equals(expected),
                         "Quick Apply did not preserve independent style/frame choices or apply the quality mapping");
                 WaterReflectionMode expectedWater = switch (value) {
@@ -1023,8 +998,7 @@ public final class MetallumSodiumConfigTests {
                 RendererConfig expected = advancedOffBase.withImprovedLighting(true)
                         .withLightingPreset(expectedBudget).withGlobalIllumination(expectedGi)
                         .withCelestialGodRays(true)
-                        .withDynamicShadows(value != QuickGraphicsPreset.LOW)
-                        .withHeatHaze(value != QuickGraphicsPreset.LOW);
+                        .withDynamicShadows(value != QuickGraphicsPreset.LOW);
                 require(updated.equals(expected),
                         "Quick tier changed Advanced Lighting outside its GI prerequisite or lost orthogonal settings");
                 require(QuickGraphicsPreset.detect() == value,
@@ -1164,7 +1138,7 @@ public final class MetallumSodiumConfigTests {
             RendererConfig selected = RendererConfig.load();
             require(selected.equals(sentinel.withLightingPreset(LightingPreset.PERFORMANCE)
                             .withGlobalIllumination(GlobalIlluminationMode.OFF).withDynamicShadows(false)
-                            .withCelestialGodRays(true).withHeatHaze(false)),
+                            .withCelestialGodRays(true)),
                     "Quality UI coupling modified FI, appearance or diagnostic sentinels");
         } finally {
             original.save();
@@ -1370,10 +1344,10 @@ public final class MetallumSodiumConfigTests {
         var draft = MetallumSettingsOptions.create();
         var graphicsOptions = draft.pages().get(1).groups().get(0).options();
         List<String> paths = graphicsOptions.stream().map(o -> o.id().getPath()).toList();
-        require(paths.subList(0, 7).equals(List.of(
+        require(!paths.contains("heat_haze") && paths.subList(0, 6).equals(List.of(
                         "lighting_preset", "hdr_enabled", "dynamic_shadows", "global_illumination",
-                        "god_rays", "thin_material_sss", "heat_haze")),
-                "Lighting must include Heat Haze after the God Rays and SSS row");
+                        "god_rays", "thin_material_sss")),
+                "Heat Haze belongs in the style editor, outside the lighting quality controls");
         int techIndex = paths.indexOf("water_reflection_mode");
         int surfacesIndex = paths.indexOf("reflection_all_surfaces");
         require(techIndex >= 0 && surfacesIndex == techIndex + 1,

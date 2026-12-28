@@ -22,7 +22,7 @@
   "metallum.options.improved_lighting.name": "Advanced Lighting",
   "metallum.options.improved_lighting.tooltip": "Enables colored block lighting for terrain and entities, falling back safely to vanilla if needed. Requires a restart.",
   "metallum.options.heat_haze.name": "Heat Haze",
-  "metallum.options.heat_haze.tooltip": "Hot air gently distorts the view above fire, lit campfires and lava. Requires improved lighting. Applies immediately.",
+  "metallum.options.heat_haze.tooltip": "Strength of the heat shimmer above fire, lit campfires and exposed lava. Requires improved lighting.",
   "metallum.options.thin_material_sss.name": "Backlit Foliage",
   "metallum.options.thin_material_sss.tooltip": "Choose which light passes through leaves, grass and thin blocks. All Sources adds light from torches and other nearby sources. Requires a restart.",
   "metallum.options.thin_material_sss.off": "Off",

@@ -25,8 +25,7 @@ public record RendererConfig(
         VisualStyle visualStyle,
         GlobalIlluminationMode globalIllumination,
         boolean celestialGodRays,
-        boolean dynamicShadows,
-        boolean heatHaze
+        boolean dynamicShadows
 ) {
     public static final int SCHEMA_VERSION = 6;
     private static final String FILE_NAME = "metallum-renderer.properties";
@@ -80,16 +79,6 @@ public record RendererConfig(
     ) {
         this(improvedLighting, lightingPreset, frameInterpolation, voxelDebugChecksum,
                 visualStyle, globalIllumination, celestialGodRays, lightingPreset != LightingPreset.PERFORMANCE);
-    }
-
-    public RendererConfig(
-            final boolean improvedLighting, final LightingPreset lightingPreset, final boolean frameInterpolation,
-            final boolean voxelDebugChecksum, final VisualStyle visualStyle,
-            final GlobalIlluminationMode globalIllumination, final boolean celestialGodRays,
-            final boolean dynamicShadows
-    ) {
-        this(improvedLighting, lightingPreset, frameInterpolation, voxelDebugChecksum, visualStyle,
-                globalIllumination, celestialGodRays, dynamicShadows, HeatHazeConfig.defaultFor(lightingPreset));
     }
 
     private static volatile RendererConfig activeConfig;
@@ -337,7 +326,7 @@ public record RendererConfig(
     public RendererConfig withImprovedLighting(final boolean enabled) {
         return new RendererConfig(
                 enabled, this.lightingPreset, this.frameInterpolation, this.voxelDebugChecksum,
-                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, this.heatHaze
+                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows
         );
     }
 
@@ -346,56 +335,49 @@ public record RendererConfig(
                 this.improvedLighting, preset, this.frameInterpolation, this.voxelDebugChecksum,
                 this.visualStyle,
                 this.globalIllumination,
-                this.celestialGodRays, this.dynamicShadows, this.heatHaze
+                this.celestialGodRays, this.dynamicShadows
         );
     }
 
     public RendererConfig withFrameInterpolation(final boolean enabled) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, enabled, this.voxelDebugChecksum,
-                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, this.heatHaze
+                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows
         );
     }
 
     public RendererConfig withVoxelDebugChecksum(final boolean enabled) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, this.frameInterpolation, enabled,
-                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, this.heatHaze
+                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows
         );
     }
 
     public RendererConfig withVisualStyle(final VisualStyle style) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, this.frameInterpolation,
-                this.voxelDebugChecksum, style, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, this.heatHaze
+                this.voxelDebugChecksum, style, this.globalIllumination, this.celestialGodRays, this.dynamicShadows
         );
     }
 
     public RendererConfig withGlobalIllumination(final GlobalIlluminationMode mode) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, this.frameInterpolation,
-                this.voxelDebugChecksum, this.visualStyle, mode, this.celestialGodRays, this.dynamicShadows, this.heatHaze
+                this.voxelDebugChecksum, this.visualStyle, mode, this.celestialGodRays, this.dynamicShadows
         );
     }
 
     public RendererConfig withCelestialGodRays(final boolean enabled) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, this.frameInterpolation,
-                this.voxelDebugChecksum, this.visualStyle, this.globalIllumination, enabled, this.dynamicShadows, this.heatHaze
+                this.voxelDebugChecksum, this.visualStyle, this.globalIllumination, enabled, this.dynamicShadows
         );
     }
 
     public RendererConfig withDynamicShadows(final boolean enabled) {
         return new RendererConfig(
                 this.improvedLighting, this.lightingPreset, this.frameInterpolation, this.voxelDebugChecksum,
-                this.visualStyle, this.globalIllumination, this.celestialGodRays, enabled, this.heatHaze
-        );
-    }
-
-    public RendererConfig withHeatHaze(final boolean enabled) {
-        return new RendererConfig(
-                this.improvedLighting, this.lightingPreset, this.frameInterpolation, this.voxelDebugChecksum,
-                this.visualStyle, this.globalIllumination, this.celestialGodRays, this.dynamicShadows, enabled
+                this.visualStyle, this.globalIllumination, this.celestialGodRays, enabled
         );
     }
 
@@ -536,13 +518,12 @@ public record RendererConfig(
         }
         Boolean celestialGodRays = strictBoolean(properties, "celestialGodRays", false);
         Boolean dynamicShadows = strictBoolean(properties, "dynamicShadows", base.dynamicShadows());
-        Boolean heatHaze = strictBoolean(properties, "heatHaze", base.heatHaze());
-        if (celestialGodRays == null || dynamicShadows == null || heatHaze == null) {
+        if (celestialGodRays == null || dynamicShadows == null) {
             return null;
         }
         return new RendererConfig(
                 base.improvedLighting, base.lightingPreset, base.frameInterpolation,
-                base.voxelDebugChecksum, base.visualStyle, base.globalIllumination, celestialGodRays, dynamicShadows, heatHaze
+                base.voxelDebugChecksum, base.visualStyle, base.globalIllumination, celestialGodRays, dynamicShadows
         );
     }
 
@@ -624,7 +605,6 @@ public record RendererConfig(
         properties.setProperty("globalIllumination", config.globalIllumination.persistentName());
         properties.setProperty("celestialGodRays", Boolean.toString(config.celestialGodRays));
         properties.setProperty("dynamicShadows", Boolean.toString(config.dynamicShadows));
-        properties.setProperty("heatHaze", Boolean.toString(config.heatHaze));
         return properties;
     }
 

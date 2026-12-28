@@ -38,10 +38,6 @@ public enum GraphicsPreset {
             return ThinSssConfig.modeFor(lighting);
         }
 
-        public boolean heatHaze() {
-            return HeatHazeConfig.defaultFor(lighting);
-        }
-
         public SsrQuality ssrQuality() {
             return SsrQuality.forPreset(lighting);
         }
@@ -59,15 +55,14 @@ public enum GraphicsPreset {
         RendererConfig configure(final RendererConfig current) {
             return current.withImprovedLighting(true).withLightingPreset(lighting)
                     .withGlobalIllumination(gi).withCelestialGodRays(rays.celestial())
-                    .withDynamicShadows(dynamicShadows).withHeatHaze(heatHaze());
+                    .withDynamicShadows(dynamicShadows);
         }
 
         private boolean matches(final RendererConfig config, final ReflectionSetting reflections,
                                 final boolean localRays) {
             return config.improvedLighting() && lighting == config.lightingPreset()
                     && gi == config.globalIllumination() && this.reflections == reflections
-                    && rays.matches(config, localRays) && dynamicShadows == config.dynamicShadows()
-                    && heatHaze() == config.heatHaze();
+                    && rays.matches(config, localRays) && dynamicShadows == config.dynamicShadows();
         }
     }
 

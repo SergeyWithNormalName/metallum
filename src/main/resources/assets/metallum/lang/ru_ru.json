@@ -22,7 +22,7 @@
   "metallum.options.improved_lighting.name": "Улучшенное освещение",
   "metallum.options.improved_lighting.tooltip": "Включает цветное освещение для блоков и сущностей (при сбое безопасно возвращает ванильный свет). Нужен перезапуск.",
   "metallum.options.heat_haze.name": "Тепловое марево",
-  "metallum.options.heat_haze.tooltip": "Горячий воздух слегка искажает фон над огнём, зажжёнными кострами и лавой. Требует улучшенного освещения. Применяется сразу.",
+  "metallum.options.heat_haze.tooltip": "Сила искажения воздуха над огнём, зажжёнными кострами и открытой лавой. Требует улучшенного освещения.",
   "metallum.options.thin_material_sss.name": "Просвет листвы",
   "metallum.options.thin_material_sss.tooltip": "Выберите, какой свет проходит сквозь листву, траву и тонкие блоки. В режиме «Все источники» учитывается и свет от факелов и ламп. Нужен перезапуск игры.",
   "metallum.options.thin_material_sss.off": "Выкл.",

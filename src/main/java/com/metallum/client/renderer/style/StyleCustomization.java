@@ -35,7 +35,7 @@ public record StyleCustomization(float sunsetWarmth, float fogStart, float night
                 base.water(), base.giDiffuseStrength(), base.thinSssStrength(),
                 base.blocklightColor(), base.blocklightIntensity(), base.giBounceSaturation(),
                 base.emissiveStrength(), base.rainWetnessStrength(), base.clouds(),
-                base.localGodRayStrength(), base.plantSwayStrength());
+                base.localGodRayStrength(), base.plantSwayStrength(), base.heatHazeStrength());
     }
 
     private static void requireRange(final float value, final float minimum, final float maximum) {

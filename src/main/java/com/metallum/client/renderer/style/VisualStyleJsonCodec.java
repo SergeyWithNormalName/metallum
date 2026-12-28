@@ -238,6 +238,8 @@ public final class VisualStyleJsonCodec {
                 parent.profile().emissiveStrength(), 0.0f, VisualStyleProfile.MAX_EMISSIVE_STRENGTH, raw.id(), lenient);
         float rainWetnessStrength = readFloat(mergedLightObj, "rainWetnessStrength",
                 parent.profile().rainWetnessStrength(), 0.0f, VisualStyleProfile.MAX_RAIN_WETNESS_STRENGTH, raw.id(), lenient);
+        float heatHazeStrength = readFloat(lightObj, "heatHazeStrength",
+                parent.profile().heatHazeStrength(), 0.0f, 1.0f, raw.id(), lenient);
         float plantSwayStrength = readFloat(lightObj, "plantSwayStrength",
                 parent.profile().plantSwayStrength(), 0.0f, VisualStyleProfile.MAX_PLANT_SWAY, raw.id(), lenient);
         float localGodRayStrength = readFloat(lightObj, "localGodRayStrength",
@@ -306,7 +308,7 @@ public final class VisualStyleJsonCodec {
                 new VisualStyleProfile(
                         celestial, atmosphere, water, giDiffuse, thinSss,
                         blocklightColor, blocklightIntensity, giBounceSaturation,
-                        emissiveStrength, rainWetnessStrength, clouds, localGodRayStrength, plantSwayStrength
+                        emissiveStrength, rainWetnessStrength, clouds, localGodRayStrength, plantSwayStrength, heatHazeStrength
                 ),
                 new VisualStyleDefinition.PostProcess(hdr, bloom, rays, sunsetWarmth, thinSssUser, colorGrading),
                 userPath,
@@ -439,6 +441,7 @@ public final class VisualStyleJsonCodec {
         putFloatDelta(lightObj, "giBounceSaturation", prof.giBounceSaturation(), pProf == null ? null : pProf.giBounceSaturation());
         putFloatDelta(lightObj, "emissiveStrength", prof.emissiveStrength(), pProf == null ? null : pProf.emissiveStrength());
         putFloatDelta(lightObj, "rainWetnessStrength", prof.rainWetnessStrength(), pProf == null ? null : pProf.rainWetnessStrength());
+        putFloatDelta(lightObj, "heatHazeStrength", prof.heatHazeStrength(), pProf == null ? null : pProf.heatHazeStrength());
         putFloatDelta(lightObj, "plantSwayStrength", prof.plantSwayStrength(), pProf == null ? null : pProf.plantSwayStrength());
         putFloatDelta(lightObj, "localGodRayStrength", prof.localGodRayStrength(), pProf == null ? null : pProf.localGodRayStrength());
         if (!lightObj.isEmpty()) {

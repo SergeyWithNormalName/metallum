@@ -20,9 +20,12 @@ class ReleaseNotesTest(unittest.TestCase):
         jars = re.findall(downloads, manual)
         self.assertEqual(3, len(set(jars)))
         self.assertEqual(jars, re.findall(downloads, automatic))
-        for section in ("Choose one download", "What to try", "Known limits", "Report a problem",
+        for section in ("Choose one download", "What’s included", "Performance on my Mac", "Known limits", "Bug reports", "pull requests",
                         "Metallum by Kokodio", "Mojang"):
             self.assertIn(section, automatic)
+        self.assertIn("LabPBR", automatic)
+        self.assertIn("Distant Horizons", automatic)
+        self.assertIn("Iris is incompatible", automatic)
         self.assertEqual(automatic, automatic_notes(automatic))
 
     def test_rejects_unbalanced_sections_and_unattached_images(self):

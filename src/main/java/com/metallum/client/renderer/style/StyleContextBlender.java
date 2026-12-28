@@ -363,7 +363,7 @@ public final class StyleContextBlender {
                     base.emissiveStrength(),
                     base.rainWetnessStrength(),
                     base.clouds(),
-                    base.localGodRayStrength(), base.plantSwayStrength()
+                    base.localGodRayStrength(), base.plantSwayStrength(), base.heatHazeStrength()
             );
             ColorGradingProfile resolvedGrading = baseGrading
                     .withExposureEv(exposureEv)
