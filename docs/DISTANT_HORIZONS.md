@@ -204,16 +204,32 @@ coordinates before wrapping the page address. Zero means unknown.
 Bits 0–13 hold the top Y plus 8192, bit 14 marks leaves and bit 15 marks
 water. The sun shader skips the water height when evaluating casters.
 
-After the heights, buffer 29 stores 160 KiB of water tint data per slot.
+After the heights, buffer 29 stores 192 KiB of water data per slot.
 Vertex row 30 X gives its offset in ushort elements, or zero when unavailable.
-Each 64×64 page has 8×8 cells. A cell holds five ushorts for the encoded
-surface height, water area and three area-weighted RGB sums. One column
+Each 64×64 page has 8×8 cells. A cell holds six ushorts for the encoded
+surface height, water area, three area-weighted RGB sums and the area-weighted
+thickness of the top water segment, capped at 28 blocks per column. One column
 covers 1, 4 or 16 blocks depending on detail. Mixed-height cells are invalid.
 Top water vertices sample the four adjacent cells at the unwarped world
 position, so neighboring sections agree on the tint at a shared corner.
 Missing samples, other elevations and land contribute no weight. The mesh
 tint remains the fallback and fades back in near the window boundary.
 The tint window stays available with shadows and reflections disabled.
+
+For styles with shoreline optics, row 30 Y holds the luminance extinction
+coefficient from the style's absorption, optical depth and scattering, and Z
+holds transmission. Above water, estimate the path through a horizontal
+surface from the interpolated thickness and view angle. Apply absorption to
+the transmitted background and attenuate the body tint before adding sky
+radiance. Missing thickness falls back to angle-based opacity. This is an
+estimate because one merged quad can span several depths.
+
+DH 3.5.0 normally replaces translucent vertex opacity with atlas alpha.
+For its recognized transparent terrain shader pair, a flat flag at location 9
+preserves the calculated opacity on those water tops. Atlas RGB, model
+cutouts and other materials keep their usual texture processing. An occupied
+location or unknown layout skips the pair adaptation. DH 3.4.1 uses the
+vertex calculation directly.
 
 During daylight, blend the last cascade into eight vertex samples along
 the sun direction. A tree can shade the neighboring hillside and other

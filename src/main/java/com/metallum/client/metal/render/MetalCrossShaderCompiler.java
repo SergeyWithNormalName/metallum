@@ -817,6 +817,10 @@ final class MetalCrossShaderCompiler {
             vertexSource = DistantHorizonsLighting.adapt(pipeline.getLocation().getNamespace(),
                     pipeline.getLocation().getPath(), MetalCompiledRenderPipeline.firstAvailableVertexBufferSlot(resources),
                     vertexSource);
+            if (DistantHorizonsLighting.supportsWaterOpacity(pipeline.getLocation().getPath(), vertexSource, fragmentSource)) {
+                vertexSource = DistantHorizonsLighting.waterVertex(vertexSource);
+                fragmentSource = DistantHorizonsLighting.waterFragment(fragmentSource);
+            }
         }
         return new MetalCompiledRenderPipeline.ShaderVariantSource(
                 vertexSource,

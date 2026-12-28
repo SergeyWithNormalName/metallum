@@ -11,6 +11,7 @@ import com.metallum.client.metal.render.mtl.MTLRenderCommandEncoder;
 import com.metallum.client.renderer.style.AtmosphereStylePolicy;
 import com.metallum.client.renderer.style.LinearColor;
 import com.metallum.client.renderer.style.VisualStyleRuntime;
+import com.metallum.client.renderer.style.WaterStyleProfile;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.fog.FogData;
 
@@ -105,6 +106,8 @@ final class DistantHorizonsResources implements AutoCloseable {
                         Metallum.LOGGER.info("DH cloud shadows active, shared terrain transmittance");
                     }
                     var water = VisualStyleRuntime.activeWater();
+                    storage.putFloat(offset + WATER_GRID + 4, waterExtinction(water));
+                    storage.putFloat(offset + WATER_GRID + 8, water.transmission());
                     boolean traceLodWater = water.enhanced() && WaterReflectionConfig.isScreenSpaceActive();
                     prepareHeights(offset, light, mapped, traceLodWater ? water.reflectionStrength() : 0);
                     float strength = water.enhanced() && sky.skyReflectionEnabled()
@@ -158,6 +161,17 @@ final class DistantHorizonsResources implements AutoCloseable {
                 MetalCompiledRenderPipeline.STAGE_FRAGMENT);
         encoder.setBuffer(buffer.nativeHandle(), HEIGHT_START + slot * HEIGHT_BYTES,
                 DistantHorizonsLighting.HEIGHT_SLOT, MetalCompiledRenderPipeline.STAGE_FRAGMENT);
+    }
+
+    // DH has one opacity channel. Collapse the near shader's RGB absorption
+    // to luminance and use its path-length scale and turbidity.
+    static float waterExtinction(WaterStyleProfile water) {
+        if (water.shoreOpticsWeight() == 0) return 0;
+        var a = water.absorption();
+        float absorption = 0.2126f * Math.max(a.red(), 0.04f) + 0.7152f * Math.max(a.green(), 0.015f)
+                + 0.0722f * Math.max(a.blue(), 0.006f);
+        float scatter = water.waterInscatterWeight();
+        return (absorption * Math.max(water.opticalDepth(), 0.70f) + 0.065f * scatter) * (1.40f - 0.50f * scatter);
     }
 
     private void prepareHeights(int offset, EnvironmentDescriptor light, boolean mapped, float strength) {

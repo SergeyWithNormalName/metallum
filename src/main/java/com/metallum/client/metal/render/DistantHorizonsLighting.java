@@ -2,7 +2,7 @@ package com.metallum.client.metal.render;
 
 import java.util.regex.Pattern;
 
-/** Small vertex-only adapter for DH's attribute and decoded-quad Blaze3D layouts. */
+/** Lighting for DH's attribute and decoded-quad Blaze3D layouts. */
 final class DistantHorizonsLighting {
     static final int SLOT = 30;
     static final int HEIGHT_SLOT = 29;
@@ -40,6 +40,8 @@ final class DistantHorizonsLighting {
             float opacity = in.vColor.a;
             // EDhApiBlockMaterial.WATER. Restore the biome tint after lighting.
             if (in.materialNormalTile.x == 12u && in.vColor.a > 0.0f) {
+                float thickness = 0.0f;
+                float columnWeight = 0.0f;
                 // Adjacent water quads must sample the same biome tint at a shared
                 // corner, including when DH meshed them on separate workers.
                 if (faceIndex == 1u && maclumaLodFaces[30].x > 0.0f) {
@@ -49,22 +51,26 @@ final class DistantHorizonsLighting {
                     if (margin >= 8.0f) {
                         float2 grid = p / 8.0f - 0.5f;
                         float2 f = fract(grid);
-                        float3 sum = float3(0);
+                        float4 sum = float4(0);
                         float total = 0.0f;
                         for (uint j = 0; j < 4u; ++j) {
                             uint2 corner = uint2(j & 1u, j >> 1u);
                             uint2 cell = (uint2(grid) + corner + uint2(origin >> 3)) & 127u;
                             uint page = (cell.y >> 3u) * 16u + (cell.x >> 3u);
                             uint sampleIndex = page * 64u + (cell.y & 7u) * 8u + (cell.x & 7u);
-                            uint index = uint(maclumaLodFaces[30].x) + sampleIndex * 5u;
+                            uint index = uint(maclumaLodFaces[30].x) + sampleIndex * 6u;
                             if (abs(float(lodHeights[index]) - 8192.0f - vertexYPos) >= 1.0f) continue;
                             float2 w = select(1.0f - f, f, corner != 0u);
                             float weight = w.x * w.y;
-                            sum += weight * float3(lodHeights[index + 2], lodHeights[index + 3], lodHeights[index + 4]);
+                            sum += weight * float4(lodHeights[index + 2], lodHeights[index + 3],
+                                    lodHeights[index + 4], lodHeights[index + 5]);
                             total += weight * float(lodHeights[index + 1]);
                         }
-                        if (total > 0.0f) tintColor.rgb = mix(tintColor.rgb, sum / (255.0f * total),
-                                smoothstep(8.0f, 48.0f, margin));
+                        if (total > 0.0f) {
+                            columnWeight = smoothstep(8.0f, 48.0f, margin);
+                            tintColor.rgb = mix(tintColor.rgb, sum.rgb / (255.0f * total), columnWeight);
+                            thickness = sum.w / total;
+                        }
                     }
                 }
                 float3 eye = out.vertexWorldPos;
@@ -72,6 +78,16 @@ final class DistantHorizonsLighting {
                 float invRange = rsqrt(max(distance2, 1.0f));
                 float grazing = 1.0f - saturate(abs(eye.y) * invRange);
                 float optical = amount * (0.38f + 0.27f * grazing);
+                if (faceIndex == 1u && eye.y < 0.0f && maclumaLodFaces[30].y > 0.0f) {
+                    // DH water owns opacity here.
+                    if (thickness > 0.0f) {
+                        float path = min(28.0f, thickness / max(1.0f - grazing, 0.001f));
+                        optical = mix(optical, amount * (1.0f - exp(-path * maclumaLodFaces[30].y)), columnWeight);
+                    }
+                    // Absorbed background light must not reappear as extra biome
+                    // radiance. Scale the encoded tint before adding the sky.
+                    tintColor.rgb *= sqrt(1.0f - maclumaLodFaces[30].z * optical);
+                }
                 waterDarkness = maclumaLodFaces[20].z * amount;
                 opacity = mix(opacity, 1.0f, mix(optical, 1.0f, 0.75f * waterDarkness));
                 float day = smoothstep(0.38f, 0.77f, maclumaLodFaces[1].g);
@@ -200,6 +216,32 @@ final class DistantHorizonsLighting {
             """;
 
     private DistantHorizonsLighting() {}
+
+    // DH 3.5 replaces translucent vertex opacity with atlas alpha. Preserve RGB
+    // detail and cutouts, but let the water surface own its transmission.
+    private static final String MODEL_UV = "uint vUsesModelUv [[user(locn8)]];";
+    private static final String TILE_ALPHA = "out.fragColor.w = tile.w;";
+    private static final String TILE_ID = "out.vTextureTileId = vertex0.textureTileId;";
+    private static final String WATER_OPTICS = "// DH water owns opacity here.";
+
+    static boolean supportsWaterOpacity(String path, String vertex, String fragment) {
+        return "transparent_terrain".equals(path) && isPatched(vertex)
+                && vertex.contains(TILE_ID) && vertex.contains(WATER_OPTICS)
+                && vertex.contains(MODEL_UV) && fragment.contains(MODEL_UV)
+                && !vertex.contains("user(locn9)") && !fragment.contains("user(locn9)")
+                && fragment.contains("out.fragColor = in.vertexColor;") && fragment.contains(TILE_ALPHA);
+    }
+
+    static String waterVertex(String source) {
+        return source.replace(MODEL_UV, MODEL_UV + "\n    uint maclumaWater [[user(locn9)]];")
+                .replace(TILE_ID, TILE_ID + "\n    out.maclumaWater = 0u;")
+                .replace(WATER_OPTICS, "out.maclumaWater = 1u;");
+    }
+
+    static String waterFragment(String source) {
+        return source.replace(MODEL_UV, MODEL_UV + "\n    uint maclumaWater [[user(locn9), flat]];")
+                .replace(TILE_ALPHA, "if (in.maclumaWater == 0u) " + TILE_ALPHA);
+    }
 
     // DH 3.5 fetches the same light byte, tint, material and face from quad
     // records. Reuse the decoded vertex, never read the records a second time.

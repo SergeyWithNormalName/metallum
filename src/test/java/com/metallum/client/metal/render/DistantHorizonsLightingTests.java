@@ -4,6 +4,8 @@ import com.metallum.client.lighting.EnvironmentDescriptor;
 import com.metallum.client.lighting.cloud.CloudShadowFrameState;
 import com.metallum.client.lighting.cloud.CloudShadowSource;
 import com.metallum.client.renderer.style.AtmosphereStylePolicy;
+import com.metallum.client.renderer.style.LinearColor;
+import com.metallum.client.renderer.style.WaterStyleProfile;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.renderer.fog.FogData;
 import java.nio.ByteBuffer;
@@ -35,6 +37,7 @@ final class DistantHorizonsLightingTests {
         cloudOcclusion();
         cloudShadows();
         heightWindow();
+        waterOptics();
         waterJitter();
         waterReceiver();
         mistPacket();
@@ -51,6 +54,19 @@ final class DistantHorizonsLightingTests {
                     .replace("in.materialNormalTile.y", "vertex0.normalIndex")
                     .replace("in.vColor", "vertex0.color");
             String decoded = DistantHorizonsLighting.adapt(DH, path, 1, quad);
+            String modelUv = "uint vUsesModelUv [[user(locn8)]];";
+            String vertex = modelUv + "out.vTextureTileId = vertex0.textureTileId;" + decoded;
+            String fragment = modelUv + "out.fragColor = in.vertexColor; out.fragColor.w = tile.w;";
+            require(DistantHorizonsLighting.supportsWaterOpacity(path, vertex, fragment)
+                    == path.equals("transparent_terrain"));
+            require(!DistantHorizonsLighting.supportsWaterOpacity(path, vertex, fragment + "[[user(locn9)]]"));
+            require(!DistantHorizonsLighting.supportsWaterOpacity(path, vertex, fragment.replace("tile.w", "unknown")));
+            require(!DistantHorizonsLighting.supportsWaterOpacity(path, decoded, fragment));
+            String tagged = DistantHorizonsLighting.waterVertex(vertex);
+            require(tagged.contains("out.maclumaWater = 0u;") && tagged.contains("out.maclumaWater = 1u;")
+                    && tagged.indexOf("vertex0.material == 12u") < tagged.indexOf("out.maclumaWater = 1u;"));
+            require(!DistantHorizonsLighting.supportsWaterOpacity(path, tagged, fragment));
+            require(DistantHorizonsLighting.waterFragment(fragment).contains("if (in.maclumaWater == 0u) out.fragColor.w = tile.w;"));
             require(DistantHorizonsLighting.isPatched(decoded) && !decoded.contains("in.v") && !decoded.contains("in.materialNormalTile")
                     && decoded.contains("vertex0.material == 12u") && decoded.contains("float(meta & 15u)")
                     && decoded.contains("float4 tintColor = vertex0.color;"));
@@ -209,6 +225,17 @@ final class DistantHorizonsLightingTests {
                 shader + "[[texture(6)]]", shader + "[[buffer(6)]]", shader + shader}) {
             require(changed.equals(DistantCloudDepth.adapt(changed)));
         }
+    }
+
+    private static void waterOptics() {
+        var absorption = new LinearColor(0.18f, 0.055f, 0.022f);
+        var enhanced = new WaterStyleProfile(true, false, 1, 0, 1, 1, 1, 0, 0, 0.34f, 1.15f, absorption);
+        var legacy = new WaterStyleProfile(true, true, 1, 0, 1, 1, 1, 0, 0, 0.34f, 1.15f, absorption);
+        require(DistantHorizonsResources.waterExtinction(legacy) == 0);
+        require(Math.abs(DistantHorizonsResources.waterExtinction(enhanced)
+                - absorption.luminance() * 1.15f * 1.4f) < 0.00001f);
+        require(DistantHorizonsResources.WATER_GRID + 12 <= DistantHorizonsResources.STRIDE);
+        require(DistantTerrainHeights.WATER_CELL == 6);
     }
 
     private static void nightWater() {
@@ -377,19 +404,20 @@ final class DistantHorizonsLightingTests {
         int page = DistantTerrainHeights.WATER_PAGE;
         short[] water = new short[4 * page];
         short sea = (short) (32768 | (8192 + 63));
-        DistantTerrainHeights.addWater(water, 1, 64, 126, sea, 0x2b529fL << 32);
-        DistantTerrainHeights.addWater(water, 1, 66, 124, sea, 0x3078a8L << 32);
+        DistantTerrainHeights.addWater(water, 1, 64, 126, sea, (0x2b529fL << 32) | (127L << 20) | (125L << 8));
+        DistantTerrainHeights.addWater(water, 1, 66, 124, sea, (0x3078a8L << 32) | (127L << 20) | (60L << 8));
         DistantTerrainHeights.addWater(water, 1, 72, 126, sea, 0);
         DistantTerrainHeights.addWater(water, 1, 72, 124, (short) (sea + 1), 0);
         world.publish(new DistantTerrainHeights.Tile(-2, -2, 1, coarse, water));
         window.update(world, -8, -8, data, 1);
         int index = 1 + 255 * 4096 + 63 * 64;
         require(data.get(0) == -1 && data.get(index) == 12 && data.get(index + 1) == 12);
-        int color = 1 + DistantTerrainHeights.SAMPLES + 255 * page + 7 * 8 * 5;
+        int color = 1 + DistantTerrainHeights.SAMPLES + 255 * page + 7 * 8 * DistantTerrainHeights.WATER_CELL;
         require(data.get(color) == 8192 + 63 && data.get(color + 1) == 8);
         require(data.get(color + 2) == 4 * (43 + 48) && data.get(color + 3) == 4 * (82 + 120)
                 && data.get(color + 4) == 4 * (159 + 168));
-        require(data.get(color + 5) == -1);
+        require(data.get(color + 5) == 4 * (2 + 28));
+        require(data.get(color + DistantTerrainHeights.WATER_CELL) == -1);
         short[] fine = new short[4096];
         fine[63 * 64] = 25;
         world.publish(new DistantTerrainHeights.Tile(-1, -1, 0, fine, null));

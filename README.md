@@ -1,14 +1,18 @@
+<img src="src/main/resources/assets/metallum/icon.png" width="112" height="112" align="right" alt="MacLuma">
+
 # MacLuma
 
 **Native Metal rendering for Minecraft Java Edition on Apple Silicon.**
 
 [Download MacLuma](https://github.com/SergeyWithNormalName/metallum/releases/latest) ·
-[Installation](#compatibility-and-getting-started) · [Release notes](docs/RELEASE.md)
+[Installation](#compatibility-and-getting-started) · [Screenshots](docs/RELEASE.md#in-game) · [Release notes](docs/RELEASE.md)
 
 Watch sunlight filter through the trees, see a campfire light up the shore,
 and follow its reflection across the water. MacLuma replaces Minecraft's
 graphics backend and integrates with Sodium's terrain renderer. Choose a
 visual style independently of your quality preset.
+
+[![Lanterns on a bridge in the cherry grove](docs/images/cherry-grove.jpg)](docs/RELEASE.md#in-game)
 
 Unofficial community mod for Minecraft. Independently developed and unaffiliated
 with Mojang or Microsoft.

@@ -8,7 +8,11 @@ class ReleaseNotesTest(unittest.TestCase):
     def test_manual_gallery_and_automatic_downloads(self):
         manual = SOURCE.read_text(encoding="utf-8")
         automatic = automatic_notes(manual)
-        self.assertEqual(11, len(set(re.findall(r"!\[.*?\]\(([^)]+\.png)\)", manual))))
+        images = re.findall(r"!\[.+?\]\(([^)]+\.png)\)", manual)
+        self.assertEqual(12, len(images))
+        self.assertEqual(len(images), len(set(images)))
+        for image in images:
+            self.assertIn(f"]({image})]({image})", manual)
         self.assertNotIn(".png", automatic)
         self.assertNotIn("gallery:", automatic)
         self.assertNotIn("### In game", automatic)

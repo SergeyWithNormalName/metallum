@@ -13,8 +13,9 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 public final class DistantTerrainHeights {
     static final int SAMPLES = 1024 * 1024;
     // Append 8x8 water cells per page after the unchanged height window.
-    // Each cell stores a surface Y, covered area and RGB sums (64*255 fits).
-    static final int WATER_PAGE = 8 * 8 * 5;
+    // Surface Y, covered area, RGB sums and area-weighted column thickness.
+    static final int WATER_CELL = 6;
+    static final int WATER_PAGE = 8 * 8 * WATER_CELL;
     static final int WINDOW_SHORTS = SAMPLES + 256 * WATER_PAGE;
     private static final short[] NO_WATER = new short[WATER_PAGE];
     private static final short[] EMPTY = new short[64 * 64];
@@ -103,7 +104,7 @@ public final class DistantTerrainHeights {
     // Local block coordinates, including subpages of a coarser source.
     static void addWater(short[] cells, int detail, int x, int z, short height, long point) {
         int page = ((z >> 6) << detail) + (x >> 6);
-        int i = page * WATER_PAGE + (((z & 63) >> 3) * 8 + ((x & 63) >> 3)) * 5;
+        int i = page * WATER_PAGE + (((z & 63) >> 3) * 8 + ((x & 63) >> 3)) * WATER_CELL;
         short y = (short) (height & 16383);
         if (cells[i] != 0 && cells[i] != y) {
             // Do not mix separate pools stacked on a hillside.
@@ -117,6 +118,8 @@ public final class DistantTerrainHeights {
         cells[i + 2] += area * ((point >>> 48) & 255);
         cells[i + 3] += area * ((point >>> 40) & 255);
         cells[i + 4] += area * ((point >>> 32) & 255);
+        int thickness = (int) ((point >>> 20) & 4095) - (int) ((point >>> 8) & 4095);
+        cells[i + 5] += area * Math.min(thickness, 28);
     }
 
     record Tile(int x, int z, int detail, short[] heights, short[] water) {}
