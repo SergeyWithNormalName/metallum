@@ -200,6 +200,9 @@ Other prereleases, including RC builds, use beta. Stable versions use release.
 This is a development fork of [kokodio/metallum](https://github.com/kokodio/metallum).
 Upstream authorship and the MIT license are retained. Adapted work from other
 forks and its integration decisions are recorded in [THANKS.md](THANKS.md).
-Special thanks to Kokodio for creating the original Metallum and laying the
-groundwork this project builds on.
 See [LICENSE](LICENSE) for the license terms.
+
+## Special thanks
+
+Thank you to **nebulark** for testing MacLuma and to **kokodio** for creating
+the original [Metallum](https://github.com/kokodio/metallum) that made this project possible.
